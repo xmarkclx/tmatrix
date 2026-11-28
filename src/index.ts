@@ -36,6 +36,7 @@ async function checkQuota(probe: ReadRuntimeQuota | undefined, signal?: AbortSig
 }
 
 async function main(): Promise<void> {
+  const startedAt = Date.now();
   const config = await loadEngineConfig();
   const { logger, close } = createLogger(config);
   const sourceMetrics: { metrics: Metrics; logger: typeof logger }[] = [];
@@ -87,7 +88,7 @@ async function main(): Promise<void> {
     ...(claudeQuota ? { claude: claudeQuota } : {}),
     ...(dedicatedGemini && primary.readQuota ? { gemini: primary.readQuota } : {}),
     ...(multiProvider ? { gemini: async (signal) => checkQuota((await geminiRuntime()).readQuota, signal) } : {})
-  }, process.env.TMATRIX_USAGE_SOURCE_ID);
+  }, process.env.TMATRIX_USAGE_SOURCE_ID, { logger, startedAt });
   const conversationDirectory = config.conversation_state_dir
     ? resolve(config.conversation_state_dir)
     : resolve(process.env.XDG_STATE_HOME || resolve(homedir(), ".local", "state"), "aiworker", "conversations");
@@ -155,6 +156,7 @@ async function main(): Promise<void> {
         onCancellation: request => { child.handleCancellation(request, "push"); } });
       child = new Supervisor({ config: sourceConfig, poller: api, runner, cancellationApi: api,
         control, logger: sourceLogger, metrics, sharedCapacity,
+        onUsageSyncRequested: requestedAt => usageReporter.requestRefresh(source.metadata.id, requestedAt),
         ...(process.env.TMATRIX_CONTROL_FILE ? { localState: new LocalWorkerState(adapter.id, adapter.id === "claude" ? claudeModel : dedicatedGemini ? geminiModel : undefined) } : {}) });
       return child;
     }

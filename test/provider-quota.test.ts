@@ -6,6 +6,8 @@ import { describe, expect, it } from "vitest";
 import { readClaudeQuota } from "../src/adapters/claude/quota.js";
 import { AppServerCodex } from "../src/adapters/codex/app-server.js";
 import { readCodexQuota } from "../src/adapters/codex/quota.js";
+import { WorkerUsageReporter, type ProviderUsage } from "../src/worker-usage.js";
+import { deferred } from "./helpers.js";
 
 const codexScope = "/isolated-project";
 
@@ -91,6 +93,18 @@ describe("Codex subscription and purchased credits", () => {
     } } })).toEqual({ plan: "unknown", credits: false, display: {
       plan_remaining_percent: null, plan_resets_at: null, credits: { kind: "unavailable" },
       reset_windows: { five_hour: "2030-01-01T00:00:00.000Z" }
+    } });
+  });
+
+  it("omits an expired Codex window from both the resets and remaining percentages", async () => {
+    expect(await codexQuota({ limits: { ordinaryUsageAllowed: true, rateLimits: {
+      primary: { usedPercent: 100, resetsAt: 1_577_836_800, windowDurationMins: 300 },
+      secondary: { usedPercent: 20, resetsAt: 1_893_542_400, windowDurationMins: 10_080 }
+    } } })).toEqual({ plan: "available", credits: false, display: {
+      plan_remaining_percent: 80, plan_resets_at: "2030-01-02T00:00:00.000Z",
+      reset_windows: { weekly: "2030-01-02T00:00:00.000Z" },
+      plan_windows: { weekly: 80 },
+      credits: { kind: "unavailable" }
     } });
   });
 
@@ -210,6 +224,41 @@ describe.skipIf(process.platform === "win32")("Claude subscription quota", () =>
       return await readClaudeQuota(fixture.executable, { PATH: process.env.PATH ?? "", CLAUDE_CONFIG_DIR: fixture.directory }, undefined, fixture.directory, selectedModel);
     } finally { await fixture.close(); }
   }
+
+  it("retries a native response with null rate limits before publishing", async () => {
+    const limits = { five_hour: activeWindow(20), seven_day: activeWindow(10), extra_usage: { is_enabled: false } };
+    const failed = await claudeFixture({ limits: null });
+    const recovered = await claudeFixture({ limits });
+    const firstProbe = deferred<Awaited<ReturnType<typeof readClaudeQuota>>>();
+    const published = deferred<ProviderUsage[]>();
+    let attempts = 0;
+    const reporter = new WorkerUsageReporter({
+      claude: async signal => {
+        const fixture = attempts++ === 0 ? failed : recovered;
+        const reading = await readClaudeQuota(fixture.executable, {
+          PATH: process.env.PATH ?? "", CLAUDE_CONFIG_DIR: fixture.directory
+        }, signal, fixture.directory);
+        if (fixture === failed) firstProbe.resolve(reading);
+        return reading;
+      }
+    });
+    reporter.addSource({ id: "production", pollUrl: "https://tzudo.app/api/v1/ai/poll",
+      async publish(providers) { published.resolve(providers); return ["claude"]; } });
+    try {
+      reporter.start();
+      await expect(firstProbe.promise).resolves.toEqual({ plan: "unknown" });
+      await expect(published.promise).resolves.toEqual([{
+        provider: "claude", plan_remaining_percent: 80, plan_resets_at: limits.five_hour.resets_at,
+        reset_windows: { five_hour: limits.five_hour.resets_at, weekly: limits.seven_day.resets_at },
+        plan_windows: { five_hour: 80, weekly: 90 }, credits: { kind: "disabled" }
+      }]);
+      expect(attempts).toBe(2);
+    } finally {
+      await reporter.close();
+      await failed.close();
+      await recovered.close();
+    }
+  });
 
   it("reports included usage from a no-prompt control request", async () => {
     expect(await quota({ limits: subscriptionLimits })).toEqual({ plan: "available", display: {

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import pino from "pino";
+import { ApiClient } from "../src/api-client.js";
 import { RunCancellationError, WorkerError } from "../src/errors.js";
 import { LocalWorkerState } from "../src/local-worker-state.js";
 import { nullLogger } from "../src/logger.js";
@@ -15,6 +16,27 @@ import {
 } from "./helpers.js";
 
 describe("Supervisor", () => {
+  it("forwards valid manual usage refresh timestamps from successful polls", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(Response.json({}))
+      .mockResolvedValueOnce(Response.json({ usage_sync_requested_at: "invalid timestamp" }))
+      .mockResolvedValueOnce(Response.json({ usage_sync_requested_at: "2030-01-01T01:02:03.000Z" }));
+    const config = makeConfig();
+    const logger = nullLogger();
+    const metrics = new Metrics();
+    const poller = new ApiClient({ config, logger, metrics, fetch });
+    const requests: string[] = [];
+    const supervisor = new Supervisor({
+      config, poller, logger, metrics,
+      runner: { run: vi.fn() },
+      onUsageSyncRequested: requestedAt => { requests.push(requestedAt); }
+    });
+    await supervisor.reconcileOnce();
+    await supervisor.runOnce();
+    await supervisor.runOnce();
+    expect(requests).toEqual(["2030-01-01T01:02:03.000Z"]);
+  });
+
   it.each([{}, { max_tickets_per_poll: 100 }])(
     "fills 50 workers across valid polls with batch settings %j", async (batchSettings) => {
       const pending = deferred<RunOutcome>();
