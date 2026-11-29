@@ -36,7 +36,7 @@ describe("worker usage reports", () => {
   it("posts only sanitized figures through the preview source key and tolerates an older API", async () => {
     const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response(null, { status: 404 }));
     const client = clientAt("https://pr-43.tzd.mc-lopez.com/api/v1/ai/poll", fetch);
-    await client.reportWorkerUsage([codexUsage, claudeUsage], new AbortController().signal);
+    await expect(client.reportWorkerUsage([codexUsage, claudeUsage], new AbortController().signal)).resolves.toEqual([]);
     expect(fetch.mock.calls).toHaveLength(1);
     const [url, init] = fetch.mock.calls[0]!;
     expect(url).toBe("https://pr-43.tzd.mc-lopez.com/api/v1/ai/worker-usage");
@@ -116,7 +116,8 @@ describe("worker usage reports", () => {
       .mockResolvedValueOnce(new Response(null, { status: 400 }))
       .mockResolvedValueOnce(new Response(null, { status: 204 }));
     const client = clientAt("https://tzudo.app/api/v1/ai/poll", fetch);
-    await client.reportWorkerUsage([codexUsage, claudeUsage, geminiUsage], new AbortController().signal);
+    await expect(client.reportWorkerUsage([codexUsage, claudeUsage, geminiUsage], new AbortController().signal))
+      .resolves.toEqual(["codex", "claude"]);
     expect(fetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
       { providers: [codexUsage, claudeUsage, geminiUsage] },
       { providers: [codexUsage, claudeUsage] }
@@ -309,6 +310,140 @@ describe("worker usage reports", () => {
       reporter.start();
       await vi.advanceTimersByTimeAsync(0);
       expect(reports).toEqual(expected);
+    } finally {
+      await reporter.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it("queues one manual report for the selected source and spaces manual starts by 30 seconds", async () => {
+    vi.useFakeTimers();
+    const start = Date.parse("2030-01-01T00:00:00.000Z");
+    vi.setSystemTime(start);
+    const startup = deferred<void>();
+    const firstManual = deferred<void>();
+    const reports: { milliseconds: number; providers: ProviderUsage[] }[] = [];
+    const info = vi.fn();
+    let reads = 0;
+    const display = { ...codexWithWindows, plan_windows: { five_hour: 0, weekly: 75 } };
+    const reporter = new WorkerUsageReporter({
+      codex: async () => {
+        reads += 1;
+        if (reads === 1) await startup.promise;
+        if (reads === 2) await firstManual.promise;
+        return { plan: "exhausted", display };
+      },
+      claude: async () => ({ plan: "available", display: claudeUsage })
+    }, undefined, { logger: { info } });
+    reporter.addSource({ id: "production", pollUrl: "https://tzudo.app/api/v1/ai/poll",
+      async publish(providers) {
+        reports.push({ milliseconds: Date.now() - start, providers });
+        return providers.map(usage => usage.provider);
+      } });
+    reporter.addSource({ id: "preview", pollUrl: "https://pr-43.tzd.mc-lopez.com/api/v1/ai/poll",
+      async publish() { throw new Error("Unexpected source"); } });
+    try {
+      reporter.start();
+      reporter.requestRefresh("production", "2029-12-31T23:59:59.999Z");
+      reporter.requestRefresh("preview", "2030-01-01T00:00:10.000Z");
+      await vi.advanceTimersByTimeAsync(10);
+      reporter.requestRefresh("production", "2030-01-01T00:00:00.010Z");
+      expect(reads).toBe(1);
+      startup.resolve();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(reads).toBe(2);
+      reporter.requestRefresh("production", "2030-01-01T00:00:00.011Z");
+      await vi.advanceTimersByTimeAsync(1);
+      reporter.requestRefresh("production", "2030-01-01T00:00:00.012Z");
+      firstManual.resolve();
+      await vi.advanceTimersByTimeAsync(29_997);
+      expect(reports).toEqual([
+        { milliseconds: 10, providers: [display, claudeUsage] },
+        { milliseconds: 12, providers: [display, claudeUsage] }
+      ]);
+      await vi.advanceTimersByTimeAsync(1);
+      reporter.requestRefresh("production", "2030-01-01T00:00:00.012Z");
+      reporter.requestRefresh("production", "2030-01-01T00:00:00.011Z");
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(reports.map(report => report.milliseconds)).toEqual([10, 12, 30_010]);
+      expect(info.mock.calls.map(([fields]) => fields)).toEqual(["startup", "manual", "manual"].map(trigger => ({
+        event: "worker_usage.cycle_completed", trigger, providers_reported: ["codex", "claude"], providers_failed: []
+      })));
+    } finally {
+      startup.resolve();
+      firstManual.resolve();
+      await reporter.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["network", "503", "503 twice", "401"])("handles a %s publish failure with one cycle log", async failure => {
+    vi.useFakeTimers();
+    const fetch = vi.fn<typeof globalThis.fetch>().mockImplementation(async () => new Response(null, { status: 204 }));
+    if (failure === "network") fetch.mockRejectedValueOnce(new TypeError("Synthetic network error"));
+    else fetch.mockResolvedValueOnce(new Response(null, { status: failure === "401" ? 401 : 503 }));
+    if (failure === "503 twice") fetch.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    const url = "https://tzudo.app/api/v1/ai/poll";
+    const client = clientAt(url, fetch);
+    const info = vi.fn();
+    const reporter = new WorkerUsageReporter({
+      codex: async () => ({ plan: "exhausted", display: codexUsage })
+    }, undefined, { logger: { info } });
+    reporter.addSource({ id: "production", pollUrl: url, publish: (providers, signal) => client.reportWorkerUsage(providers, signal) });
+    try {
+      reporter.start();
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(fetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([{ providers: [codexUsage] }]);
+      await vi.advanceTimersByTimeAsync(1);
+      const uploads = Array.from({ length: failure === "401" ? 1 : 2 }, () => ({ providers: [codexUsage] }));
+      expect(fetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual(uploads);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(fetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual(uploads);
+      const succeeded = failure === "network" || failure === "503";
+      expect(info.mock.calls.map(([fields]) => fields)).toEqual([{
+        event: "worker_usage.cycle_completed", trigger: "startup",
+        providers_reported: succeeded ? ["codex"] : [], providers_failed: succeeded ? [] : ["codex"]
+      }]);
+    } finally {
+      await reporter.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it("logs the accepted providers after an empty probe and a legacy fallback", async () => {
+    vi.useFakeTimers();
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(new Response(null, { status: 400 }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    const url = "https://tzudo.app/api/v1/ai/poll";
+    const client = clientAt(url, fetch);
+    const info = vi.fn();
+    const probeTimes: number[] = [];
+    const start = Date.now();
+    const planOnlyCodex = {
+      provider: "codex", plan_remaining_percent: null, plan_resets_at: null,
+      plan_windows: { five_hour: 0 }, credits: { kind: "unavailable" }
+    } satisfies ProviderUsage;
+    const reporter = new WorkerUsageReporter({
+      codex: async () => ({ plan: "exhausted", display: planOnlyCodex }),
+      claude: async () => {
+        probeTimes.push(Date.now() - start);
+        return { plan: "unknown", display: { plan_remaining_percent: null, plan_resets_at: null, credits: { kind: "unavailable" } } };
+      },
+      gemini: async () => ({ plan: "unknown", display: geminiUsage })
+    }, undefined, { logger: { info } });
+    reporter.addSource({ id: "production", pollUrl: url, publish: (providers, signal) => client.reportWorkerUsage(providers, signal) });
+    try {
+      reporter.start();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(probeTimes).toEqual([0, 2_000]);
+      expect(fetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
+        { providers: [planOnlyCodex, geminiUsage] }, { providers: [planOnlyCodex] }
+      ]);
+      expect(info.mock.calls.map(([fields]) => fields)).toEqual([{
+        event: "worker_usage.cycle_completed", trigger: "startup",
+        providers_reported: ["codex"], providers_failed: ["claude", "gemini"]
+      }]);
     } finally {
       await reporter.close();
       vi.useRealTimers();

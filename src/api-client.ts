@@ -48,6 +48,7 @@ interface RequestOptions {
 const usageCompatibilityField = z.enum(["plan_resets_at", "reset_windows", "plan_windows"]);
 type UsageCompatibilityField = z.infer<typeof usageCompatibilityField>;
 type UsageWireRow = Omit<ProviderUsage, UsageCompatibilityField> & Partial<Pick<ProviderUsage, UsageCompatibilityField>>;
+const optionalEndpointMissing = Symbol("optionalEndpointMissing");
 
 class UnsupportedUsageFields {
   constructor(readonly fields: ReadonlySet<UsageCompatibilityField>) {}
@@ -136,9 +137,9 @@ export class ApiClient implements TicketApi {
       path: url.pathname, body: alert, expectJson: true, ...(signal ? { signal } : {}) });
   }
 
-  async reportWorkerUsage(providers: ProviderUsage[], signal: AbortSignal): Promise<void> {
+  async reportWorkerUsage(providers: ProviderUsage[], signal: AbortSignal): Promise<ProviderUsage["provider"][]> {
     const url = workerUsageEndpoint(this.config.poll_url);
-    if (!url || !providers.length) return;
+    if (!url || !providers.length) return [];
     const request = { operation: "worker_usage", method: "POST", url: url.href, path: url.pathname,
       optional: true, signal } satisfies RequestOptions;
     let readings: UsageWireRow[] = providers;
@@ -147,7 +148,8 @@ export class ApiClient implements TicketApi {
       try {
         const result = await this.request({ ...request, body: { providers: readings },
           checkUsageCompatibility: responseText => rejectedUsageFields(responseText, readings) });
-        if (!(result instanceof UnsupportedUsageFields)) return;
+        if (result === optionalEndpointMissing) return [];
+        if (!(result instanceof UnsupportedUsageFields)) return readings.map(({ provider }) => provider);
         readings = readings.map(reading => {
           const supported = { ...reading };
           for (const field of result.fields) delete supported[field];
@@ -386,7 +388,7 @@ export class ApiClient implements TicketApi {
         });
         if (options.optional && response.status === 404) {
           await response.body?.cancel();
-          return;
+          return optionalEndpointMissing;
         }
 
         const responseText = await response.text();

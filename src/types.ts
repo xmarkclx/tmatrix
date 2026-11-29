@@ -96,7 +96,8 @@ export const pollResponseSchema = z.object({
   owned_in_progress: z.array(ownedTicketSchema).default([]),
   steering_events: z.array(steeringEventSchema).default([]),
   cancellation_requests: z.array(cancellationRequestSchema).default([]),
-  control_url: z.string().min(1).optional()
+  control_url: z.string().min(1).optional(),
+  usage_sync_requested_at: z.iso.datetime({ offset: true }).optional().catch(undefined)
 }).passthrough();
 
 export type TicketEndpoints = z.infer<typeof ticketEndpointsSchema>;
