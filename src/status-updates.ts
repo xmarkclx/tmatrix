@@ -9,11 +9,13 @@ export const STATUS_UPDATE_SPACING_MS = 30_000;
 export const MAX_STATUS_UPDATES_PER_RUN = 20;
 export const STATUS_UPDATE_TEXT_LIMIT = 2_000;
 const FINAL_STATUS_WAIT_MS = 2_000;
+/** Answers to people wait in order instead of replacing each other; this bounds that queue. */
+export const MAX_QUEUED_ANSWERS = 5;
 
 export type StatusUpdateResult =
   | { status: "posted" }
   | { status: "queued"; send_after_seconds: number; replaced_previous: boolean }
-  | { status: "rejected"; reason: "limit" | "empty" | "closed" }
+  | { status: "rejected"; reason: "limit" | "empty" | "closed" | "queue_full" }
   | { status: "failed" };
 
 type PendingUpdate = { update: StatusUpdate; source: "tool" | "reply" };
@@ -28,7 +30,10 @@ export class StatusUpdateReporter {
   private limited = false;
   private closed = false;
   private nextPostAt = -Infinity;
+  /** The newest progress note waiting for the spacing window; a newer one replaces it. */
   private pending: PendingUpdate | undefined;
+  /** Answers to a person's comment, sent oldest first before any progress note. */
+  private answers: PendingUpdate[] = [];
   private timer: ReturnType<typeof setTimeout> | undefined;
   private inFlight: Promise<StatusUpdateResult> | undefined;
   private closing: Promise<void> | undefined;
@@ -53,7 +58,12 @@ export class StatusUpdateReporter {
     this.inputRevision = revision;
   }
 
-  async post(text: string, source: PendingUpdate["source"]): Promise<StatusUpdateResult> {
+  /**
+   * Posts or queues one status update. `replyToCommentId` threads it under the
+   * person's comment it answers; such answers queue in order instead of being
+   * replaced by a later update.
+   */
+  async post(text: string, source: PendingUpdate["source"], replyToCommentId?: string): Promise<StatusUpdateResult> {
     if (this.closed || this.signal.aborted) return { status: "rejected", reason: "closed" };
     if (this.limited || this.sent >= MAX_STATUS_UPDATES_PER_RUN) {
       this.options.metrics.increment("status_update_dropped");
@@ -65,14 +75,25 @@ export class StatusUpdateReporter {
     const bounded = trimmed.length <= STATUS_UPDATE_TEXT_LIMIT ? trimmed
       : trimmed.slice(0, STATUS_UPDATE_TEXT_LIMIT - 1).replace(/[\uD800-\uDBFF]$/, "").trimEnd() + "…";
     const now = this.clock.now();
-    const next = { source, update: { id: randomUUID(), occurred_at: new Date(now).toISOString(), text: bounded } };
+    const next: PendingUpdate = { source, update: {
+      id: randomUUID(), occurred_at: new Date(now).toISOString(), text: bounded,
+      ...(replyToCommentId === undefined ? {} : { reply_to_comment_id: replyToCommentId })
+    } };
+    const idle = !this.inFlight && now >= this.nextPostAt && this.answers.length === 0;
+    if (replyToCommentId !== undefined) {
+      if (idle && !this.pending) return this.send(next);
+      if (this.answers.length >= MAX_QUEUED_ANSWERS) return { status: "rejected", reason: "queue_full" };
+      this.answers.push(next);
+      this.schedule();
+      return { status: "queued", send_after_seconds: this.secondsUntilSent(now, this.answers.length - 1), replaced_previous: false };
+    }
     const replaced = this.pending !== undefined;
-    this.dropPending();
-
-    if (!this.inFlight && now >= this.nextPostAt) return this.send(next);
+    if (replaced) this.options.metrics.increment("status_update_dropped");
+    this.pending = undefined;
+    if (idle) return this.send(next);
     this.pending = next;
     this.schedule();
-    return { status: "queued", send_after_seconds: Math.ceil(Math.max(0, this.nextPostAt - now) / 1000), replaced_previous: replaced };
+    return { status: "queued", send_after_seconds: this.secondsUntilSent(now, this.answers.length), replaced_previous: replaced };
   }
 
   close(): Promise<void> {
@@ -86,24 +107,31 @@ export class StatusUpdateReporter {
     this.dropPending();
   };
 
+  /** Estimates when the update behind `ahead` queued updates is sent. */
+  private secondsUntilSent(now: number, ahead: number): number {
+    return Math.ceil((Math.max(0, this.nextPostAt - now) + ahead * STATUS_UPDATE_SPACING_MS) / 1000);
+  }
+
   private dropPending(): void {
     this.clock.clearTimeout(this.timer);
     this.timer = undefined;
-    if (this.pending) this.options.metrics.increment("status_update_dropped");
+    const dropped = this.answers.length + (this.pending ? 1 : 0);
+    for (let index = 0; index < dropped; index += 1) this.options.metrics.increment("status_update_dropped");
     this.pending = undefined;
+    this.answers = [];
   }
 
   private schedule(): void {
-    if (!this.pending || this.inFlight) return;
+    if ((!this.pending && this.answers.length === 0) || this.inFlight || this.timer) return;
     if (this.closed || this.limited || this.sent >= MAX_STATUS_UPDATES_PER_RUN) {
       this.dropPending();
       return;
     }
     this.timer = this.clock.setTimeout(() => {
-      const pending = this.pending;
       this.timer = undefined;
-      this.pending = undefined;
-      if (pending) void this.send(pending);
+      const next = this.answers.shift() ?? this.pending;
+      if (next === this.pending) this.pending = undefined;
+      if (next) void this.send(next);
     }, Math.max(0, this.nextPostAt - this.clock.now()));
   }
 

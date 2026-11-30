@@ -25,7 +25,11 @@ describe("status update MCP tool", () => {
       }
       expect(await request("tools/call", { name: "post_status_update", arguments: { text: "File downloaded" } }))
         .toMatchObject({ result: { content: [{ type: "text", text: '{"status":"queued","send_after_seconds":21,"replaced_previous":true}' }], isError: false } });
-      expect(post.mock.calls).toEqual([["File downloaded"]]);
+      expect(await request("tools/call", { name: "post_status_update", arguments: { text: "Yes, use the mirror", reply_to_comment_id: "123" } }))
+        .toMatchObject({ result: { isError: false } });
+      expect(await request("tools/call", { name: "post_status_update", arguments: { text: "Bad", reply_to_comment_id: "#123" } }))
+        .toMatchObject({ error: { code: -32602 } });
+      expect(post.mock.calls).toEqual([["File downloaded"], ["Yes, use the mirror", "123"]]);
     } finally {
       await server.close();
     }

@@ -372,7 +372,7 @@ export class TicketRunner {
 
             const threadOptions = runtimeThreadOptions(runtimeProfile, workingDirectory, workerTitle(ticket));
             if (warning) threadOptions.reportSecurityWarning = warning.report;
-            if (statusUpdates) threadOptions.postStatusUpdate = text => statusUpdates.post(text, "tool");
+            if (statusUpdates) threadOptions.postStatusUpdate = (text, replyTo) => statusUpdates.post(text, "tool", replyTo);
             if (!switching && !previousAttempt && releaseConversation?.recovered) threadOptions.rebuildOnResumeRejection = true;
             if (previousAttempt && !runtime.resumeThread) throw unverifiedRuntimeRecovery();
             if (resumeId && !runtime.resumeThread) {
@@ -926,7 +926,7 @@ function interimReplies(statusUpdates: StatusUpdateReporter): InterimReplies {
 
 const STATUS_UPDATE_PROMPT = [
   "## Status updates",
-  'While you work you can call `post_status_update` to post a short, silent note to the task thread. It sends no notifications and does not change the task status. Use it for meaningful milestones, long-running progress (for example "Download 96% done") or to answer a local TMatrix message mid-work. Keep each to one or two sentences and do not narrate routine steps; updates are rate limited. Your final structured handoff is still the one summary reply: make it complete on its own and never leave questions or required actions only in a status update.',
+  'While you work you can call `post_status_update` to post a short, silent note to the task thread. It sends no notifications and does not change the task status. Use it for meaningful milestones, long-running progress (for example "Download 96% done") or to answer a local TMatrix message mid-work. When a person\'s comment arrives while you work (shown as "Human instruction #ID") and asks something you can answer now, answer it with `post_status_update` and set `reply_to_comment_id` to that ID, then keep working; the answer is threaded under their comment. Keep each to one or two sentences and do not narrate routine steps; updates are rate limited. Your final structured handoff is still the one summary reply: make it complete on its own and never leave questions or required actions only in a status update.',
   ""
 ];
 

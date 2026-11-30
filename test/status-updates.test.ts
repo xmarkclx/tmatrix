@@ -49,6 +49,29 @@ describe("StatusUpdateReporter", () => {
     await reporter.close();
   });
 
+  it("queues answers to people in order ahead of progress and never replaces them", async () => {
+    const { reporter, reportStatusUpdate } = setup();
+    expect(await reporter.post("Download started", "tool")).toEqual({ status: "posted" });
+    expect(await reporter.post("Progress 50%", "tool")).toMatchObject({ status: "queued", send_after_seconds: 30 });
+    expect(await reporter.post("Yes, the mirror works", "tool", "41")).toEqual({
+      status: "queued", send_after_seconds: 30, replaced_previous: false
+    });
+    expect(await reporter.post("No PDF needed", "tool", "42")).toEqual({
+      status: "queued", send_after_seconds: 60, replaced_previous: false
+    });
+    expect(await reporter.post("Progress 70%", "tool")).toMatchObject({ status: "queued", send_after_seconds: 90, replaced_previous: true });
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(reportStatusUpdate.mock.calls.map(([, update]) => [update.text, update.reply_to_comment_id])).toEqual([
+      ["Download started", undefined],
+      ["Yes, the mirror works", "41"],
+      ["No PDF needed", "42"],
+      ["Progress 70%", undefined]
+    ]);
+    for (let index = 0; index < 5; index += 1) await reporter.post("Answer " + index, "tool", "50");
+    expect(await reporter.post("One answer too many", "tool", "51")).toEqual({ status: "rejected", reason: "queue_full" });
+    await reporter.close();
+  });
+
   it("caps the run at twenty posts", async () => {
     const { reporter, reportStatusUpdate } = setup();
     for (let index = 1; index <= 20; index += 1) {

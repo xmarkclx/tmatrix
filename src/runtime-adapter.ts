@@ -63,7 +63,8 @@ export interface RuntimeThreadOptions {
   threadName: string;
   /** Category-only advisory action; the host owns credentials and alert identifiers. */
   reportSecurityWarning?: ReportSecurityWarning;
-  postStatusUpdate?: (text: string) => Promise<StatusUpdateResult>;
+  /** Posts a silent status update; `replyToCommentId` threads it under a person's comment. */
+  postStatusUpdate?: (text: string, replyToCommentId?: string) => Promise<StatusUpdateResult>;
   /** Set only after the task lease was safely recovered from a dead owner. */
   rebuildOnResumeRejection?: boolean;
 }

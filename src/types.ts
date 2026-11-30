@@ -143,6 +143,8 @@ export interface StatusUpdate {
   id: string;
   occurred_at: string;
   text: string;
+  /** The person's comment this update answers; omitted for progress notes. */
+  reply_to_comment_id?: string;
 }
 
 export interface UsageSummary {
