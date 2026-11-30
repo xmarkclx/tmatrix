@@ -5,9 +5,11 @@ import { z } from "zod";
 import { CGROUP_ENV } from "../../conversation-cgroup.js";
 import { LEASE_ENV } from "../../conversation-recovery.js";
 import { WorkerError } from "../../errors.js";
+import type { LocalMcpServer } from "../../local-mcp.js";
 import type {
   AdapterContext, Input, RuntimeCreator, RuntimeThreadOptions, ThreadLike, WorkerThreadEvent
 } from "../../runtime-adapter.js";
+import { startStatusUpdateMcp } from "../../status-update-mcp.js";
 import { assistantActivity, toolResultActivity, type ToolNames } from "./activity.js";
 import { RuntimeProcess, confirmLeaseStopped } from "../process.js";
 import { modelProvider } from "../../runtime-routing.js";
@@ -72,11 +74,14 @@ export function createClaudeRuntime(context: AdapterContext, executable: string)
   let threadClaimed = false;
   let current: RuntimeProcess | undefined;
   let closePromise: Promise<void> | undefined;
+  let statusServerPromise: Promise<LocalMcpServer | undefined> | undefined;
 
   async function close(): Promise<void> {
     try {
       await current?.stop();
     } finally {
+      try { await (await statusServerPromise)?.close(); }
+      catch { context.logger.warn({ event: "status_update.action_shutdown_unconfirmed" }, "Status update action shutdown unconfirmed"); }
       await confirmLeaseStopped(cgroup, ownerToken, "Claude Code");
     }
   }
@@ -139,8 +144,15 @@ export function createClaudeRuntime(context: AdapterContext, executable: string)
       await turn.beforeStart?.();
       ensureOpen(turn.signal);
 
+      if (options.postStatusUpdate) statusServerPromise ??= startStatusUpdateMcp(options.postStatusUpdate).catch(() => {
+        context.logger.warn({ event: "status_update.action_unavailable" }, "Status update action unavailable; execution continues");
+        return undefined;
+      });
+      const statusServer = await statusServerPromise;
+      ensureOpen(turn.signal);
+
       try {
-        current = new RuntimeProcess(executable, argumentsFor(options, sessionId, resume, turn), options.workingDirectory, environment, "Claude Code");
+        current = new RuntimeProcess(executable, argumentsFor(options, sessionId, resume, turn, statusServer), options.workingDirectory, environment, "Claude Code");
       } catch {
         throw turnFailure("Unable to start Claude Code");
       }
@@ -247,7 +259,7 @@ export function createClaudeRuntime(context: AdapterContext, executable: string)
   };
 }
 
-function argumentsFor(options: RuntimeThreadOptions, id: string, resume: boolean, turn: TurnOptions): string[] {
+function argumentsFor(options: RuntimeThreadOptions, id: string, resume: boolean, turn: TurnOptions, statusServer?: LocalMcpServer): string[] {
   return [
     "--print", "--verbose",
     "--input-format", "stream-json", "--output-format", "stream-json",
@@ -255,7 +267,10 @@ function argumentsFor(options: RuntimeThreadOptions, id: string, resume: boolean
     "--model", claudeModel(options.model),
     "--effort", options.modelReasoningEffort === "ultra" ? "max" : options.modelReasoningEffort,
     ...(resume ? ["--resume", id] : ["--session-id", id, `--name=${options.threadName}`]),
-    ...(turn.outputSchema === undefined ? [] : ["--json-schema", JSON.stringify(turn.outputSchema)])
+    ...(turn.outputSchema === undefined ? [] : ["--json-schema", JSON.stringify(turn.outputSchema)]),
+    ...(statusServer ? ["--mcp-config", JSON.stringify({ mcpServers: {
+      "tmatrix-status": { type: "http", url: statusServer.url, headers: statusServer.headers }
+    } })] : [])
   ];
 }
 

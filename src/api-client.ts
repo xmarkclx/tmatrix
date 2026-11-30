@@ -1,6 +1,7 @@
 import { workerUsageEndpoint, type ProviderUsage } from "./worker-usage.js";
 import type { SecurityAlert } from "./security-warning.js";
 import { randomUUID } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import { IDENTITY_CONTRACT_HEADERS, parseIdentityJson, stringifyIdentityJson } from "./identity-transport.js";
 import type { Logger } from "pino";
@@ -13,15 +14,17 @@ import {
   type PollRequest,
   type PollResponse,
   type ProgressEvent,
+  type StatusUpdate,
   type Ticket,
   type TicketResult
 } from "./types.js";
 
 type Fetch = typeof globalThis.fetch;
-type Sleep = (milliseconds: number) => Promise<void>;
+type Sleep = (milliseconds: number, signal?: AbortSignal) => Promise<void>;
 type EndpointName =
   | "mark_taken"
   | "progress"
+  | "status_update"
   | "history"
   | "result"
   | "cancellation_ack";
@@ -96,6 +99,7 @@ export interface TicketApi {
   markTaken(ticket: Ticket, signal?: AbortSignal): Promise<void>;
   getHistory(ticket: Ticket, signal?: AbortSignal): Promise<unknown>;
   reportProgress(ticket: Ticket, event: ProgressEvent, signal?: AbortSignal): Promise<void>;
+  reportStatusUpdate(ticket: Ticket, update: StatusUpdate, signal?: AbortSignal): Promise<void>;
   reportResult(ticket: Ticket, result: TicketResult, signal?: AbortSignal): Promise<unknown>;
 }
 
@@ -126,7 +130,7 @@ export class ApiClient implements TicketApi {
     this.logger = options.logger.child({ component: "api_client" });
     this.metrics = options.metrics;
     this.fetch = options.fetch ?? globalThis.fetch;
-    this.sleep = options.sleep ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)));
+    this.sleep = options.sleep ?? ((milliseconds, signal) => sleep(milliseconds, undefined, { signal }));
     this.random = options.random ?? Math.random;
   }
 
@@ -229,6 +233,16 @@ export class ApiClient implements TicketApi {
     });
   }
 
+  async reportStatusUpdate(ticket: Ticket, update: StatusUpdate, signal?: AbortSignal): Promise<void> {
+    const endpoint = this.endpoint(ticket, "status_update");
+    await this.request({
+      operation: "status_update",
+      ...endpoint,
+      body: { ...this.ticketEnvelope(ticket), update },
+      ...(signal ? { signal } : {})
+    });
+  }
+
   async reportResult(ticket: Ticket, result: TicketResult, signal?: AbortSignal): Promise<unknown> {
     const endpoint = this.endpoint(ticket, "result");
     return this.request({
@@ -283,19 +297,20 @@ export class ApiClient implements TicketApi {
       binding,
       name,
       ticketId: ticket.ticket_id,
-      ...(name === "history" ? { requiredMethod: "GET" as const } : {})
+      ...(name === "history" ? { requiredMethod: "GET" as const }
+        : name === "status_update" ? { requiredMethod: "POST" as const } : {})
     });
   }
 
   /** Validates an API-provided action binding before attaching the worker key. */
   private boundEndpoint(options: {
-    binding: string;
+    binding: string | undefined;
     name: EndpointName;
     ticketId: string;
     requiredMethod?: BoundEndpoint["method"];
   }): BoundEndpoint {
     const { binding, name, ticketId, requiredMethod } = options;
-    const match = /^(GET|POST|PUT|PATCH)\s+(.+)$/i.exec(binding.trim());
+    const match = binding && /^(GET|POST|PUT|PATCH)\s+(.+)$/i.exec(binding.trim());
     if (!match?.[1] || !match[2]) {
       throw new WorkerError({
         message: `Invalid ${name} endpoint binding; expected \"METHOD https://...\"`,
@@ -353,6 +368,7 @@ export class ApiClient implements TicketApi {
     let lastError: unknown;
 
     const maxAttempts = options.optional ? 1 : this.config.max_request_attempts;
+    const isStatusUpdate = options.operation === "status_update";
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(new Error("Request timed out")), this.config.request_timeout_ms);
@@ -362,6 +378,7 @@ export class ApiClient implements TicketApi {
       const attemptStartedAt = Date.now();
 
       try {
+        options.signal?.throwIfAborted();
         this.logger.debug({
           event: "http.request_started",
           operation: options.operation,
@@ -384,7 +401,7 @@ export class ApiClient implements TicketApi {
           },
           ...(options.body !== undefined && options.method !== "GET" ? { body: stringifyIdentityJson(options.body) } : {}),
           signal: controller.signal,
-          ...(options.optional ? { redirect: "error" } : {})
+          ...(options.optional || isStatusUpdate ? { redirect: "error" } : {})
         });
         if (options.optional && response.status === 404) {
           await response.body?.cancel();
@@ -398,7 +415,8 @@ export class ApiClient implements TicketApi {
           if (unsupported) return unsupported;
         }
         if (!response.ok) {
-          const retryable = response.status === 408 || response.status === 429 || response.status >= 500;
+          const retryable = response.status === 408 || response.status >= 500 ||
+            (response.status === 429 && !isStatusUpdate);
           throw new WorkerError({
             message: `API returned HTTP ${response.status} for ${options.operation}`,
             code: "HTTP_STATUS_ERROR",
@@ -409,7 +427,7 @@ export class ApiClient implements TicketApi {
               operation_id: operationId,
               status: response.status,
               response_bytes: Buffer.byteLength(responseText),
-              retry_after: response.headers.get("retry-after") ?? undefined
+              retry_after: isStatusUpdate ? undefined : response.headers.get("retry-after") ?? undefined
             }
           });
         }
@@ -468,7 +486,12 @@ export class ApiClient implements TicketApi {
 
         if (!willRetry) break;
         this.metrics.increment("http_retries");
-        await this.sleep(this.retryDelay(attempt, lastError));
+        try {
+          await this.sleep(this.retryDelay(attempt, lastError), isStatusUpdate ? options.signal : undefined);
+        } catch (cause) {
+          lastError = this.normalizeRequestError(cause, options, operationId);
+          break;
+        }
       } finally {
         clearTimeout(timeout);
         options.signal?.removeEventListener("abort", abortFromCaller);

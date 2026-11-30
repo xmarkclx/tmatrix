@@ -38,6 +38,7 @@ describe("live steering delivery failures", () => {
     const api = {
       markTaken: vi.fn(async () => undefined),
       getHistory: vi.fn(async () => ({})),
+      reportStatusUpdate: vi.fn(async () => undefined),
       reportProgress: vi.fn(async () => undefined),
       reportResult: vi.fn(async () => undefined)
     };

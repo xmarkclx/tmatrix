@@ -61,6 +61,13 @@ export function makeCancellation(
   };
 }
 
+export const statusUpdateBinding = "POST https://tasks.example.test/api/v1/ai/tickets/T-1001/status-updates";
+
+export function makeStatusTicket(): Ticket {
+  const ticket = makeTicket();
+  return { ...ticket, endpoints: { ...ticket.endpoints, status_update: statusUpdateBinding } };
+}
+
 export function deferred<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
   let reject!: (reason?: unknown) => void;

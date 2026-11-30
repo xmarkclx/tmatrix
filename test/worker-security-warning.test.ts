@@ -16,6 +16,7 @@ import { deferred, makeTicket } from "./helpers.js";
 const usage = { input_tokens: 1, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 1, reasoning_output_tokens: 0 };
 function apiMock() {
   return { markTaken: vi.fn(async () => undefined), getHistory: vi.fn(async (): Promise<unknown> => ({})),
+    reportStatusUpdate: vi.fn(async () => undefined),
     reportProgress: vi.fn(async () => undefined), reportResult: vi.fn<TicketApi["reportResult"]>(async () => undefined) };
 }
 function textOf(input: Input): string {

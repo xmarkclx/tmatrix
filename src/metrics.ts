@@ -21,6 +21,9 @@ export type CounterName =
   | "steering_queued"
   | "progress_sent"
   | "progress_failed"
+  | "status_update_sent"
+  | "status_update_failed"
+  | "status_update_dropped"
   | "results_sent"
   | "results_failed"
   | "cancellations_received"
@@ -57,6 +60,9 @@ const COUNTERS: CounterName[] = [
   "steering_queued",
   "progress_sent",
   "progress_failed",
+  "status_update_sent",
+  "status_update_failed",
+  "status_update_dropped",
   "results_sent",
   "results_failed",
   "cancellations_received",

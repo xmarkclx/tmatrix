@@ -3,6 +3,7 @@ import type { Logger } from "pino";
 import type { TicketHistoryReader } from "./helpers/ticket-history.js";
 import type { UsageDisplay } from "./worker-usage.js";
 import type { ReportSecurityWarning } from "./security-warning.js";
+import type { StatusUpdateResult } from "./status-updates.js";
 import type { ExecutionProfile, ReasoningEffort, ServiceTier } from "./types.js";
 
 export type UserInput = { type: "text"; text: string } | { type: "local_image"; path: string };
@@ -62,6 +63,7 @@ export interface RuntimeThreadOptions {
   threadName: string;
   /** Category-only advisory action; the host owns credentials and alert identifiers. */
   reportSecurityWarning?: ReportSecurityWarning;
+  postStatusUpdate?: (text: string) => Promise<StatusUpdateResult>;
   /** Set only after the task lease was safely recovered from a dead owner. */
   rebuildOnResumeRejection?: boolean;
 }

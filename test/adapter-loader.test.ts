@@ -90,7 +90,7 @@ describe("runtime adapters", () => {
     const close = vi.spyOn(runtime, "close");
     const api = {
       markTaken: vi.fn(async () => undefined), getHistory: vi.fn(async () => ({})),
-      reportProgress: vi.fn(async () => undefined), reportResult: vi.fn(async () => undefined)
+      reportProgress: vi.fn(async () => undefined), reportStatusUpdate: vi.fn(async () => undefined), reportResult: vi.fn(async () => undefined)
     };
     const runner = new TicketRunner({ runtimeFactory: () => runtime, api, logger: nullLogger(), metrics: new Metrics() });
     expect(await runner.run(makeTicket({ model: "provider/custom-model" }), { runId: "extension-run", recovered: false })).toEqual({ status: "completed" });
@@ -114,7 +114,7 @@ describe("runtime adapters", () => {
     const controller = new AbortController();
     const api = {
       markTaken: vi.fn(async () => undefined), getHistory: vi.fn(async () => ({})),
-      reportProgress: vi.fn(async () => undefined), reportResult: vi.fn(async () => undefined)
+      reportProgress: vi.fn(async () => undefined), reportStatusUpdate: vi.fn(async () => undefined), reportResult: vi.fn(async () => undefined)
     };
     const runner = new TicketRunner({ runtimeFactory: factory, api, logger: nullLogger(), metrics: new Metrics() });
     const result = runner.run(makeTicket(), {

@@ -23,3 +23,9 @@ Run the measurement with `node --import tsx scripts/measure-worker-prompt.mjs` a
 ## Terminal display limit
 
 The local initial-prompt preview stores at most 200 lines and 16 KiB of JSON-encoded UTF-8. The terminal displays a notice when it shows an excerpt. Long task instructions can still exceed the display limit.
+
+## Status updates
+
+When a ticket includes the optional `status_update` endpoint, TMatrix adds a short "Status updates" section to the prompt and exposes a `post_status_update` tool to Codex and Claude Code. The tool posts a silent note to the task thread. Each structured reply in a run is also posted as a status update once the run continues past it; the last reply becomes the final handoff. Plain commentary is not posted.
+
+`StatusUpdateReporter` limits each run to 20 posted updates, at least 30 seconds apart. An update that arrives too early waits as the single pending update, and a newer one replaces it. A pending update is dropped when the run ends because the final reply summarises the work. Tickets without the endpoint get no prompt section, no tool and no posted replies.

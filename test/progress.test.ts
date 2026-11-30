@@ -18,6 +18,7 @@ describe("final progress delivery", () => {
         markTaken: async () => undefined,
         getHistory: async () => ({}),
         reportResult: async () => undefined,
+        reportStatusUpdate: async () => undefined,
         reportProgress
       },
       ticket: makeTicket(), logger: nullLogger(), metrics: new Metrics(), inputRevision: 1
