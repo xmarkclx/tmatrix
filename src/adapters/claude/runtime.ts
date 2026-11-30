@@ -41,6 +41,14 @@ const resultSchema = z.object({
 });
 type ClaudeResult = z.infer<typeof resultSchema>;
 type TurnOptions = NonNullable<Parameters<ThreadLike["runStreamed"]>[1]>;
+type TurnUsage = Extract<WorkerThreadEvent, { type: "turn.completed" }>["usage"];
+/** The last reply of a finished process, with usage summed across all of its replies. */
+type Completed = Omit<ClaudeResult, "usage"> & { usage: TurnUsage };
+
+function replyText(result: Pick<ClaudeResult, "result" | "structured_output">, turn: TurnOptions): string | undefined {
+  if (turn.outputSchema === undefined) return result.result;
+  return result.structured_output === undefined ? undefined : JSON.stringify(result.structured_output);
+}
 
 export const USAGE_LIMIT = /usage limit|limit reached|hit your limit|rate limit|out of (?:extra )?usage|credit balance/i;
 
@@ -85,16 +93,20 @@ export function createClaudeRuntime(context: AdapterContext, executable: string)
     let resume = savedId !== undefined;
     let running = false;
     const tools: ToolNames = new Map();
-    /** Open while the current process still reads stdin; each written message yields one result. */
-    let inbox: { child: RuntimeProcess; pending: number } | undefined;
+    /**
+     * The running process while it still accepts input. Claude Code may fold a
+     * message sent mid-turn into the current reply, so replies are not counted
+     * against messages. Input closes at the first reply; Claude Code still answers
+     * everything it has already received and exits once it has nothing left to do.
+     */
+    let inbox: RuntimeProcess | undefined;
 
     async function steer(input: Input, turn: { signal?: AbortSignal } = {}): Promise<boolean> {
       if (!inbox) return false;
       const payload = await encodeInput(input, turn.signal);
       const target = inbox;
       if (!target || closePromise) return false;
-      target.child.write(payload);
-      target.pending += 1;
+      target.write(payload);
       return true;
     }
 
@@ -112,31 +124,15 @@ export function createClaudeRuntime(context: AdapterContext, executable: string)
         }
         if (result === "missing") throw turnFailure("Claude Code failed to start a new conversation");
         ensureOpen(turn.signal);
-        const text = turn.outputSchema === undefined ? result.result
-          : result.structured_output === undefined ? undefined : JSON.stringify(result.structured_output);
-        if (text === undefined) throw turnFailure("Claude Code finished without a structured handoff");
-
-        yield { type: "item.completed", item: { id: randomUUID(), type: "agent_message", text } };
-        ensureOpen(turn.signal);
-        const inputTokens = result.usage?.input_tokens ?? 0;
-        const cachedTokens = result.usage?.cache_read_input_tokens ?? 0;
-        const cacheWriteTokens = result.usage?.cache_creation_input_tokens ?? 0;
-        yield {
-          type: "turn.completed",
-          usage: {
-            input_tokens: inputTokens + cachedTokens + cacheWriteTokens,
-            cached_input_tokens: cachedTokens,
-            cache_write_input_tokens: cacheWriteTokens,
-            output_tokens: result.usage?.output_tokens ?? 0,
-            reasoning_output_tokens: 0
-          }
-        };
+        if (replyText(result, turn) === undefined) throw turnFailure("Claude Code finished without a structured handoff");
+        yield { type: "turn.completed", usage: result.usage };
       } finally {
         running = false;
       }
     }
 
-    async function* attempt(input: Input, turn: TurnOptions): AsyncGenerator<WorkerThreadEvent, ClaudeResult | "missing"> {
+    /** Runs one Claude Code process until it exits, yielding every reply as it arrives. */
+    async function* attempt(input: Input, turn: TurnOptions): AsyncGenerator<WorkerThreadEvent, Completed | "missing"> {
       ensureOpen(turn.signal);
       const payload = await encodeInput(input, turn.signal);
       ensureOpen(turn.signal);
@@ -153,7 +149,7 @@ export function createClaudeRuntime(context: AdapterContext, executable: string)
       turn.signal?.addEventListener("abort", abort, { once: true });
       let connected = false;
       let result: ClaudeResult | undefined;
-      const mailbox = { child, pending: 1 };
+      const usage = { input_tokens: 0, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0 };
       try {
         ensureOpen(turn.signal);
         child.write(payload);
@@ -170,7 +166,7 @@ export function createClaudeRuntime(context: AdapterContext, executable: string)
             if (connected) continue;
             connected = true;
             resume = true;
-            inbox = mailbox;
+            inbox = child;
             yield { type: "thread.started", thread_id: sessionId };
             ensureOpen(turn.signal);
             yield { type: "turn.started" };
@@ -190,10 +186,17 @@ export function createClaudeRuntime(context: AdapterContext, executable: string)
               throw turnFailure("Claude Code returned an invalid result");
             }
             result = parsed.data;
-            mailbox.pending -= 1;
-            if (mailbox.pending <= 0 || result.is_error) {
-              if (inbox === mailbox) inbox = undefined;
-              child.endInput();
+            if (inbox === child) inbox = undefined;
+            child.endInput();
+            const cached = result.usage?.cache_read_input_tokens ?? 0;
+            const written = result.usage?.cache_creation_input_tokens ?? 0;
+            usage.input_tokens += (result.usage?.input_tokens ?? 0) + cached + written;
+            usage.cached_input_tokens += cached;
+            usage.cache_write_input_tokens += written;
+            usage.output_tokens += result.usage?.output_tokens ?? 0;
+            const text = result.is_error || result.subtype !== "success" ? undefined : replyText(result, turn);
+            if (text !== undefined) {
+              yield { type: "item.completed", item: { id: randomUUID(), type: "agent_message", text } };
             }
           }
         }
@@ -222,9 +225,9 @@ export function createClaudeRuntime(context: AdapterContext, executable: string)
         if (!connected || !result || result.subtype !== "success") {
           throw turnFailure("Claude Code ended the stream before completing the turn");
         }
-        return result;
+        return { ...result, usage };
       } finally {
-        if (inbox === mailbox) inbox = undefined;
+        if (inbox === child) inbox = undefined;
         turn.signal?.removeEventListener("abort", abort);
         await child.stop();
         current = undefined;
