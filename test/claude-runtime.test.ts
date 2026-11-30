@@ -22,14 +22,21 @@ const session = flag(resume ? "--resume" : "--session-id");
 const output = (event) => console.log(JSON.stringify({ session_id: session, ...event }));
 const scenario = process.env.FIXTURE_SCENARIO;
 let turn = 0;
-// Like the real CLI, each stdin line is a user message and gets its own result while stdin stays open.
+// Like the real CLI, each stdin line is a user message. A message that arrives mid-turn may be
+// folded into the current reply ("fold") or answered as its own turn ("steer"). After stdin
+// closes, the CLI still answers what it already read, then exits.
 for await (const line of createInterface({ input: process.stdin })) {
 const input = JSON.parse(line);
 turn += 1;
-if (scenario === "steer" && turn === 1) {
+if ((scenario === "steer" || scenario === "fold") && turn === 1) {
   writeFileSync(session, "");
   output({ type: "system", subtype: "init" });
   output({ type: "assistant", message: { content: [{ type: "text", text: "Starting." }] } });
+  continue;
+}
+if (scenario === "fold") {
+  output({ type: "result", subtype: "success", is_error: false,
+    structured_output: { outcome: "AI_DONE", context_summary: "durable state", user_message: "Both: " + input.message.content } });
   continue;
 }
 if (scenario === "steer") {
@@ -241,15 +248,36 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
         seen.push(event);
         if (event.type === "turn.started") expect(await thread.steer?.("Check the footer too.")).toBe(true);
       }
-      expect(seen.find(event => event.type === "item.completed")).toMatchObject({ item: {
-        type: "agent_message",
-        text: '{"outcome":"AI_DONE","context_summary":"durable state","user_message":"Steered: Check the footer too."}'
-      } });
+      // Each reply is reported as it arrives; the last one is the run's handoff.
+      expect(seen.filter(event => event.type === "item.completed")).toMatchObject([
+        { item: { type: "agent_message", text: '{"outcome":"AI_DONE","context_summary":"durable state","user_message":"First turn."}' } },
+        { item: { type: "agent_message", text: '{"outcome":"AI_DONE","context_summary":"durable state","user_message":"Steered: Check the footer too."}' } }
+      ]);
+      expect(seen.at(-1)?.type).toBe("turn.completed");
       expect(await thread.steer?.("Too late.")).toBe(false);
     } finally {
       await runtime.close();
     }
   });
+
+  it("finishes when Claude folds a mid-turn message into a single reply", async () => {
+    const { runtime, options } = await fixture("fold");
+    try {
+      const thread = runtime.startThread(options);
+      const seen: WorkerThreadEvent[] = [];
+      for await (const event of (await thread.runStreamed("Finish the ticket.", { outputSchema })).events) {
+        seen.push(event);
+        if (event.type === "turn.started") expect(await thread.steer?.("Are you still there?")).toBe(true);
+      }
+      expect(seen.filter(event => event.type === "item.completed")).toMatchObject([
+        { item: { type: "agent_message", text: '{"outcome":"AI_DONE","context_summary":"durable state","user_message":"Both: Are you still there?"}' } }
+      ]);
+      expect(seen.at(-1)?.type).toBe("turn.completed");
+      expect(await thread.steer?.("Too late.")).toBe(false);
+    } finally {
+      await runtime.close();
+    }
+  }, 10_000);
 
   it("rebuilds a rejected resume with durable input only after Claude confirms the session is missing", async () => {
     const { runtime, options, calls } = await fixture();
