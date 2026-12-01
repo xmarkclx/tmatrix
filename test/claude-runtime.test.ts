@@ -47,12 +47,20 @@ if (scenario === "steer") {
   output(handoff("Steered: " + input.message.content));
   continue;
 }
+const status = args.includes("--mcp-config") ? JSON.parse(flag("--mcp-config")).mcpServers["tmatrix-status"] : undefined;
+const statusResponse = status ? await fetch(status.url, {
+  method: "POST",
+  headers: { ...status.headers, "Content-Type": "application/json" },
+  body: JSON.stringify({ jsonrpc: "2.0", id: turn, method: "tools/call",
+    params: { name: "post_status_update", arguments: { text: input.message.content } } })
+}) : undefined;
 appendFileSync("calls", JSON.stringify({
   session, resume, name: args.find(arg => arg.startsWith("--name=")),
   model: flag("--model"), effort: flag("--effort"),
   schema: JSON.parse(flag("--json-schema")),
   nested: process.env.CLAUDECODE ?? null, queueKey: process.env.API_KEY ?? null,
-  autoUpdater: process.env.DISABLE_AUTOUPDATER, content: input.message.content
+  autoUpdater: process.env.DISABLE_AUTOUPDATER, content: input.message.content,
+  ...(status ? { statusMcp: { type: status.type, url: status.url, response: await statusResponse.json() } } : {})
 }) + "\n");
 if (resume && !existsSync(session)) {
   output({ type: "result", subtype: "error_during_execution", is_error: true,
@@ -235,6 +243,37 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
     } finally {
       await runtime.close();
     }
+  });
+
+  it("passes a working status tool to Claude and reuses its server across turns", async () => {
+    const { runtime, options, calls } = await fixture();
+    const postStatusUpdate = vi.fn<NonNullable<RuntimeThreadOptions["postStatusUpdate"]>>().mockResolvedValue({ status: "posted" });
+    let statusUrl: string;
+    try {
+      const thread = runtime.startThread({ ...options, postStatusUpdate });
+      await run(thread, "Download started.");
+      await run(thread, "Download complete.");
+      const invocations = await calls();
+      const first = invocations[0];
+      if (typeof first !== "object" || first === null || !("statusMcp" in first)) {
+        throw new Error("Claude received no status MCP config");
+      }
+      const status = first.statusMcp;
+      if (typeof status !== "object" || status === null || !("url" in status) || typeof status.url !== "string") {
+        throw new Error("Claude received no status MCP URL");
+      }
+      statusUrl = status.url;
+      const statusMcp = { type: "http", url: statusUrl, response: { jsonrpc: "2.0", id: 1,
+        result: { content: [{ type: "text", text: '{"status":"posted"}' }], isError: false } } };
+      expect(invocations).toMatchObject([
+        { resume: false, statusMcp },
+        { resume: true, statusMcp }
+      ]);
+      expect(postStatusUpdate.mock.calls).toEqual([["Download started."], ["Download complete."]]);
+    } finally {
+      await runtime.close();
+    }
+    await expect(fetch(statusUrl)).rejects.toThrow();
   });
 
   it("delivers a message sent mid-turn to the running conversation and returns its handoff", async () => {

@@ -12,6 +12,7 @@ import type { TicketHistoryReader } from "../../helpers/ticket-history.js";
 import type { LocalMcpServer } from "../../local-mcp.js";
 import { startSecurityWarningMcp, type SecurityWarningMcpServer } from "../../security-warning-mcp.js";
 import type { ReportSecurityWarning } from "../../security-warning.js";
+import { startStatusUpdateMcp } from "../../status-update-mcp.js";
 import { startTicketHistoryMcp } from "../../ticket-history-mcp.js";
 import type {
   RuntimeLike,
@@ -84,6 +85,7 @@ export class AppServerCodex implements RuntimeLike {
   private threadId?: string;
   private warningServerPromise?: Promise<SecurityWarningMcpServer | undefined>;
   private historyServerPromise?: Promise<LocalMcpServer | undefined>;
+  private statusServerPromise?: Promise<LocalMcpServer | undefined>;
 
   constructor(options: AppServerCodexOptions) {
     this.environment = options.environment;
@@ -111,21 +113,29 @@ export class AppServerCodex implements RuntimeLike {
     return await this.historyServerPromise !== undefined;
   }
 
-  async mcpServers(report?: ReportSecurityWarning): Promise<Record<string, {
+  async mcpServers(report?: ReportSecurityWarning, postStatusUpdate?: RuntimeThreadOptions["postStatusUpdate"]): Promise<Record<string, {
     url: string; http_headers: { Authorization: string }; enabled: boolean; required?: boolean;
   }>> {
     if (report) this.warningServerPromise ??= startSecurityWarningMcp(report).catch(() => {
       this.logger?.warn({ event: "security.warning_action_unavailable" }, "Worker warning action unavailable; execution continues");
       return undefined;
     });
+    if (postStatusUpdate) this.statusServerPromise ??= startStatusUpdateMcp(postStatusUpdate).catch(() => {
+      this.logger?.warn({ event: "status_update.action_unavailable" }, "Status update action unavailable; execution continues");
+      return undefined;
+    });
     const warning = await this.warningServerPromise;
     const history = await this.historyServerPromise;
+    const status = await this.statusServerPromise;
     return {
       ...(warning ? { tmatrix_security_warning: {
         url: warning.url, http_headers: warning.headers, enabled: true
       } } : {}),
       ...(history ? { tmatrix_ticket_history: {
         url: history.url, http_headers: history.headers, enabled: true, required: true
+      } } : {}),
+      ...(status ? { tmatrix_status: {
+        url: status.url, http_headers: status.headers, enabled: true
       } } : {})
     };
   }
@@ -177,6 +187,9 @@ export class AppServerCodex implements RuntimeLike {
       try { await (await this.historyServerPromise)?.close(); }
       catch { this.logger?.warn({ event: "ticket.history_action_shutdown_unconfirmed" }, "Ticket history shutdown unconfirmed"); }
       delete this.historyServerPromise;
+      try { await (await this.statusServerPromise)?.close(); }
+      catch { this.logger?.warn({ event: "status_update.action_shutdown_unconfirmed" }, "Status update action shutdown unconfirmed"); }
+      delete this.statusServerPromise;
       const cgroup = this.environment[CGROUP_ENV];
       if (cgroup && !await stopLeaseCgroup(cgroup, this.environment[LEASE_ENV] ?? "")) {
         throw new Error("Runtime cgroup shutdown could not be confirmed");
@@ -419,7 +432,7 @@ class AppServerThread implements ThreadLike {
     signal?: AbortSignal
   ): Promise<string> {
     if (this.threadId) return this.threadId;
-    const mcpServers = await this.codex.mcpServers(this.options.reportSecurityWarning);
+    const mcpServers = await this.codex.mcpServers(this.options.reportSecurityWarning, this.options.postStatusUpdate);
     const configuration = {
       model: this.options.model,
       serviceTier: this.options.serviceTier,

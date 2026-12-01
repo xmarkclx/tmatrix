@@ -50,6 +50,7 @@ async function fixture() {
       inherited_context: { content: "Previously verified staging." },
       conversation: codex.reference("prior-codex")
     })),
+    reportStatusUpdate: vi.fn(async () => undefined),
     reportProgress: vi.fn(async () => undefined),
     reportResult: vi.fn(async (_ticket, result) => {
       results.push(result);

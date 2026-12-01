@@ -2,9 +2,47 @@ import { describe, expect, it, vi } from "vitest";
 import { ApiClient } from "../src/api-client.js";
 import { Metrics } from "../src/metrics.js";
 import { nullLogger } from "../src/logger.js";
-import { makeCancellation, makeConfig, makeTicket } from "./helpers.js";
+import { ticketSchema } from "../src/types.js";
+import { makeCancellation, makeConfig, makeStatusTicket, makeTicket, statusUpdateBinding } from "./helpers.js";
 
 describe("ApiClient", () => {
+  it("posts the status update and current revision with the same ID on retry", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ success: true, comment_id: "comment-1" }));
+    const client = new ApiClient({
+      config: makeConfig(), logger: nullLogger(), metrics: new Metrics(), fetch, sleep: async () => undefined
+    });
+    expect(ticketSchema.parse(makeTicket()).endpoints).not.toHaveProperty("status_update");
+    const ticket = ticketSchema.parse({ ...makeStatusTicket(), input_revision: 9 });
+    const update = { id: "57a2a78b-74cc-4b85-b9f5-012b3e1ac620", occurred_at: "2026-11-30T14:00:00.000Z", text: "Download 96% done" };
+
+    await client.reportStatusUpdate(ticket, update);
+
+    expect(fetch.mock.calls.map(([url, init]) => [url, init?.method, JSON.parse(String(init?.body))])).toEqual(
+      Array.from({ length: 2 }, () => [statusUpdateBinding.slice(5), "POST", {
+        ticket_id: "T-1001", worker_id: "w-1001", instance_id: "test-instance", swarm_id: "test-swarm",
+        input_revision: 9, update
+      }])
+    );
+  });
+
+  it("requires a same-origin POST binding and does not retry a server cap", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(new Response(null, { status: 429 }));
+    const client = new ApiClient({ config: makeConfig(), logger: nullLogger(), metrics: new Metrics(), fetch });
+    const ticket = makeStatusTicket();
+    const update = { id: "57a2a78b-74cc-4b85-b9f5-012b3e1ac620", occurred_at: "2026-11-30T14:00:00.000Z", text: "Still working" };
+    for (const [binding, code] of [
+      ["PATCH " + statusUpdateBinding.slice(5), "ENDPOINT_METHOD_REJECTED"],
+      ["POST https://other.example.test/status-updates", "ENDPOINT_ORIGIN_REJECTED"]
+    ] as const) {
+      await expect(client.reportStatusUpdate({ ...ticket, endpoints: { ...ticket.endpoints, status_update: binding } }, update))
+        .rejects.toMatchObject({ code });
+    }
+    await expect(client.reportStatusUpdate(ticket, update)).rejects.toMatchObject({ details: { status: 429 } });
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
   it("sends only the bound warning payload to the configured origin with host authentication", async () => {
     const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response('{"status":"sent"}'));
     const client = new ApiClient({ config: makeConfig(), logger: nullLogger(), metrics: new Metrics(), fetch });

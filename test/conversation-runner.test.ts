@@ -37,6 +37,7 @@ function harness(store: ConversationStore, options: {
   const api: TicketApi = {
     markTaken: vi.fn(async () => undefined),
     getHistory: vi.fn(async () => options.history ?? {}),
+    reportStatusUpdate: vi.fn(async () => undefined),
     reportProgress: vi.fn(async () => undefined),
     reportResult: vi.fn(async (_ticket, result) => {
       results.push(result);

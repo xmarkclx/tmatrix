@@ -27,6 +27,7 @@ import {
 } from "./errors.js";
 import type { Metrics } from "./metrics.js";
 import { ProgressReporter } from "./progress.js";
+import { StatusUpdateReporter } from "./status-updates.js";
 import { deliverResult } from "./result-delivery.js";
 import { prepareCodexInput } from "./adapters/codex/prepare-input.js";
 import { conversationReferenceSchema } from "./types.js";
@@ -215,14 +216,18 @@ export class TicketRunner {
       ticket, alert: this.alertSecurityWarning, logger: log,
       ...(options.signal ? { signal: options.signal } : {})
     }) : undefined;
-    const reporter = new ProgressReporter({
+    const reporterOptions = {
       api: this.api,
       ticket,
       logger: log,
       metrics: this.metrics,
       inputRevision: processedInputRevision,
       ...(options.signal ? { signal: options.signal } : {})
-    });
+    };
+    const reporter = new ProgressReporter(reporterOptions);
+    const statusUpdates = ticket.endpoints.status_update === undefined ? undefined : new StatusUpdateReporter(reporterOptions);
+    const replies = statusUpdates ? interimReplies(statusUpdates) : undefined;
+    const flushReports = () => Promise.all([statusUpdates?.close(), reporter.flush()]);
 
     let threadId: string | undefined;
     let usage: UsageSummary | undefined;
@@ -346,7 +351,7 @@ export class TicketRunner {
             const updates = Object.keys(changes).length ? `# Updated task context\n${JSON.stringify(changes, null, 2)}\n\n` : "";
             runtimeInput = switching && handoff ? continueOnNewRuntime(fullPrompt, handoff, turnInput)
               : previousAttempt ? recoverInterruptedRuntime(fullPrompt)
-                : commentPrompt === undefined ? fullPrompt : resumedCommentPrompt(updates, commentPrompt);
+                : commentPrompt === undefined ? fullPrompt : resumedCommentPrompt(updates, commentPrompt, !!statusUpdates);
             // Tell the runtime, and through its reply the person, why the task moved providers.
             const previousRuntime = switching ? activeSelection?.id : savedRuntime;
             if (selected && previousRuntime && previousRuntime !== selected.id && isProvider(previousRuntime) && isProvider(selected.id)) {
@@ -367,6 +372,7 @@ export class TicketRunner {
 
             const threadOptions = runtimeThreadOptions(runtimeProfile, workingDirectory, workerTitle(ticket));
             if (warning) threadOptions.reportSecurityWarning = warning.report;
+            if (statusUpdates) threadOptions.postStatusUpdate = (text, replyTo) => statusUpdates.post(text, "tool", replyTo);
             if (!switching && !previousAttempt && releaseConversation?.recovered) threadOptions.rebuildOnResumeRejection = true;
             if (previousAttempt && !runtime.resumeThread) throw unverifiedRuntimeRecovery();
             if (resumeId && !runtime.resumeThread) {
@@ -424,7 +430,8 @@ export class TicketRunner {
               localSteeringId,
               missingConversationText,
               steering,
-              warning
+              warning,
+              replies
             );
           missingConversationText = undefined;
           threadId = turn.threadId ?? threadId;
@@ -447,12 +454,13 @@ export class TicketRunner {
             }
             localSteeringId = local.id;
             pendingLocalMessage = local.message;
-            turnInput = localSteeringPrompt(local.message);
+            turnInput = localSteeringPrompt(local.message, !!statusUpdates);
             continue;
           }
 
           processedInputRevision = nextSteering.input_revision;
           reporter.setInputRevision(processedInputRevision);
+          statusUpdates?.setInputRevision(processedInputRevision);
           reporter.enqueue("steering.applied", {
             input_revision: processedInputRevision,
             ...(nextSteering.trigger_comment_id !== undefined
@@ -475,10 +483,10 @@ export class TicketRunner {
           });
         }
 
-        await reporter.flush();
+        await flushReports();
         result = completedResult(handoff);
       } catch (cause) {
-        await reporter.flush();
+        await flushReports();
         cancelled = cancellationReason(options.signal);
         if (cancelled) {
           log.info({
@@ -639,6 +647,7 @@ export class TicketRunner {
 
       return { status: result.status, ...(threadId ? { threadId } : {}) };
     } finally {
+      await statusUpdates?.close();
       // Keep the local lease if teardown is unverified: another ticket must
       // not append turns while the prior runtime may still be executing.
       if (runtimeCloseFailure === undefined) await releaseConversation?.();
@@ -657,7 +666,8 @@ export class TicketRunner {
     localSteeringId?: string,
     missingConversationText?: string,
     steering?: SteeringMailbox,
-    warning?: ReturnType<typeof createSecurityWarningReporter>
+    warning?: ReturnType<typeof createSecurityWarningReporter>,
+    replies?: InterimReplies
   ): Promise<TurnOutcome> {
     const endpoint = ticket.endpoints.history.replace(/^GET\s+/i, "");
     const prepared = await prepareCodexInput(text, {
@@ -693,7 +703,8 @@ export class TicketRunner {
         missingConversationInput,
         steering,
         ticket,
-        warning
+        warning,
+        replies
       );
     } finally {
       await prepared.cleanup();
@@ -713,7 +724,8 @@ export class TicketRunner {
     missingConversationInput?: () => Promise<Input>,
     steering?: SteeringMailbox,
     ticket?: Ticket,
-    warning?: ReturnType<typeof createSecurityWarningReporter>
+    warning?: ReturnType<typeof createSecurityWarningReporter>,
+    replies?: InterimReplies
   ): Promise<TurnOutcome> {
     let finalResponse: string | undefined;
     let threadId: string | undefined;
@@ -723,7 +735,7 @@ export class TicketRunner {
       mailbox: steering,
       observe: async (event) => { await observe?.(event); },
       deliver: async (message) => {
-        const text = localSteeringPrompt(message);
+        const text = localSteeringPrompt(message, !!replies);
         const preparationOptions = {
           origin: new URL(ticket.endpoints.history.replace(/^GET\s+/i, "")).origin,
           fetch: this.fetch, ...(signal ? { signal } : {})
@@ -761,6 +773,8 @@ export class TicketRunner {
         }, "Runtime stream event received");
 
         await observe?.(observeRuntimeEvent(event));
+        // Only new work proves the previous reply was interim; local activity or item updates can trail the final reply.
+        if (event.type === "turn.started" || event.type === "item.started" || event.type === "item.completed") replies?.continued();
         if (event.type === "turn.started") live?.start();
         if (event.type === "turn.completed" || event.type === "turn.failed" || event.type === "error") live?.end();
         if (event.type === "item.completed" && event.item.type === "agent_message") await live?.responseObserved();
@@ -775,7 +789,10 @@ export class TicketRunner {
         } else if (event.type === "item.completed") {
           const summary = summarizeCompletedItem(event.item);
           reporter.enqueue(`item.${event.item.type}.completed`, summary);
-          if (event.item.type === "agent_message") finalResponse = event.item.text;
+          if (event.item.type === "agent_message") {
+            finalResponse = event.item.text;
+            replies?.received(finalResponse);
+          }
         } else if (event.type === "turn.completed") {
           usage = usageSummary(event.usage);
           turnCompleted = true;
@@ -885,6 +902,35 @@ function runtimeThreadOptions(
 }
 
 
+/**
+ * Posts each structured reply except the run's last as a status update. A reply
+ * is only known to be interim once the run shows more activity after it, so it
+ * waits until then; the last reply becomes the final handoff instead.
+ */
+interface InterimReplies {
+  received(text: string): void;
+  continued(): void;
+}
+
+function interimReplies(statusUpdates: StatusUpdateReporter): InterimReplies {
+  let waiting: string | undefined;
+  return {
+    received(text) {
+      try { waiting = parseHandoff(text).user_message; } catch { waiting = undefined; }
+    },
+    continued() {
+      if (waiting !== undefined) void statusUpdates.post(waiting, "reply");
+      waiting = undefined;
+    }
+  };
+}
+
+const STATUS_UPDATE_PROMPT = [
+  "## Status updates",
+  'While you work you can call `post_status_update` to post a short, silent note to the task thread. It sends no notifications and does not change the task status. Use it for meaningful milestones, long-running progress (for example "Download 96% done") or to answer a local TMatrix message mid-work. When a person\'s comment arrives while you work (shown as "Human instruction #ID") and asks something you can answer now, answer it with `post_status_update` and set `reply_to_comment_id` to that ID, then keep working; the answer is threaded under their comment. Keep each to one or two sentences and do not narrate routine steps; updates are rate limited. Your final structured handoff is still the one summary reply: make it complete on its own and never leave questions or required actions only in a status update.',
+  ""
+];
+
 function buildPrompt(ticket: Ticket, history: unknown, instructions = ticket.instructions): string {
   const serializedHistory = serializePromptHistory(ticket.instructions, history);
   const ticketContext = Object.fromEntries(
@@ -907,6 +953,7 @@ function buildPrompt(ticket: Ticket, history: unknown, instructions = ticket.ins
     "## Durable ticket history",
     serializedHistory,
     "",
+    ...(ticket.endpoints.status_update === undefined ? [] : STATUS_UPDATE_PROMPT),
     "Return the required structured handoff. Use outcome AI_DONE when the work is ready for user review, or AI_NEEDS_FEEDBACK when a specific human answer is required. Any inherited_context in durable history is branch-specific prior-session evidence; the current ticket and latest human revision override it, and important claims should be verified against the workspace. context_summary is private rolling operational memory attached to the same comment as user_message: record completed work, artifacts, decisions, verification, blockers, and next steps for a fresh worker; keep it as short as useful and normally under 8000 characters, and never include secrets or hidden chain-of-thought. Keep user_message concise and human-facing, and do not duplicate the context summary in it.",
     USER_MESSAGE_FORMAT_INSTRUCTION
   ].join("\n");
@@ -947,13 +994,14 @@ export function providerChangeNote(from: Provider, to: Provider, label: string |
 }
 
 /** Frames a new comment on a resumed conversation so the runtime treats earlier turns as this task's context. */
-export function resumedCommentPrompt(updates: string, comment: string): string {
+export function resumedCommentPrompt(updates: string, comment: string, statusUpdates = false): string {
   return [
     "# New human comment on this task",
     "This continues the same conversation for this task. The earlier turns in this conversation (the ticket, its durable history and AI comments, and your previous handoffs) are this task's context: use them, and do not treat this as a new or unrelated request.",
     "",
     updates + comment,
     "",
+    ...(statusUpdates ? STATUS_UPDATE_PROMPT : []),
     "Return the required structured handoff for this comment.",
     "",
     USER_MESSAGE_FORMAT_INSTRUCTION
@@ -1144,6 +1192,7 @@ function observeRuntimeEvent(event: WorkerThreadEvent): WorkerObservation {
   return { kind: event.type, text: event.type.replaceAll(".", " ") };
 }
 
-function localSteeringPrompt(message: string): string {
-  return `The user sent this local TMatrix message. Continue the same conversation and preserve the current task revision. Return the required structured handoff.\n\n${message}`;
+function localSteeringPrompt(message: string, statusUpdates: boolean): string {
+  const statusHint = statusUpdates ? " You can use `post_status_update` to send a short answer mid-work." : "";
+  return `The user sent this local TMatrix message. Continue the same conversation and preserve the current task revision.${statusHint} Return the required structured handoff.\n\n${message}`;
 }

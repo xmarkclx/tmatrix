@@ -14,7 +14,7 @@ import {
   type WorkerThreadEvent
 } from "../src/runner.js";
 import type { ExecutionProfile, ProgressEvent, TicketResult } from "../src/types.js";
-import { deferred, makeTicket } from "./helpers.js";
+import { deferred, makeStatusTicket, makeTicket } from "./helpers.js";
 
 function apiMock() {
   return {
@@ -22,6 +22,7 @@ function apiMock() {
     getHistory: vi.fn(async (): Promise<unknown> => ({
       summary: "Prior worker created the branch."
     })),
+    reportStatusUpdate: vi.fn<TicketApi["reportStatusUpdate"]>(async () => undefined),
     reportProgress: vi.fn(async (_ticket, _event: ProgressEvent) => undefined),
     reportResult: vi.fn(async (_ticket, _result: TicketResult) => undefined)
   } satisfies TicketApi;
@@ -78,6 +79,88 @@ function handoffText(
 }
 
 describe("TicketRunner", () => {
+  it.each([true, false])("gates reply updates, the MCP callback and the prompt by the endpoint (%s)", async (enabled) => {
+    const api = apiMock();
+    const capture: CodexCapture = {};
+    const codex = codexMock([[
+      { type: "item.completed", item: { id: "opening", type: "agent_message", text: "Checking the download" } },
+      { type: "item.completed", item: { id: "first", type: "agent_message", text: handoffText("AI_DONE", "Private context", "Download finished.") } },
+      { type: "item.completed", item: { id: "plain", type: "agent_message", text: "Plain commentary" } },
+      { type: "item.completed", item: { id: "last", type: "agent_message", text: handoffText("AI_DONE", "Final context", "The report is ready.") } },
+      { type: "turn.completed", usage }
+    ]], capture);
+    const runner = new TicketRunner({
+      api, runtimeFactory: () => codex, logger: nullLogger(), metrics: new Metrics(), workingDirectory: process.cwd()
+    });
+
+    const outcome = await runner.run(enabled ? makeStatusTicket() : makeTicket(), { runId: "run-status", recovered: false });
+
+    expect(outcome.status).toBe("completed");
+    expect(String(capture.prompts?.[0]).includes("## Status updates")).toBe(enabled);
+    expect(capture.threadOptions).toEqual(enabled
+      ? expect.objectContaining({ postStatusUpdate: expect.any(Function) })
+      : expect.not.objectContaining({ postStatusUpdate: expect.anything() }));
+    expect(api.reportStatusUpdate.mock.calls.map(([, update]) => update.text)).toEqual(enabled ? ["Download finished."] : []);
+    expect(api.reportResult.mock.calls[0]?.[1]).toMatchObject({ status: "completed", user_message: "The report is ready." });
+  });
+
+  it("never posts the final reply when only trailing activity follows it", async () => {
+    const api = apiMock();
+    const codex = codexMock([[
+      { type: "item.completed", item: { id: "last", type: "agent_message", text: handoffText("AI_DONE", "Final context", "The report is ready.") } },
+      { type: "local.activity", kind: "local.activity", text: "Closing" },
+      { type: "item.updated", item: { id: "todo", type: "todo_list", items: [] } },
+      { type: "turn.completed", usage }
+    ]], {});
+    const runner = new TicketRunner({
+      api, runtimeFactory: () => codex, logger: nullLogger(), metrics: new Metrics(), workingDirectory: process.cwd()
+    });
+
+    await runner.run(makeStatusTicket(), { runId: "run-trailing", recovered: false });
+
+    expect(api.reportStatusUpdate).not.toHaveBeenCalled();
+    expect(api.reportResult.mock.calls[0]?.[1]).toMatchObject({ status: "completed", user_message: "The report is ready." });
+  });
+
+  it("posts the previous turn's handoff at the steering revision and waits before delivering the result", async () => {
+    const api = apiMock();
+    const steering = new SteeringMailbox();
+    steering.enqueue({ worker_id: "w-1001", input_revision: 2, content: "Include the checksum." });
+    const codex = codexMock([
+      [
+        { type: "item.completed", item: { id: "first", type: "agent_message", text: handoffText("AI_DONE", "Private context", "Download finished.") } },
+        { type: "turn.completed", usage }
+      ],
+      [
+        { type: "item.completed", item: { id: "last", type: "agent_message", text: handoffText("AI_DONE", "Final context", "The report includes the checksum.") } },
+        { type: "turn.completed", usage }
+      ]
+    ], {});
+    const posted = deferred<void>();
+    const requestStarted = deferred<void>();
+    api.reportStatusUpdate.mockImplementation(async () => {
+      requestStarted.resolve();
+      await posted.promise;
+    });
+    const runner = new TicketRunner({
+      api, runtimeFactory: () => codex, logger: nullLogger(), metrics: new Metrics(), workingDirectory: process.cwd()
+    });
+
+    const running = runner.run({ ...makeStatusTicket(), input_revision: 1 }, { runId: "run-steering-status", recovered: false, steering });
+    try {
+      await Promise.race([requestStarted.promise, running]);
+      expect(api.reportStatusUpdate.mock.calls.map(([ticket, update]) => [ticket.input_revision, update.text]))
+        .toEqual([[2, "Download finished."]]);
+      expect(api.reportResult).not.toHaveBeenCalled();
+    } finally {
+      posted.resolve();
+      await running;
+    }
+    expect(api.reportResult.mock.calls[0]?.[1]).toMatchObject({
+      status: "completed", input_revision: 2, user_message: "The report includes the checksum."
+    });
+  });
+
   it.each([
     ["FAST", "low", "priority"],
     ["NORMAL", "medium", "default"],
@@ -806,7 +889,7 @@ describe("TicketRunner", () => {
 });
 
 describe("TMatrix local steering", () => {
-  it("delivers ordered messages during a quiet active turn before that turn completes", async () => {
+  it.each([true, false])("delivers ordered messages during a quiet active turn (status updates enabled: %s)", async (statusUpdates) => {
     const mailbox = new SteeringMailbox();
     const ready = deferred();
     const finish = deferred();
@@ -827,7 +910,8 @@ describe("TMatrix local steering", () => {
       runtimeFactory: () => ({ startThread: () => ({ runStreamed, steer }) }),
       api, logger: nullLogger(), metrics: new Metrics()
     });
-    const running = runner.run(makeTicket({ input_revision: 4 }), {
+    const ticket = statusUpdates ? makeStatusTicket() : makeTicket();
+    const running = runner.run({ ...ticket, input_revision: 4 }, {
       runId: "live-test", recovered: false, steering: mailbox,
       observe: (event) => {
         observations.push(event);
@@ -845,11 +929,13 @@ describe("TMatrix local steering", () => {
     const sent = steer.mock.calls.map(call => JSON.stringify(call));
     expect(sent[0]).toContain("LOCAL_GUIDANCE_ONE");
     expect(sent[1]).toContain("LOCAL_GUIDANCE_TWO");
+    expect(sent.map(prompt => prompt.includes("post_status_update"))).toEqual([statusUpdates, statusUpdates]);
     finish.resolve(undefined);
     await expect(running).resolves.toMatchObject({ status: "completed", threadId: "existing-thread" });
     expect(runStreamed).toHaveBeenCalledTimes(1);
     expect(observations.filter(event => event.kind === "steering.response_observed").map(event => event.steering_id)).toEqual(["one", "two"]);
     expect(api.reportResult.mock.calls[0]?.[1].input_revision).toBe(4);
+    expect(api.reportStatusUpdate).not.toHaveBeenCalled();
     expect(JSON.stringify([api.reportProgress.mock.calls, api.reportResult.mock.calls])).not.toContain("LOCAL_GUIDANCE");
     expect(mailbox.enqueueLocal("late", "Too late")).toBe(false);
   });

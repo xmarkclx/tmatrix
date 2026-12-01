@@ -38,7 +38,7 @@ async function preparedPrompt(ticket: Ticket, history: unknown, options: {
     ...(options.prepareHistory ? { prepareTicketHistory: options.prepareHistory } : {})
   };
   const runner = new TicketRunner({
-    api: { markTaken: async () => undefined, getHistory: async () => history, reportProgress: async () => undefined, reportResult: async () => undefined },
+    api: { markTaken: async () => undefined, getHistory: async () => history, reportProgress: async () => undefined, reportStatusUpdate: async () => undefined, reportResult: async () => undefined },
     codexFactory: () => runtime, logger: nullLogger(), metrics: new Metrics(),
     ...(options.store ? { conversationStore: options.store } : {})
   });
