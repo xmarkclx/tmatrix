@@ -136,6 +136,9 @@ export class StatusUpdateReporter {
   }
 
   private send({ update, source }: PendingUpdate): Promise<StatusUpdateResult> {
+    // Each send owns the timer; schedule() arms the next one after this request settles.
+    this.clock.clearTimeout(this.timer);
+    this.timer = undefined;
     this.nextPostAt = this.clock.now() + STATUS_UPDATE_SPACING_MS;
     const send = async (): Promise<StatusUpdateResult> => {
       try {

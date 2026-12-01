@@ -773,7 +773,8 @@ export class TicketRunner {
         }, "Runtime stream event received");
 
         await observe?.(observeRuntimeEvent(event));
-        if (event.type !== "turn.completed" && event.type !== "turn.failed" && event.type !== "error") replies?.continued();
+        // Only new work proves the previous reply was interim; local activity or item updates can trail the final reply.
+        if (event.type === "turn.started" || event.type === "item.started" || event.type === "item.completed") replies?.continued();
         if (event.type === "turn.started") live?.start();
         if (event.type === "turn.completed" || event.type === "turn.failed" || event.type === "error") live?.end();
         if (event.type === "item.completed" && event.item.type === "agent_message") await live?.responseObserved();

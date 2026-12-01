@@ -72,6 +72,34 @@ describe("StatusUpdateReporter", () => {
     await reporter.close();
   });
 
+  it("does not let a stale timer send while an immediate send is in flight", async () => {
+    let now = 0;
+    const timers = new Map<number, () => void>();
+    let nextTimer = 0;
+    const clock = {
+      now: () => now,
+      setTimeout: ((callback: () => void) => { nextTimer += 1; timers.set(nextTimer, callback); return nextTimer; }) as unknown as typeof setTimeout,
+      clearTimeout: ((id: number) => { timers.delete(id); }) as unknown as typeof clearTimeout
+    };
+    const inFlight = deferred<void>();
+    const reportStatusUpdate = vi.fn<TicketApi["reportStatusUpdate"]>().mockResolvedValue(undefined);
+    const reporter = new StatusUpdateReporter({
+      api: { reportStatusUpdate }, ticket: makeStatusTicket(), logger: nullLogger(), metrics: new Metrics(), inputRevision: 1, clock
+    });
+    expect(await reporter.post("First", "tool")).toEqual({ status: "posted" });
+    now = 10_000;
+    expect(await reporter.post("Waiting", "tool")).toMatchObject({ status: "queued" });
+    now = 30_000;
+    reportStatusUpdate.mockImplementationOnce(() => inFlight.promise);
+    const immediate = reporter.post("Window open", "tool");
+    expect(await reporter.post("Answer", "tool", "7")).toMatchObject({ status: "queued" });
+    for (const callback of [...timers.values()]) callback();
+    expect(reportStatusUpdate.mock.calls.map(([, update]) => update.text)).toEqual(["First", "Window open"]);
+    inFlight.resolve();
+    await immediate;
+    await reporter.close();
+  });
+
   it("caps the run at twenty posts", async () => {
     const { reporter, reportStatusUpdate } = setup();
     for (let index = 1; index <= 20; index += 1) {

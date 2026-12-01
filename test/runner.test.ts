@@ -104,6 +104,24 @@ describe("TicketRunner", () => {
     expect(api.reportResult.mock.calls[0]?.[1]).toMatchObject({ status: "completed", user_message: "The report is ready." });
   });
 
+  it("never posts the final reply when only trailing activity follows it", async () => {
+    const api = apiMock();
+    const codex = codexMock([[
+      { type: "item.completed", item: { id: "last", type: "agent_message", text: handoffText("AI_DONE", "Final context", "The report is ready.") } },
+      { type: "local.activity", kind: "local.activity", text: "Closing" },
+      { type: "item.updated", item: { id: "todo", type: "todo_list", items: [] } },
+      { type: "turn.completed", usage }
+    ]], {});
+    const runner = new TicketRunner({
+      api, runtimeFactory: () => codex, logger: nullLogger(), metrics: new Metrics(), workingDirectory: process.cwd()
+    });
+
+    await runner.run(makeStatusTicket(), { runId: "run-trailing", recovered: false });
+
+    expect(api.reportStatusUpdate).not.toHaveBeenCalled();
+    expect(api.reportResult.mock.calls[0]?.[1]).toMatchObject({ status: "completed", user_message: "The report is ready." });
+  });
+
   it("posts the previous turn's handoff at the steering revision and waits before delivering the result", async () => {
     const api = apiMock();
     const steering = new SteeringMailbox();
