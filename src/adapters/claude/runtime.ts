@@ -12,7 +12,7 @@ import type {
 import { startStatusUpdateMcp } from "../../status-update-mcp.js";
 import { assistantActivity, toolResultActivity, type ToolNames } from "./activity.js";
 import { RuntimeProcess, confirmLeaseStopped } from "../process.js";
-import { outputSnapshot, watchOutputActivity } from "../output-activity.js";
+import { backgroundState, watchBackground } from "../background-activity.js";
 import { modelProvider } from "../../runtime-routing.js";
 
 const sessionIdSchema = z.uuid();
@@ -62,20 +62,20 @@ const imageTypes = new Map([
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const MAX_IMAGE_TOTAL_BYTES = 7 * 1024 * 1024;
 /**
- * Claude Code waits for its background shells before exiting, so a stuck background
- * command (a `codex exec` blocked on stdin, a forgotten dev server) would keep a
- * finished run open and hold every later message in the queue. After a reply, the
- * run waits while Claude Code or its background processes keep producing output,
- * and ends once they are all silent for the quiet window or the limit passes.
+ * Claude Code waits for its background shells before exiting, so a background
+ * command blocked on input nothing will send (`codex exec` without `< /dev/null`)
+ * would keep a finished run open and hold every later message in the queue. After
+ * a reply, the background processes are checked at this interval; working ones
+ * are waited on however long they take.
  */
-export const AFTER_REPLY_TIMING = { quietMs: 60_000, limitMs: 60 * 60_000 };
+export const AFTER_REPLY_CHECK_MS = 60_000;
 
 export function claudeModel(model: string): string {
   return modelProvider(model) === "codex" ? "sonnet" : model;
 }
 
 export function createClaudeRuntime(context: AdapterContext, executable: string,
-  afterReply = AFTER_REPLY_TIMING): ReturnType<RuntimeCreator> {
+  afterReplyCheckMs = AFTER_REPLY_CHECK_MS): ReturnType<RuntimeCreator> {
   const environment: Record<string, string> = { ...context.environment, DISABLE_AUTOUPDATER: "1" };
   delete environment.CLAUDECODE;
   delete environment.API_KEY;
@@ -215,15 +215,17 @@ export function createClaudeRuntime(context: AdapterContext, executable: string,
             if (inbox === child) inbox = undefined;
             child.endInput();
             const pid = child.pid;
-            reaper = watchOutputActivity({
-              ...afterReply,
-              snapshot: async () => pid === undefined ? undefined : outputSnapshot(pid),
+            reaper = watchBackground({
+              intervalMs: afterReplyCheckMs,
+              state: async () => pid === undefined ? "unknown" : backgroundState(pid),
+              onWaiting: () => context.logger.warn({ event: "claude.waiting_on_background" },
+                "Claude Code replied and is waiting for its background processes to finish"),
               onIdle: (reason) => {
                 reaped = true;
                 context.logger.warn({ event: "claude.stopped_after_result", reason },
-                  reason === "quiet"
-                    ? "Claude Code and its background processes went silent after its last reply; stopping them"
-                    : "Claude Code was still open long after its last reply; stopping it and its background processes");
+                  reason === "stuck"
+                    ? "Claude Code's background processes are blocked waiting for input after its last reply; stopping them"
+                    : "Claude Code stayed open after its last reply with nothing left to run; stopping it");
                 void child.stop().catch(() => undefined);
               }
             });
