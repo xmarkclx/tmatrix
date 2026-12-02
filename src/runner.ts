@@ -49,10 +49,12 @@ const RESULT_ERROR_ID_LIMIT = 120;
 const DEFAULT_WORKING_DIRECTORY = "/tmp";
 const USER_MESSAGE_FORMAT_INSTRUCTION =
   "Keep user_message concise: explain what changed and why, and link the PR and preview when available. Rely on linked PR/CI evidence instead of repeating verification results, diffs, file inventories, or logs. Mention remaining limitations or failures that affect review. For work without a PR, include only the brief evidence needed to assess the result. Technical details are optional; do not add a mandatory accordion or a no-changes statement for routine read-only or follow-up work. Do not copy context_summary, secrets, or hidden reasoning into the visible message.";
+const CLOSE_TASK_INSTRUCTION =
+  "Set close_task to true only with AI_DONE and an explicit request in the latest human instructions to close or complete the task.";
 const HANDOFF_OUTPUT_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["outcome", "context_summary", "user_message"],
+  required: ["outcome", "context_summary", "user_message", "close_task"],
   properties: {
     outcome: { type: "string", enum: ["AI_DONE", "AI_NEEDS_FEEDBACK"] },
     context_summary: {
@@ -66,6 +68,10 @@ const HANDOFF_OUTPUT_SCHEMA = {
       minLength: 1,
       maxLength: HANDOFF_TEXT_LIMIT,
       description: `Concise human-visible result or question. Do not repeat the continuation context. ${USER_MESSAGE_FORMAT_INSTRUCTION}`
+    },
+    close_task: {
+      type: "boolean",
+      description: "true only when the human's latest instructions explicitly ask you to close, complete or mark the task done, and outcome is AI_DONE; otherwise false."
     }
   }
 } as const;
@@ -73,7 +79,8 @@ const HANDOFF_OUTPUT_SCHEMA = {
 const handoffSchema = z.object({
   outcome: z.enum(["AI_DONE", "AI_NEEDS_FEEDBACK"]),
   context_summary: z.string().min(1).max(HANDOFF_TEXT_LIMIT),
-  user_message: z.string().min(1).max(HANDOFF_TEXT_LIMIT)
+  user_message: z.string().min(1).max(HANDOFF_TEXT_LIMIT),
+  close_task: z.boolean().default(false)
 }).strict();
 
 type Handoff = z.infer<typeof handoffSchema>;
@@ -245,6 +252,7 @@ export class TicketRunner {
       status: "completed",
       input_revision: processedInputRevision,
       outcome: response.outcome,
+      ...(response.outcome === "AI_DONE" && response.close_task ? { close_task: true } : {}),
       context_summary: conversationStore && threadId
         ? conversationStore.attachContext(ticket, threadId, response.context_summary, contextNote)
         : boundContext(response.context_summary, contextNote),
@@ -505,6 +513,7 @@ export class TicketRunner {
           const pending = pendingLocalMessage === undefined ? "" : `\nQueued local message: ${pendingLocalMessage}`;
           result = completedResult({
             outcome: "AI_NEEDS_FEEDBACK",
+            close_task: false,
             context_summary: handoff.context_summary,
             user_message: boundContext(handoff.user_message, note)
           }, `Input revision ${processedInputRevision} is pending. ${cause.message}${pending}`);
@@ -985,6 +994,7 @@ function buildPrompt(ticket: Ticket, history: unknown, instructions = ticket.ins
     "",
     ...(ticket.endpoints.status_update === undefined ? [] : STATUS_UPDATE_PROMPT),
     "Return the required structured handoff. Use outcome AI_DONE when the work is ready for user review, or AI_NEEDS_FEEDBACK when a specific human answer is required. Any inherited_context in durable history is branch-specific prior-session evidence; the current ticket and latest human revision override it, and important claims should be verified against the workspace. context_summary is private rolling operational memory attached to the same comment as user_message: record completed work, artifacts, decisions, verification, blockers, and next steps for a fresh worker; keep it as short as useful and normally under 8000 characters, and never include secrets or hidden chain-of-thought. Keep user_message concise and human-facing, and do not duplicate the context summary in it.",
+    CLOSE_TASK_INSTRUCTION,
     USER_MESSAGE_FORMAT_INSTRUCTION
   ].join("\n");
 }
@@ -1033,6 +1043,7 @@ export function resumedCommentPrompt(updates: string, comment: string, statusUpd
     "",
     ...(statusUpdates ? STATUS_UPDATE_PROMPT : []),
     "Return the required structured handoff for this comment.",
+    CLOSE_TASK_INSTRUCTION,
     "",
     USER_MESSAGE_FORMAT_INSTRUCTION
   ].join("\n");
