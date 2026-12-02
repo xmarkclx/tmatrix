@@ -925,6 +925,80 @@ describe("TicketRunner", () => {
   });
 });
 
+describe("Tzu Do task updates during a run", () => {
+  async function runWithUpdates(accept: boolean, enqueue: (mailbox: SteeringMailbox) => void) {
+    const mailbox = new SteeringMailbox();
+    const ready = deferred();
+    const finish = deferred();
+    const api = apiMock();
+    const observations: import("../src/local-worker-state.js").WorkerObservation[] = [];
+    let turn = 0;
+    const runStreamed = vi.fn(async () => {
+      turn += 1;
+      const current = turn;
+      return { events: (async function* (): AsyncGenerator<WorkerThreadEvent> {
+        yield { type: "thread.started", thread_id: "existing-thread" };
+        yield { type: "turn.started" };
+        if (current === 1) {
+          ready.resolve(undefined);
+          await finish.promise;
+        }
+        yield { type: "item.completed", item: { id: `final-${current}`, type: "agent_message", text: handoffText("AI_DONE", "Completed", `Reply ${current}`) } };
+        yield { type: "turn.completed", usage };
+      })() };
+    });
+    const steer = vi.fn(async () => accept);
+    const runner = new TicketRunner({
+      runtimeFactory: () => ({ startThread: () => ({ runStreamed, steer }) }),
+      api, logger: nullLogger(), metrics: new Metrics()
+    });
+    const running = runner.run({ ...makeTicket(), input_revision: 4 }, {
+      runId: "update-test", recovered: false, steering: mailbox, observe: (event) => { observations.push(event); }
+    });
+    await ready.promise;
+    enqueue(mailbox);
+    await vi.waitFor(() => expect(steer).toHaveBeenCalled());
+    finish.resolve(undefined);
+    await expect(running).resolves.toMatchObject({ status: "completed" });
+    return { api, steer, runStreamed, observations };
+  }
+
+  it("sends a comment into the running turn instead of queueing a new turn", async () => {
+    const { api, steer, runStreamed, observations } = await runWithUpdates(true, mailbox => {
+      mailbox.enqueue({ worker_id: "w-1001", input_revision: 5, trigger_comment_id: "11875", content: "Human instruction #11875: work on multiple parts." });
+    });
+    expect(steer).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(steer.mock.calls[0])).toContain("work on multiple parts");
+    expect(runStreamed).toHaveBeenCalledTimes(1);
+    expect(observations.map(event => event.kind)).toContain("revision.delivered");
+    expect(api.reportProgress.mock.calls.filter(([, event]) => event.kind === "steering.applied").map(([, event]) => event.summary))
+      .toEqual([{ input_revision: 5, trigger_comment_id: "11875" }]);
+    expect(api.reportResult.mock.calls[0]?.[1]).toMatchObject({ status: "completed", input_revision: 5, user_message: "Reply 1" });
+  });
+
+  it("sends only the newest of several quick edits", async () => {
+    const { steer, runStreamed } = await runWithUpdates(true, mailbox => {
+      mailbox.enqueue({ worker_id: "w-1001", input_revision: 5, content: "OLD_EDIT" });
+      mailbox.enqueue({ worker_id: "w-1001", input_revision: 6, content: "NEW_EDIT" });
+    });
+    expect(steer).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(steer.mock.calls[0])).toContain("NEW_EDIT");
+    expect(JSON.stringify(steer.mock.calls[0])).not.toContain("OLD_EDIT");
+    expect(runStreamed).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to a new turn after the current one when the runtime rejects the update", async () => {
+    const { api, steer, runStreamed, observations } = await runWithUpdates(false, mailbox => {
+      mailbox.enqueue({ worker_id: "w-1001", input_revision: 5, content: "FALLBACK_EDIT" });
+    });
+    expect(steer).toHaveBeenCalledTimes(1);
+    expect(runStreamed).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(runStreamed.mock.calls[1])).toContain("FALLBACK_EDIT");
+    expect(observations.map(event => event.kind)).toEqual(expect.arrayContaining(["revision.deferred", "revision.delivering"]));
+    expect(api.reportResult.mock.calls[0]?.[1]).toMatchObject({ status: "completed", input_revision: 5, user_message: "Reply 2" });
+  });
+});
+
 describe("TMatrix local steering", () => {
   it.each([true, false])("delivers ordered messages during a quiet active turn (status updates enabled: %s)", async (statusUpdates) => {
     const mailbox = new SteeringMailbox();

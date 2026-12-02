@@ -92,6 +92,7 @@ export interface RunOutcome {
 /** Keeps only the newest edit for one active worker while its current turn runs. */
 export class SteeringMailbox {
   private latest?: SteeringEvent;
+  private readonly deliveredListeners = new Set<(event: SteeringEvent) => void>();
   private readonly local: { id: string; message: string }[] = [];
   private localClosed = false;
   private readonly localListeners = new Set<() => void>();
@@ -126,7 +127,33 @@ export class SteeringMailbox {
   enqueue(event: SteeringEvent): boolean {
     if (event.input_revision <= (this.latest?.input_revision ?? -1)) return false;
     this.latest = event;
+    // Let the supervisor record the receipt before live delivery can start.
+    queueMicrotask(() => { for (const listener of this.localListeners) listener(); });
     return true;
+  }
+
+  /** Takes the newest edit for live delivery into the running turn. */
+  takeRevision(): SteeringEvent | undefined {
+    const latest = this.latest;
+    delete this.latest;
+    return latest;
+  }
+
+  /** Puts back an edit the runtime rejected unless a newer one arrived meanwhile. */
+  returnRevision(event: SteeringEvent): void {
+    if (event.input_revision > (this.latest?.input_revision ?? -1)) this.latest = event;
+  }
+
+  hasRevision(): boolean { return this.latest !== undefined; }
+
+  /** Records an edit the runtime accepted mid-turn so the run treats it as applied. */
+  revisionDelivered(event: SteeringEvent): void {
+    for (const listener of this.deliveredListeners) listener(event);
+  }
+
+  subscribeDelivered(listener: (event: SteeringEvent) => void): () => void {
+    this.deliveredListeners.add(listener);
+    return () => { this.deliveredListeners.delete(listener); };
   }
 
   takeLatestAfter(inputRevision: number): SteeringEvent | undefined {
@@ -234,6 +261,23 @@ export class TicketRunner {
     const statusUpdates = ticket.endpoints.status_update === undefined ? undefined : new StatusUpdateReporter(reporterOptions);
     const replies = statusUpdates ? interimReplies(statusUpdates) : undefined;
     const flushReports = () => Promise.all([statusUpdates?.close(), reporter.flush()]);
+    /** Marks an edit as applied, whether it reached the runtime mid-turn or as its own turn. */
+    const applyRevision = (event: SteeringEvent, live: boolean) => {
+      if (event.input_revision <= processedInputRevision) return;
+      processedInputRevision = event.input_revision;
+      reporter.setInputRevision(processedInputRevision);
+      statusUpdates?.setInputRevision(processedInputRevision);
+      reporter.enqueue("steering.applied", {
+        input_revision: processedInputRevision,
+        ...(event.trigger_comment_id !== undefined ? { trigger_comment_id: event.trigger_comment_id } : {})
+      });
+      log.info({
+        event: "worker.steering_applied",
+        input_revision: processedInputRevision,
+        live
+      }, live ? "Steering input was delivered to the running turn" : "Queued steering input will continue in the current runtime conversation");
+    };
+    const stopApplyingLive = steering.subscribeDelivered(event => applyRevision(event, true));
 
     let threadId: string | undefined;
     let usage: UsageSummary | undefined;
@@ -466,19 +510,7 @@ export class TicketRunner {
             continue;
           }
 
-          processedInputRevision = nextSteering.input_revision;
-          reporter.setInputRevision(processedInputRevision);
-          statusUpdates?.setInputRevision(processedInputRevision);
-          reporter.enqueue("steering.applied", {
-            input_revision: processedInputRevision,
-            ...(nextSteering.trigger_comment_id !== undefined
-              ? { trigger_comment_id: nextSteering.trigger_comment_id }
-              : {})
-          });
-          log.info({
-            event: "worker.steering_applied",
-            input_revision: processedInputRevision
-          }, "Queued steering input will continue in the current runtime conversation");
+          applyRevision(nextSteering, false);
           options.observe?.({ kind: "revision.delivering", text: "Task update queued for the next runtime turn", input_revision: processedInputRevision });
           turnInput = buildSteeringPrompt(nextSteering);
         }
@@ -655,6 +687,7 @@ export class TicketRunner {
 
       return { status: result.status, ...(threadId ? { threadId } : {}) };
     } finally {
+      stopApplyingLive();
       await statusUpdates?.close();
       // Keep the local lease if teardown is unverified: another ticket must
       // not append turns while the prior runtime may still be executing.
@@ -742,31 +775,32 @@ export class TicketRunner {
     let threadId: string | undefined;
     let usage: UsageSummary | undefined;
     let turnCompleted = false;
+    const steerText = async (text: string, notSentMessage: string): Promise<boolean> => {
+      const preparationOptions = {
+        origin: new URL(ticket!.endpoints.history.replace(/^GET\s+/i, "")).origin,
+        fetch: this.fetch, ...(signal ? { signal } : {})
+      };
+      let prepared: Awaited<ReturnType<typeof prepareCodexInput>>;
+      try {
+        prepared = await prepareCodexInput(text, preparationOptions);
+      } catch (cause) {
+        throw new NotSentError(notSentMessage, { cause });
+      }
+      const restoreInput = warning?.submitInput(text);
+      try {
+        const accepted = await thread.steer!(prepared.input, signal ? { signal } : {});
+        if (!accepted) restoreInput?.();
+        return accepted;
+      } catch (cause) {
+        if (cause instanceof NotSentError) restoreInput?.();
+        throw cause;
+      } finally { await prepared.cleanup(); }
+    };
     const live = thread.steer && steering && ticket ? new LiveSteering({
       mailbox: steering,
       observe: async (event) => { await observe?.(event); },
-      deliver: async (message) => {
-        const text = localSteeringPrompt(message, !!replies);
-        const preparationOptions = {
-          origin: new URL(ticket.endpoints.history.replace(/^GET\s+/i, "")).origin,
-          fetch: this.fetch, ...(signal ? { signal } : {})
-        };
-        let prepared: Awaited<ReturnType<typeof prepareCodexInput>>;
-        try {
-          prepared = await prepareCodexInput(text, preparationOptions);
-        } catch (cause) {
-          throw new NotSentError("Local message was not sent", { cause });
-        }
-        const restoreInput = warning?.submitInput(text);
-        try {
-          const accepted = await thread.steer!(prepared.input, signal ? { signal } : {});
-          if (!accepted) restoreInput?.();
-          return accepted;
-        } catch (cause) {
-          if (cause instanceof NotSentError) restoreInput?.();
-          throw cause;
-        } finally { await prepared.cleanup(); }
-      }
+      deliverRevision: (event) => steerText(buildSteeringPrompt(event), "Task update was not sent"),
+      deliver: (message) => steerText(localSteeringPrompt(message, !!replies), "Local message was not sent")
     }) : undefined;
     try {
       const streamed = await thread.runStreamed(input, {

@@ -981,8 +981,8 @@ export class Supervisor {
     if (queued && this.localState) {
       const preview = localPromptPreview(steering.content);
       this.localState.record(worker.workerId, {
-        kind: "revision.queued",
-        text: `Task update received and queued (revision ${steering.input_revision})\n\n${preview.text}` +
+        kind: "revision.received",
+        text: `Task update received (revision ${steering.input_revision})\n\n${preview.text}` +
           (preview.redacted ? "\n\n[Credentials redacted]" : "") +
           (preview.truncated ? "\n\n[Update preview truncated]" : "")
       });

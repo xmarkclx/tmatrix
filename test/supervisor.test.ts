@@ -568,8 +568,8 @@ describe("Supervisor", () => {
       expect(second.steeringEvents).toBe(1);
       const worker = localState.snapshot()[0]!;
       expect(worker.input_revision).toBe(1);
-      expect(worker.activity.filter((event) => event.kind === "revision.queued").map((event) => event.text))
-        .toEqual([`Task update received and queued (revision 2)\n\n${expected}`]);
+      expect(worker.activity.filter((event) => event.kind === "revision.received").map((event) => event.text))
+        .toEqual([`Task update received (revision 2)\n\n${expected}`]);
 
       expect((await supervisor.runOnce()).steeringEvents).toBe(0);
       expect(localState.snapshot()[0]?.activity).toEqual(worker.activity);
