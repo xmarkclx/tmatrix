@@ -4,6 +4,16 @@ import { ownedTicketSchema, pollResponseSchema, steeringEventSchema, ticketSchem
 import { makeTicket } from "./helpers.js";
 
 describe("server identity compatibility", () => {
+  it("preserves additive steering fields and accepts unknown event kinds", () => {
+    const comment = {
+      worker_id: "worker-uuid", input_revision: 5, trigger_comment_id: "9007199254740993",
+      kind: "comment_added", comment_content: "**New instruction**", content: "# Current task"
+    };
+    const unknownKind = { worker_id: "worker-uuid", input_revision: 6, kind: "future_edit", content: "Updated snapshot" };
+    expect(pollResponseSchema.parse({ steering_events: [comment, unknownKind] }).steering_events).toEqual([comment, unknownKind]);
+    expect(steeringEventSchema.safeParse({ ...comment, comment_content: 123 }).success).toBe(false);
+  });
+
   it.each(["01994edd-45af-7baa-a478-628490a83d1a", "550e8400-e29b-41d4-a716-446655440000", 1500000000, 2000000000, Number.MAX_SAFE_INTEGER, "33736", "9007199254740993", "9223372036854775807"])(
     "retains the exact value and type of %s", (id) => {
       expect(externalIdSchema.parse(id)).toBe(id);

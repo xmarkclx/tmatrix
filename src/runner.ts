@@ -30,7 +30,7 @@ import { ProgressReporter } from "./progress.js";
 import { StatusUpdateReporter } from "./status-updates.js";
 import { deliverResult } from "./result-delivery.js";
 import { prepareCodexInput } from "./adapters/codex/prepare-input.js";
-import { conversationReferenceSchema } from "./types.js";
+import { conversationReferenceSchema, isSteeringComment, steeringCommentContent, steeringCommentLabel } from "./types.js";
 import { isProvider, providers, type Provider } from "./runtime-routing.js";
 import type {
   ExecutionProfile,
@@ -49,6 +49,13 @@ const RESULT_ERROR_ID_LIMIT = 120;
 const DEFAULT_WORKING_DIRECTORY = "/tmp";
 const USER_MESSAGE_FORMAT_INSTRUCTION =
   "Keep user_message concise: explain what changed and why, and link the PR and preview when available. Rely on linked PR/CI evidence instead of repeating verification results, diffs, file inventories, or logs. Mention remaining limitations or failures that affect review. For work without a PR, include only the brief evidence needed to assess the result. Technical details are optional; do not add a mandatory accordion or a no-changes statement for routine read-only or follow-up work. Do not copy context_summary, secrets, or hidden reasoning into the visible message.";
+/**
+ * Nobody can answer mid-run: commentary and status updates are one-way, and the
+ * person only gets a reply box once the handoff is posted.
+ */
+const ASK_IN_HANDOFF_INSTRUCTION =
+  "Nobody can reply to you while this run is in progress. Your working text, chat messages and status updates are one-way, and the person can only answer after you return the structured handoff. If you need a human answer before you can continue, do not ask it in working text and then keep working or waiting: stop starting new work, let any background job you started finish or stop it, and return AI_NEEDS_FEEDBACK right away with the questions at the bottom of user_message. For questions that do not block the work, continue on stated assumptions and list them in the handoff.";
+const STEERING_STATUS_HINT = " You can use `post_status_update` to send a short answer mid-work.";
 const HANDOFF_OUTPUT_SCHEMA = {
   type: "object",
   additionalProperties: false,
@@ -83,12 +90,18 @@ export interface RunOutcome {
   threadId?: string;
 }
 
-/** Keeps only the newest edit for one active worker while its current turn runs. */
+/**
+ * Tzu Do steering for one active worker. New comments queue in order; a task
+ * snapshot already contains every earlier comment, so it replaces them.
+ */
 export class SteeringMailbox {
-  private latest?: SteeringEvent;
+  private readonly pending: SteeringEvent[] = [];
+  private readonly deliveredListeners = new Set<(event: SteeringEvent) => void>();
   private readonly local: { id: string; message: string }[] = [];
   private localClosed = false;
   private readonly localListeners = new Set<() => void>();
+
+  constructor(private dispatchedRevision = -1) {}
 
   enqueueLocal(id: string, message: string): boolean {
     if (this.localClosed || this.local.length >= 16) return false;
@@ -118,20 +131,51 @@ export class SteeringMailbox {
   }
 
   enqueue(event: SteeringEvent): boolean {
-    if (event.input_revision <= (this.latest?.input_revision ?? -1)) return false;
-    this.latest = event;
+    if (event.input_revision <= this.dispatchedRevision) return false;
+    const comment = isSteeringComment(event);
+    const first = this.pending[0];
+    if (first && !isSteeringComment(first) && first.input_revision >= event.input_revision) return false;
+    const index = this.pending.findIndex(pending => pending.input_revision >= event.input_revision);
+    if (this.pending[index]?.input_revision === event.input_revision) return false;
+    const position = index < 0 ? this.pending.length : index;
+    if (comment) this.pending.splice(position, 0, event);
+    else this.pending.splice(0, position, event);
+    // Let the supervisor record the receipt before live delivery can start.
+    queueMicrotask(() => { for (const listener of this.localListeners) listener(); });
     return true;
   }
 
+  takeRevision(): SteeringEvent | undefined {
+    const event = this.pending.shift();
+    if (event) this.dispatchedRevision = event.input_revision;
+    return event;
+  }
+
+  returnRevision(event: SteeringEvent): boolean {
+    const first = this.pending[0];
+    if (first && !isSteeringComment(first)) return false;
+    this.pending.unshift(event);
+    return true;
+  }
+
+  hasRevision(): boolean { return this.pending.length > 0; }
+
+  revisionDelivered(event: SteeringEvent): void {
+    for (const listener of this.deliveredListeners) listener(event);
+  }
+
+  subscribeDelivered(listener: (event: SteeringEvent) => void): () => void {
+    this.deliveredListeners.add(listener);
+    return () => { this.deliveredListeners.delete(listener); };
+  }
+
   takeLatestAfter(inputRevision: number): SteeringEvent | undefined {
-    const latest = this.latest;
-    if (!latest) return undefined;
-    delete this.latest;
-    return latest.input_revision > inputRevision ? latest : undefined;
+    while (this.pending[0] && this.pending[0].input_revision <= inputRevision) this.pending.shift();
+    return this.takeRevision();
   }
 
   get latestRevision(): number | undefined {
-    return this.latest?.input_revision;
+    return this.pending.at(-1)?.input_revision;
   }
 }
 
@@ -200,8 +244,8 @@ export class TicketRunner {
     const profile = executionProfile(ticket);
     const startedAtMs = Date.now();
     const startedAt = new Date(startedAtMs).toISOString();
-    const steering = options.steering ?? new SteeringMailbox();
     let processedInputRevision = ticket.input_revision ?? 0;
+    const steering = options.steering ?? new SteeringMailbox(processedInputRevision);
     const log = this.logger.child({
       ticket_id: ticket.ticket_id,
       worker_id: ticket.worker_id,
@@ -228,6 +272,22 @@ export class TicketRunner {
     const statusUpdates = ticket.endpoints.status_update === undefined ? undefined : new StatusUpdateReporter(reporterOptions);
     const replies = statusUpdates ? interimReplies(statusUpdates) : undefined;
     const flushReports = () => Promise.all([statusUpdates?.close(), reporter.flush()]);
+    const applyRevision = (event: SteeringEvent, live: boolean) => {
+      if (event.input_revision <= processedInputRevision) return;
+      processedInputRevision = event.input_revision;
+      reporter.setInputRevision(processedInputRevision);
+      statusUpdates?.setInputRevision(processedInputRevision);
+      reporter.enqueue("steering.applied", {
+        input_revision: processedInputRevision,
+        ...(event.trigger_comment_id !== undefined ? { trigger_comment_id: event.trigger_comment_id } : {})
+      });
+      log.info({
+        event: "worker.steering_applied",
+        input_revision: processedInputRevision,
+        live
+      }, live ? "Steering input was delivered to the running turn" : "Queued steering input will continue in the current runtime conversation");
+    };
+    const stopApplyingLive = steering.subscribeDelivered(event => applyRevision(event, true));
 
     let threadId: string | undefined;
     let usage: UsageSummary | undefined;
@@ -240,6 +300,7 @@ export class TicketRunner {
     let conversationStore = this.conversationStore;
     let lastCompletedRoute: { store: ConversationStore | undefined; threadId: string | undefined } | undefined;
     let pendingLocalMessage: string | undefined;
+    let pendingComment: SteeringEvent | undefined;
 
     const completedResult = (response: Handoff, contextNote?: string): TicketResult => ({
       status: "completed",
@@ -408,6 +469,14 @@ export class TicketRunner {
                 ...event,
                 run_kind: requestedResumeId && event.thread_id === requestedResumeId ? "resumed" : "initial"
               } : event);
+              if (event.kind === "turn.started" && pendingComment) {
+                options.observe?.({
+                  kind: "comment.delivered",
+                  text: `${steeringCommentLabel(pendingComment)} sent in the next runtime turn`,
+                  input_revision: pendingComment.input_revision
+                });
+                pendingComment = undefined;
+              }
             } };
           }
           if (selected && (selected.id !== activeSelection?.id || selected.label !== activeSelection?.label)) {
@@ -460,21 +529,13 @@ export class TicketRunner {
             continue;
           }
 
-          processedInputRevision = nextSteering.input_revision;
-          reporter.setInputRevision(processedInputRevision);
-          statusUpdates?.setInputRevision(processedInputRevision);
-          reporter.enqueue("steering.applied", {
-            input_revision: processedInputRevision,
-            ...(nextSteering.trigger_comment_id !== undefined
-              ? { trigger_comment_id: nextSteering.trigger_comment_id }
-              : {})
-          });
-          log.info({
-            event: "worker.steering_applied",
-            input_revision: processedInputRevision
-          }, "Queued steering input will continue in the current runtime conversation");
-          options.observe?.({ kind: "revision.delivering", text: "Task update queued for the next runtime turn", input_revision: processedInputRevision });
-          turnInput = buildSteeringPrompt(nextSteering);
+          applyRevision(nextSteering, false);
+          if (!isSteeringComment(nextSteering)) {
+            options.observe?.({ kind: "revision.delivering", text: "Task update queued for the next runtime turn", input_revision: processedInputRevision });
+          } else {
+            pendingComment = nextSteering;
+          }
+          turnInput = tzuDoSteeringPrompt(nextSteering, !!statusUpdates);
         }
 
         if (!handoff) {
@@ -649,6 +710,7 @@ export class TicketRunner {
 
       return { status: result.status, ...(threadId ? { threadId } : {}) };
     } finally {
+      stopApplyingLive();
       await statusUpdates?.close();
       // Keep the local lease if teardown is unverified: another ticket must
       // not append turns while the prior runtime may still be executing.
@@ -736,31 +798,32 @@ export class TicketRunner {
     let threadId: string | undefined;
     let usage: UsageSummary | undefined;
     let turnCompleted = false;
+    const steerText = async (text: string, notSentMessage: string): Promise<boolean> => {
+      const preparationOptions = {
+        origin: new URL(ticket!.endpoints.history.replace(/^GET\s+/i, "")).origin,
+        fetch: this.fetch, ...(signal ? { signal } : {})
+      };
+      let prepared: Awaited<ReturnType<typeof prepareCodexInput>>;
+      try {
+        prepared = await prepareCodexInput(text, preparationOptions);
+      } catch (cause) {
+        throw new NotSentError(notSentMessage, { cause });
+      }
+      const restoreInput = warning?.submitInput(text);
+      try {
+        const accepted = await thread.steer!(prepared.input, signal ? { signal } : {});
+        if (!accepted) restoreInput?.();
+        return accepted;
+      } catch (cause) {
+        if (cause instanceof NotSentError) restoreInput?.();
+        throw cause;
+      } finally { await prepared.cleanup(); }
+    };
     const live = thread.steer && steering && ticket ? new LiveSteering({
       mailbox: steering,
       observe: async (event) => { await observe?.(event); },
-      deliver: async (message) => {
-        const text = localSteeringPrompt(message, !!replies);
-        const preparationOptions = {
-          origin: new URL(ticket.endpoints.history.replace(/^GET\s+/i, "")).origin,
-          fetch: this.fetch, ...(signal ? { signal } : {})
-        };
-        let prepared: Awaited<ReturnType<typeof prepareCodexInput>>;
-        try {
-          prepared = await prepareCodexInput(text, preparationOptions);
-        } catch (cause) {
-          throw new NotSentError("Local message was not sent", { cause });
-        }
-        const restoreInput = warning?.submitInput(text);
-        try {
-          const accepted = await thread.steer!(prepared.input, signal ? { signal } : {});
-          if (!accepted) restoreInput?.();
-          return accepted;
-        } catch (cause) {
-          if (cause instanceof NotSentError) restoreInput?.();
-          throw cause;
-        } finally { await prepared.cleanup(); }
-      }
+      deliverRevision: (event) => steerText(tzuDoSteeringPrompt(event, !!replies), "Tzu Do steering input was not sent"),
+      deliver: (message) => steerText(localSteeringPrompt(message, !!replies), "Local message was not sent")
     }) : undefined;
     try {
       const streamed = await thread.runStreamed(input, {
@@ -985,6 +1048,7 @@ function buildPrompt(ticket: Ticket, history: unknown, instructions = ticket.ins
     "",
     ...(ticket.endpoints.status_update === undefined ? [] : STATUS_UPDATE_PROMPT),
     "Return the required structured handoff. Use outcome AI_DONE when the work is ready for user review, or AI_NEEDS_FEEDBACK when a specific human answer is required. Any inherited_context in durable history is branch-specific prior-session evidence; the current ticket and latest human revision override it, and important claims should be verified against the workspace. context_summary is private rolling operational memory attached to the same comment as user_message: record completed work, artifacts, decisions, verification, blockers, and next steps for a fresh worker; keep it as short as useful and normally under 8000 characters, and never include secrets or hidden chain-of-thought. Keep user_message concise and human-facing, and do not duplicate the context summary in it.",
+    ASK_IN_HANDOFF_INSTRUCTION,
     USER_MESSAGE_FORMAT_INSTRUCTION
   ].join("\n");
 }
@@ -1032,6 +1096,7 @@ export function resumedCommentPrompt(updates: string, comment: string, statusUpd
     updates + comment,
     "",
     ...(statusUpdates ? STATUS_UPDATE_PROMPT : []),
+    ASK_IN_HANDOFF_INSTRUCTION,
     "Return the required structured handoff for this comment.",
     "",
     USER_MESSAGE_FORMAT_INSTRUCTION
@@ -1057,10 +1122,22 @@ function buildSteeringPrompt(event: SteeringEvent): string {
     "",
     event.content,
     "",
+    ASK_IN_HANDOFF_INSTRUCTION,
     "Return a fresh structured handoff for this latest revision.",
     "",
     USER_MESSAGE_FORMAT_INSTRUCTION
   ].join("\n");
+}
+
+function tzuDoSteeringPrompt(event: SteeringEvent, statusUpdates: boolean): string {
+  const comment = steeringCommentContent(event);
+  if (comment === undefined) return buildSteeringPrompt(event);
+  const instruction = event.trigger_comment_id == null ? "" : ` (Human instruction #${event.trigger_comment_id})`;
+  return messageSteeringPrompt(
+    `A person posted a new comment on this task while you work${instruction}. Continue the same conversation and apply it before finalizing.`,
+    comment,
+    statusUpdates
+  );
 }
 
 /** Uses a host-valid absolute project path and otherwise falls back safely. */
@@ -1223,6 +1300,10 @@ function observeRuntimeEvent(event: WorkerThreadEvent): WorkerObservation {
 }
 
 function localSteeringPrompt(message: string, statusUpdates: boolean): string {
-  const statusHint = statusUpdates ? " You can use `post_status_update` to send a short answer mid-work." : "";
-  return `The user sent this local TMatrix message. Continue the same conversation and preserve the current task revision.${statusHint} Return the required structured handoff.\n\n${message}`;
+  return messageSteeringPrompt("The user sent this local TMatrix message. Continue the same conversation and preserve the current task revision.", message, statusUpdates);
+}
+
+function messageSteeringPrompt(framing: string, message: string, statusUpdates: boolean): string {
+  const statusHint = statusUpdates ? STEERING_STATUS_HINT : "";
+  return `${framing}${statusHint} ${ASK_IN_HANDOFF_INSTRUCTION} Return the required structured handoff.\n\n${message}`;
 }

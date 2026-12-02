@@ -80,6 +80,8 @@ export const steeringEventSchema = z.object({
   worker_id: z.string().min(1),
   input_revision: z.number().int().nonnegative(),
   content: z.string().min(1),
+  kind: z.string().optional(),
+  comment_content: z.string().optional(),
   trigger_comment_id: externalIdSchema.nullable().optional()
 }).passthrough();
 
@@ -114,6 +116,19 @@ export type OwnedTicket = z.infer<typeof ownedTicketSchema>;
 export type SteeringEvent = z.infer<typeof steeringEventSchema>;
 export type CancellationRequest = z.infer<typeof cancellationRequestSchema>;
 export type PollResponse = z.infer<typeof pollResponseSchema>;
+
+/** A new comment's text, or undefined when the event must be applied as a full task snapshot. */
+export function steeringCommentContent(event: SteeringEvent): string | undefined {
+  return event.kind === "comment_added" && event.comment_content?.trim() ? event.comment_content : undefined;
+}
+
+export function isSteeringComment(event: SteeringEvent): boolean {
+  return steeringCommentContent(event) !== undefined;
+}
+
+export function steeringCommentLabel(event: SteeringEvent): string {
+  return event.trigger_comment_id == null ? "New comment" : `New comment #${event.trigger_comment_id}`;
+}
 
 export function isRecoverableOwnedTicket(ticket: OwnedTicket): ticket is Ticket {
   return typeof ticket.instructions === "string" &&

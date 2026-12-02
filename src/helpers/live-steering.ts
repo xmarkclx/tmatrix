@@ -1,4 +1,5 @@
 import type { WorkerObservation } from "../local-worker-state.js";
+import { isSteeringComment, steeringCommentLabel, type SteeringEvent } from "../types.js";
 
 interface LocalMessage { id: string; message: string }
 interface LocalMailbox {
@@ -6,6 +7,10 @@ interface LocalMailbox {
   returnLocal(message: LocalMessage): void;
   hasLocal(): boolean;
   subscribeLocal(listener: () => void): () => void;
+  takeRevision?(): SteeringEvent | undefined;
+  returnRevision?(event: SteeringEvent): boolean;
+  hasRevision?(): boolean;
+  revisionDelivered?(event: SteeringEvent): void;
 }
 
 /** A failure before any runtime send was attempted. */
@@ -23,6 +28,8 @@ export class LiveSteering {
   constructor(private readonly options: {
     mailbox: LocalMailbox;
     deliver: (message: string) => Promise<boolean>;
+    /** Sends a Tzu Do task update into the running turn instead of waiting for it to end. */
+    deliverRevision?: (event: SteeringEvent) => Promise<boolean>;
     observe: (event: WorkerObservation) => Promise<void>;
   }) {
     this.unsubscribe = options.mailbox.subscribeLocal(() => this.pump());
@@ -50,12 +57,52 @@ export class LiveSteering {
     if (!this.active || this.pending) return;
     this.pending = this.deliverQueued().finally(() => {
       this.pending = undefined;
-      if (this.active && this.options.mailbox.hasLocal()) this.pump();
+      if (this.active && (this.options.mailbox.hasLocal() || this.hasRevision())) this.pump();
     });
+  }
+
+  private hasRevision(): boolean {
+    return !!this.options.deliverRevision && !!this.options.mailbox.hasRevision?.();
+  }
+
+  /**
+   * Returns false when the runtime rejected the update; it then waits in the
+   * mailbox for the next turn. An ambiguous failure is not resent here.
+   */
+  private async deliverRevision(event: SteeringEvent): Promise<boolean> {
+    const { mailbox } = this.options;
+    const revision = { input_revision: event.input_revision };
+    const comment = isSteeringComment(event);
+    const kind = comment ? "comment" : "revision";
+    const label = comment ? steeringCommentLabel(event) : `Task update (revision ${event.input_revision})`;
+    const defer = async (preparationFailed: boolean): Promise<false> => {
+      const returned = mailbox.returnRevision?.(event);
+      this.end();
+      const detail = comment && returned === false ? "is included in the newer task update"
+        : preparationFailed ? "could not be prepared now; it will be sent after the current turn"
+          : "will be sent after the current turn";
+      await this.options.observe({ kind: `${kind}.deferred`, text: `${label} ${detail}`, ...revision });
+      return false;
+    };
+    try {
+      if (!await this.options.deliverRevision!(event)) return defer(false);
+      mailbox.revisionDelivered?.(event);
+      await this.options.observe({ kind: `${kind}.delivered`, text: `${label} sent to the running conversation`, ...revision });
+    } catch (cause) {
+      if (cause instanceof NotSentError) return defer(true);
+      const input = comment ? label : "task update";
+      await this.options.observe({ kind: `${kind}.failed`, text: `Could not confirm ${input} delivery. It will not be resent automatically because the runtime may have received it.`, ...revision });
+    }
+    return true;
   }
 
   private async deliverQueued(): Promise<void> {
     while (this.active) {
+      const revision = this.options.deliverRevision ? this.options.mailbox.takeRevision?.() : undefined;
+      if (revision) {
+        if (!await this.deliverRevision(revision)) return;
+        continue;
+      }
       const local = this.options.mailbox.takeLocal();
       if (!local) return;
       try {
