@@ -106,6 +106,12 @@ if (resume && !existsSync(session)) {
     } }),
     usage: { input_tokens: 10, cache_read_input_tokens: 20, cache_creation_input_tokens: 30, output_tokens: 5 }
   });
+  if (scenario === "stuck-background") {
+    // Like a background shell task blocked on stdin: Claude Code waits for it and never exits.
+    const background = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    writeFileSync("pids", JSON.stringify([process.pid, background.pid]));
+    setInterval(() => {}, 1000);
+  }
 }
 }
 `;
@@ -118,7 +124,7 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
     await Promise.all(dirs.splice(0).map(dir => rm(dir, { recursive: true, force: true })));
   });
 
-  async function fixture(scenario = "normal", environment: Record<string, string> = {}) {
+  async function fixture(scenario = "normal", environment: Record<string, string> = {}, resultExitGraceMs?: number) {
     const dir = await mkdtemp(join(tmpdir(), "tmatrix-claude-test-"));
     dirs.push(dir);
     const executable = join(dir, "fake-claude.mjs");
@@ -132,7 +138,7 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
         ...environment
       },
       logger: { warn() {}, error() {} }
-    }, executable);
+    }, executable, resultExitGraceMs);
     const options: RuntimeThreadOptions = {
       model: "gpt-6-sol",
       modelReasoningEffort: "ultra",
@@ -393,6 +399,22 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
       await runtime.close();
     }
   });
+
+  it("ends the run and stops background processes when Claude stays open after its handoff", async () => {
+    const { dir, runtime, options } = await fixture("stuck-background", {}, 200);
+    try {
+      const thread = runtime.startThread(options);
+      const events = await run(thread);
+      expect(events.filter(event => event.type === "item.completed" && event.item.type === "agent_message")).toMatchObject([
+        { item: { text: '{"outcome":"AI_DONE","context_summary":"durable state","user_message":"All set."}' } }
+      ]);
+      expect(events.at(-1)).toMatchObject({ type: "turn.completed" });
+      const pids: number[] = JSON.parse(await readFile(join(dir, "pids"), "utf8"));
+      for (const pid of pids) expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
+    } finally {
+      await runtime.close();
+    }
+  }, 10_000);
 
   it("stops the worker and its subprocess before resolving close", async () => {
     const { dir, runtime, options } = await fixture("cancel");
