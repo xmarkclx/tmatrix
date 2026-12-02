@@ -27,7 +27,7 @@ describe("StatusUpdateReporter", () => {
     expect(await reporter.post("  Download started  ", "tool")).toEqual({ status: "posted" });
     expect(reportStatusUpdate.mock.calls[0]?.[1]).toEqual({
       id: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/),
-      occurred_at: "2026-11-30T14:00:00.000Z", text: "Download started"
+      occurred_at: "2026-11-30T14:00:00.000Z", text: "Download started", source: "tool"
     });
     expect(await reporter.post("Half done", "reply")).toEqual({
       status: "queued", send_after_seconds: 30, replaced_previous: false
@@ -41,11 +41,21 @@ describe("StatusUpdateReporter", () => {
     await vi.advanceTimersByTimeAsync(19_999);
     expect(reportStatusUpdate.mock.calls.map(([, update]) => update.text)).toEqual(["Download started"]);
     await vi.advanceTimersByTimeAsync(1);
-    expect(reportStatusUpdate.mock.calls.map(([ticket, update]) => [ticket.input_revision, update.occurred_at, update.text])).toEqual([
-      [1, "2026-11-30T14:00:00.000Z", "Download started"],
-      [3, "2026-11-30T14:00:10.000Z", prefix + "…"]
+    expect(reportStatusUpdate.mock.calls.map(([ticket, update]) => [ticket.input_revision, update.occurred_at, update.text, update.source])).toEqual([
+      [1, "2026-11-30T14:00:00.000Z", "Download started", "tool"],
+      [3, "2026-11-30T14:00:10.000Z", prefix + "…", "reply"]
     ]);
     expect(metrics.snapshot().counters).toMatchObject({ status_update_sent: 2, status_update_failed: 0, status_update_dropped: 1 });
+    await reporter.close();
+  });
+
+  it.each(["tool", "reply", "commentary"] as const)("redacts %s updates before truncation", async (source) => {
+    const { reporter, reportStatusUpdate } = setup();
+    const prefix = "x".repeat(1_980);
+    const text = `${prefix} tzu_live_synthetic_credential_for_this_test`;
+
+    expect(await reporter.post(text, source)).toEqual({ status: "posted" });
+    expect(reportStatusUpdate.mock.calls[0]?.[1]).toMatchObject({ text: `${prefix} [redacted]`, source });
     await reporter.close();
   });
 
@@ -128,14 +138,18 @@ describe("StatusUpdateReporter", () => {
     expect(await reporter.post("Checking", "commentary")).toEqual({
       status: "queued", send_after_seconds: 0, replaced_previous: false
     });
-    expect(await reporter.post("  Comparing results  ", "commentary")).toMatchObject({ status: "queued" });
+    expect(await reporter.post("  Comparing results with Bearer synthetic-fixture  ", "commentary")).toMatchObject({ status: "queued" });
     expect(reportStatusUpdate.mock.calls.map(([, update]) => update.text)).toEqual(["Starting"]);
     first.resolve();
     expect(await sending).toEqual({ status: "posted" });
     expect(reportStatusUpdate.mock.calls.map(([, update]) => update.text)).toEqual(["Starting", "Checking"]);
     second.resolve();
     await vi.advanceTimersByTimeAsync(0);
-    expect(reportStatusUpdate.mock.calls.map(([, update]) => update.text)).toEqual(["Starting", "Checking", "Comparing results"]);
+    expect(reportStatusUpdate.mock.calls.map(([, update]) => [update.source, update.text])).toEqual([
+      ["commentary", "Starting"],
+      ["commentary", "Checking"],
+      ["commentary", "Comparing results with Bearer [redacted]"]
+    ]);
     await reporter.close();
   });
 
