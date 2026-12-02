@@ -11,7 +11,7 @@ import type { RuntimeThreadOptions, ThreadLike, WorkerThreadEvent } from "../src
 vi.mock("node:child_process", { spy: true });
 
 const cli = String.raw`#!/usr/bin/env node
-import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, openSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 
@@ -112,6 +112,13 @@ if (resume && !existsSync(session)) {
     writeFileSync("pids", JSON.stringify([process.pid, background.pid]));
     setInterval(() => {}, 1000);
   }
+  if (scenario === "busy-background") {
+    // A background job that keeps writing output for a while, then finishes; Claude Code exits after it.
+    const background = spawn(process.execPath, ["-e",
+      "let n = 0; const t = setInterval(() => { console.log('progress ' + n); if (++n === 12) { clearInterval(t); console.log('done'); } }, 50);"],
+    { stdio: ["ignore", openSync("background.log", "a"), "ignore"] });
+    background.once("exit", () => process.exit(0));
+  }
 }
 }
 `;
@@ -124,7 +131,7 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
     await Promise.all(dirs.splice(0).map(dir => rm(dir, { recursive: true, force: true })));
   });
 
-  async function fixture(scenario = "normal", environment: Record<string, string> = {}, resultExitGraceMs?: number) {
+  async function fixture(scenario = "normal", environment: Record<string, string> = {}, afterReply?: { quietMs: number; limitMs: number }) {
     const dir = await mkdtemp(join(tmpdir(), "tmatrix-claude-test-"));
     dirs.push(dir);
     const executable = join(dir, "fake-claude.mjs");
@@ -138,7 +145,7 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
         ...environment
       },
       logger: { warn() {}, error() {} }
-    }, executable, resultExitGraceMs);
+    }, executable, afterReply);
     const options: RuntimeThreadOptions = {
       model: "gpt-6-sol",
       modelReasoningEffort: "ultra",
@@ -401,7 +408,7 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
   });
 
   it("ends the run and stops background processes when Claude stays open after its handoff", async () => {
-    const { dir, runtime, options } = await fixture("stuck-background", {}, 200);
+    const { dir, runtime, options } = await fixture("stuck-background", {}, { quietMs: 200, limitMs: 60_000 });
     try {
       const thread = runtime.startThread(options);
       const events = await run(thread);
@@ -411,6 +418,18 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
       expect(events.at(-1)).toMatchObject({ type: "turn.completed" });
       const pids: number[] = JSON.parse(await readFile(join(dir, "pids"), "utf8"));
       for (const pid of pids) expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
+    } finally {
+      await runtime.close();
+    }
+  }, 10_000);
+
+  it("keeps a finished run open while a background process is still writing output", async () => {
+    const { dir, runtime, options } = await fixture("busy-background", {}, { quietMs: 200, limitMs: 60_000 });
+    try {
+      const events = await run(runtime.startThread(options));
+      expect(events.at(-1)).toMatchObject({ type: "turn.completed" });
+      // The job ran past several quiet windows and finished on its own instead of being stopped.
+      expect(await readFile(join(dir, "background.log"), "utf8")).toMatch(/progress 11\ndone\n$/);
     } finally {
       await runtime.close();
     }
