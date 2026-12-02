@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Logger } from "pino";
 import type { TicketApi } from "./api-client.js";
 import { errorContext, WorkerError } from "./errors.js";
+import { redactSecrets } from "./helpers/redact-secrets.js";
 import type { Metrics } from "./metrics.js";
 import type { StatusUpdate, Ticket } from "./types.js";
 
@@ -19,7 +20,7 @@ export type StatusUpdateResult =
   | { status: "rejected"; reason: "limit" | "empty" | "closed" | "queue_full" }
   | { status: "failed" };
 
-type PendingUpdate = { update: StatusUpdate; source: "tool" | "reply" | "commentary" };
+type PendingUpdate = StatusUpdate & Required<Pick<StatusUpdate, "source">>;
 type Clock = { now(): number; setTimeout: typeof setTimeout; clearTimeout: typeof clearTimeout };
 
 export class StatusUpdateReporter {
@@ -74,13 +75,14 @@ export class StatusUpdateReporter {
 
     const trimmed = text.trim();
     if (!trimmed) return { status: "rejected", reason: "empty" };
-    const bounded = trimmed.length <= STATUS_UPDATE_TEXT_LIMIT ? trimmed
-      : trimmed.slice(0, STATUS_UPDATE_TEXT_LIMIT - 1).replace(/[\uD800-\uDBFF]$/, "").trimEnd() + "…";
+    const redacted = redactSecrets(trimmed);
+    const bounded = redacted.length <= STATUS_UPDATE_TEXT_LIMIT ? redacted
+      : redacted.slice(0, STATUS_UPDATE_TEXT_LIMIT - 1).replace(/[\uD800-\uDBFF]$/, "").trimEnd() + "…";
     const now = this.clock.now();
-    const next: PendingUpdate = { source, update: {
-      id: randomUUID(), occurred_at: new Date(now).toISOString(), text: bounded,
+    const next: PendingUpdate = {
+      id: randomUUID(), occurred_at: new Date(now).toISOString(), text: bounded, source,
       ...(replyToCommentId === undefined ? {} : { reply_to_comment_id: replyToCommentId })
-    } };
+    };
     if (source === "commentary") {
       if (!this.inFlight && this.answers.length === 0) return this.send(next);
       if (this.commentary.length >= MAX_QUEUED_COMMENTARY) {
@@ -158,7 +160,8 @@ export class StatusUpdateReporter {
     }, Math.max(0, this.nextPostAt - this.clock.now()));
   }
 
-  private send({ update, source }: PendingUpdate): Promise<StatusUpdateResult> {
+  private send(update: PendingUpdate): Promise<StatusUpdateResult> {
+    const { source } = update;
     // Each send owns the timer; schedule() arms the next one after this request settles.
     this.clock.clearTimeout(this.timer);
     this.timer = undefined;

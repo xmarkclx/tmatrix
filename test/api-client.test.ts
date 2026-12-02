@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { ApiClient } from "../src/api-client.js";
 import { Metrics } from "../src/metrics.js";
 import { nullLogger } from "../src/logger.js";
+import { StatusUpdateReporter } from "../src/status-updates.js";
 import { ticketSchema } from "../src/types.js";
 import { makeCancellation, makeConfig, makeStatusTicket, makeTicket, statusUpdateBinding } from "./helpers.js";
 
@@ -10,21 +11,25 @@ describe("ApiClient", () => {
     const fetch = vi.fn<typeof globalThis.fetch>()
       .mockResolvedValueOnce(new Response(null, { status: 503 }))
       .mockResolvedValueOnce(Response.json({ success: true, comment_id: "comment-1" }));
-    const client = new ApiClient({
-      config: makeConfig(), logger: nullLogger(), metrics: new Metrics(), fetch, sleep: async () => undefined
-    });
+    const logger = nullLogger();
+    const metrics = new Metrics();
+    const client = new ApiClient({ config: makeConfig(), logger, metrics, fetch, sleep: async () => undefined });
     expect(ticketSchema.parse(makeTicket()).endpoints).not.toHaveProperty("status_update");
     const ticket = ticketSchema.parse({ ...makeStatusTicket(), input_revision: 9 });
-    const update = { id: "57a2a78b-74cc-4b85-b9f5-012b3e1ac620", occurred_at: "2026-11-30T14:00:00.000Z", text: "Download 96% done" };
+    const reporter = new StatusUpdateReporter({ api: client, ticket, logger, metrics, inputRevision: 9 });
 
-    await client.reportStatusUpdate(ticket, update);
+    expect(await reporter.post("Download 96% done. password=synthetic-fixture", "commentary")).toEqual({ status: "posted" });
+    await reporter.close();
 
-    expect(fetch.mock.calls.map(([url, init]) => [url, init?.method, JSON.parse(String(init?.body))])).toEqual(
-      Array.from({ length: 2 }, () => [statusUpdateBinding.slice(5), "POST", {
-        ticket_id: "T-1001", worker_id: "w-1001", instance_id: "test-instance", swarm_id: "test-swarm",
-        input_revision: 9, update
-      }])
-    );
+    const requests = fetch.mock.calls.map(([url, init]) => [url, init?.method, JSON.parse(String(init?.body))]);
+    expect(requests[0]).toEqual([statusUpdateBinding.slice(5), "POST", {
+      ticket_id: "T-1001", worker_id: "w-1001", instance_id: "test-instance", swarm_id: "test-swarm",
+      input_revision: 9, update: {
+        id: expect.stringMatching(/^[0-9a-f-]{36}$/), occurred_at: expect.any(String),
+        source: "commentary", text: "Download 96% done. password=[redacted]"
+      }
+    }]);
+    expect(requests).toEqual([requests[0], requests[0]]);
   });
 
   it("requires a same-origin POST binding and does not retry a server cap", async () => {
