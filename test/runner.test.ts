@@ -106,6 +106,7 @@ describe("TicketRunner", () => {
 
     expect(outcome.status).toBe("completed");
     expect(String(capture.prompts?.[0]).includes("## Status updates")).toBe(enabled);
+    expect(String(capture.prompts?.[0])).toContain("Nobody can reply to you while this run is in progress.");
     expect(String(capture.prompts?.[0]).includes("Your working commentary also appears in the task thread.")).toBe(enabled);
     expect(capture.threadOptions).toEqual(enabled
       ? expect.objectContaining({ postStatusUpdate: expect.any(Function) })
@@ -966,6 +967,7 @@ describe("TMatrix local steering", () => {
     expect(sent[0]).toContain("LOCAL_GUIDANCE_ONE");
     expect(sent[1]).toContain("LOCAL_GUIDANCE_TWO");
     expect(sent.map(prompt => prompt.includes("post_status_update"))).toEqual([statusUpdates, statusUpdates]);
+    expect(sent.map(prompt => prompt.includes("return AI_NEEDS_FEEDBACK right away"))).toEqual([true, true]);
     finish.resolve(undefined);
     await expect(running).resolves.toMatchObject({ status: "completed", threadId: "existing-thread" });
     expect(runStreamed).toHaveBeenCalledTimes(1);

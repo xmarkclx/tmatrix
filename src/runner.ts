@@ -49,6 +49,12 @@ const RESULT_ERROR_ID_LIMIT = 120;
 const DEFAULT_WORKING_DIRECTORY = "/tmp";
 const USER_MESSAGE_FORMAT_INSTRUCTION =
   "Keep user_message concise: explain what changed and why, and link the PR and preview when available. Rely on linked PR/CI evidence instead of repeating verification results, diffs, file inventories, or logs. Mention remaining limitations or failures that affect review. For work without a PR, include only the brief evidence needed to assess the result. Technical details are optional; do not add a mandatory accordion or a no-changes statement for routine read-only or follow-up work. Do not copy context_summary, secrets, or hidden reasoning into the visible message.";
+/**
+ * Nobody can answer mid-run: commentary and status updates are one-way, and the
+ * person only gets a reply box once the handoff is posted.
+ */
+const ASK_IN_HANDOFF_INSTRUCTION =
+  "Nobody can reply to you while this run is in progress. Your working text, chat messages and status updates are one-way, and the person can only answer after you return the structured handoff. If you need a human answer before you can continue, do not ask it in working text and then keep working or waiting: stop starting new work, let any background job you started finish or stop it, and return AI_NEEDS_FEEDBACK right away with the questions at the bottom of user_message. For questions that do not block the work, continue on stated assumptions and list them in the handoff.";
 const HANDOFF_OUTPUT_SCHEMA = {
   type: "object",
   additionalProperties: false,
@@ -985,6 +991,7 @@ function buildPrompt(ticket: Ticket, history: unknown, instructions = ticket.ins
     "",
     ...(ticket.endpoints.status_update === undefined ? [] : STATUS_UPDATE_PROMPT),
     "Return the required structured handoff. Use outcome AI_DONE when the work is ready for user review, or AI_NEEDS_FEEDBACK when a specific human answer is required. Any inherited_context in durable history is branch-specific prior-session evidence; the current ticket and latest human revision override it, and important claims should be verified against the workspace. context_summary is private rolling operational memory attached to the same comment as user_message: record completed work, artifacts, decisions, verification, blockers, and next steps for a fresh worker; keep it as short as useful and normally under 8000 characters, and never include secrets or hidden chain-of-thought. Keep user_message concise and human-facing, and do not duplicate the context summary in it.",
+    ASK_IN_HANDOFF_INSTRUCTION,
     USER_MESSAGE_FORMAT_INSTRUCTION
   ].join("\n");
 }
@@ -1032,6 +1039,7 @@ export function resumedCommentPrompt(updates: string, comment: string, statusUpd
     updates + comment,
     "",
     ...(statusUpdates ? STATUS_UPDATE_PROMPT : []),
+    ASK_IN_HANDOFF_INSTRUCTION,
     "Return the required structured handoff for this comment.",
     "",
     USER_MESSAGE_FORMAT_INSTRUCTION
@@ -1057,6 +1065,7 @@ function buildSteeringPrompt(event: SteeringEvent): string {
     "",
     event.content,
     "",
+    ASK_IN_HANDOFF_INSTRUCTION,
     "Return a fresh structured handoff for this latest revision.",
     "",
     USER_MESSAGE_FORMAT_INSTRUCTION
@@ -1224,5 +1233,5 @@ function observeRuntimeEvent(event: WorkerThreadEvent): WorkerObservation {
 
 function localSteeringPrompt(message: string, statusUpdates: boolean): string {
   const statusHint = statusUpdates ? " You can use `post_status_update` to send a short answer mid-work." : "";
-  return `The user sent this local TMatrix message. Continue the same conversation and preserve the current task revision.${statusHint} Return the required structured handoff.\n\n${message}`;
+  return `The user sent this local TMatrix message. Continue the same conversation and preserve the current task revision.${statusHint} ${ASK_IN_HANDOFF_INSTRUCTION} Return the required structured handoff.\n\n${message}`;
 }

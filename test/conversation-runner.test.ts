@@ -115,6 +115,7 @@ describe("conversation continuity across worker tickets", () => {
     await run.runner.run({ ...ticket("explicit"), conversation, trigger_comment_id: "trigger" }, { runId: "explicit", recovered: false });
     expect(run.calls).toEqual([{ kind: "resume", id: "server-thread" }]);
     expect(run.prompts[0]).toBe(resumedCommentPrompt("", "Continue"));
+    expect(run.prompts[0]).toContain("Nobody can reply to you while this run is in progress.");
     expect(run.results[0]?.conversation).toEqual(conversation);
   });
 
