@@ -211,6 +211,7 @@ describe("ApiClient", () => {
       status: "completed",
       input_revision: 9,
       outcome: "AI_DONE",
+      close_task: true,
       context_summary: "Completed the task.",
       user_message: "Ready for review.",
       final_response: "Ready for review.",
@@ -246,6 +247,7 @@ describe("ApiClient", () => {
     expect(resultBody).toMatchObject({
       input_revision: 9,
       outcome: "AI_DONE",
+      close_task: true,
       context_summary: "Completed the task.",
       user_message: "Ready for review."
     });

@@ -70,12 +70,14 @@ const usage = {
 function handoffText(
   outcome: "AI_DONE" | "AI_NEEDS_FEEDBACK",
   contextSummary: string,
-  userMessage: string
+  userMessage: string,
+  closeTask?: boolean
 ): string {
   return JSON.stringify({
     outcome,
     context_summary: contextSummary,
-    user_message: userMessage
+    user_message: userMessage,
+    close_task: closeTask
   });
 }
 
@@ -330,6 +332,7 @@ describe("TicketRunner", () => {
     expect(outcome).toEqual({ status: "completed", threadId: "thread-1" });
     expect(capture.prompts?.[0]).toContain("Create HelloWorld.md");
     expect(capture.prompts?.[0]).toContain("Prior worker created the branch.");
+    expect(capture.prompts?.[0]).toContain("close_task");
     expect(capture.threadOptions).toMatchObject({
       model: "gpt-5.6-sol",
       modelReasoningEffort: "medium",
@@ -368,11 +371,44 @@ describe("TicketRunner", () => {
       thread_id: "thread-1",
       usage
     });
+    expect(api.reportResult.mock.calls[0]![1]).not.toHaveProperty("close_task");
     expect(capture.turnOptions?.[0]).toMatchObject({
       outputSchema: {
-        required: ["outcome", "context_summary", "user_message"]
+        additionalProperties: false,
+        required: ["outcome", "context_summary", "user_message", "close_task"],
+        properties: { close_task: { type: "boolean" } }
       }
     });
+  });
+
+  it.each([
+    { outcome: "AI_DONE" as const, closeTask: true, expectedClose: true },
+    { outcome: "AI_DONE" as const, closeTask: false, expectedClose: false },
+    { outcome: "AI_NEEDS_FEEDBACK" as const, closeTask: true, expectedClose: false }
+  ])("reports closure=$expectedClose for $outcome with close_task=$closeTask", async ({ outcome, closeTask, expectedClose }) => {
+    const api = apiMock();
+    const runner = new TicketRunner({
+      codexFactory: () => codexMock([[
+        { type: "item.completed", item: {
+          id: "close-task", type: "agent_message",
+          text: handoffText(outcome, "Handoff context", "Task update.", closeTask)
+        } },
+        { type: "turn.completed", usage }
+      ]], {}),
+      api,
+      logger: nullLogger(),
+      metrics: new Metrics()
+    });
+
+    await runner.run(makeTicket({ instructions: "Close the task when the work is complete." }), { runId: "close-task", recovered: false });
+
+    const result = api.reportResult.mock.calls[0]![1];
+    expect(result).toMatchObject({ status: "completed", outcome });
+    if (expectedClose) {
+      expect(result).toHaveProperty("close_task", true);
+    } else {
+      expect(result).not.toHaveProperty("close_task");
+    }
   });
 
   it("attaches each trusted Markdown image once and removes its temporary file", async () => {

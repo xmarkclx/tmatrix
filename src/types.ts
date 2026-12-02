@@ -160,6 +160,7 @@ export interface TicketResult {
   status: "completed" | "failed";
   input_revision: number;
   outcome?: "AI_DONE" | "AI_NEEDS_FEEDBACK";
+  close_task?: boolean;
   context_summary?: string;
   user_message?: string;
   final_response?: string;
