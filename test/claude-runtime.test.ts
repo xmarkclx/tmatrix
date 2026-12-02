@@ -106,6 +106,25 @@ if (resume && !existsSync(session)) {
     } }),
     usage: { input_tokens: 10, cache_read_input_tokens: 20, cache_creation_input_tokens: 30, output_tokens: 5 }
   });
+  if (scenario === "stuck-background") {
+    // Like codex exec started without < /dev/null: blocked reading a stdin pipe nobody writes to.
+    // Claude Code waits for it and never exits.
+    const background = spawn(process.execPath, ["-e", "require('node:fs').readFileSync(0)"], { stdio: ["pipe", "ignore", "ignore"] });
+    writeFileSync("pids", JSON.stringify([process.pid, background.pid]));
+    setInterval(() => {}, 1000);
+  }
+  if (scenario === "lingering") {
+    // Claude Code prints a trailing non-turn event, then stays open with nothing left to run.
+    output({ type: "system", subtype: "status" });
+    writeFileSync("pids", JSON.stringify([process.pid]));
+    setInterval(() => {}, 1000);
+  }
+  if (scenario === "silent-background") {
+    // A long job that prints nothing while it waits, then finishes; Claude Code exits after it.
+    const background = spawn(process.execPath, ["-e",
+      "setTimeout(() => require('node:fs').writeFileSync('background.done', 'done'), 800)"], { stdio: "ignore" });
+    background.once("exit", () => process.exit(0));
+  }
 }
 }
 `;
@@ -118,7 +137,7 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
     await Promise.all(dirs.splice(0).map(dir => rm(dir, { recursive: true, force: true })));
   });
 
-  async function fixture(scenario = "normal", environment: Record<string, string> = {}) {
+  async function fixture(scenario = "normal", environment: Record<string, string> = {}, afterReplyCheckMs?: number) {
     const dir = await mkdtemp(join(tmpdir(), "tmatrix-claude-test-"));
     dirs.push(dir);
     const executable = join(dir, "fake-claude.mjs");
@@ -132,7 +151,7 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
         ...environment
       },
       logger: { warn() {}, error() {} }
-    }, executable);
+    }, executable, afterReplyCheckMs);
     const options: RuntimeThreadOptions = {
       model: "gpt-6-sol",
       modelReasoningEffort: "ultra",
@@ -393,6 +412,35 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
       await runtime.close();
     }
   });
+
+  // Background processes can only be inspected on Linux; elsewhere the run waits for Claude Code to exit.
+  it.skipIf(process.platform !== "linux").each(["stuck-background", "lingering"])("ends the run and stops Claude after its handoff (%s)", async (scenario) => {
+    const { dir, runtime, options } = await fixture(scenario, {}, 100);
+    try {
+      const thread = runtime.startThread(options);
+      const events = await run(thread);
+      expect(events.filter(event => event.type === "item.completed" && event.item.type === "agent_message")).toMatchObject([
+        { item: { text: '{"outcome":"AI_DONE","context_summary":"durable state","user_message":"All set."}' } }
+      ]);
+      expect(events.at(-1)).toMatchObject({ type: "turn.completed" });
+      const pids: number[] = JSON.parse(await readFile(join(dir, "pids"), "utf8"));
+      for (const pid of pids) expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
+    } finally {
+      await runtime.close();
+    }
+  }, 10_000);
+
+  it("keeps a finished run open while a silent background job is still running", async () => {
+    const { dir, runtime, options } = await fixture("silent-background", {}, 100);
+    try {
+      const events = await run(runtime.startThread(options));
+      expect(events.at(-1)).toMatchObject({ type: "turn.completed" });
+      // The job outlasted several checks without output and finished on its own instead of being stopped.
+      expect(await readFile(join(dir, "background.done"), "utf8")).toBe("done");
+    } finally {
+      await runtime.close();
+    }
+  }, 10_000);
 
   it("stops the worker and its subprocess before resolving close", async () => {
     const { dir, runtime, options } = await fixture("cancel");

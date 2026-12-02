@@ -62,7 +62,7 @@ export class LiveSteering {
         if (!await this.options.deliver(local.message)) {
           this.options.mailbox.returnLocal(local);
           this.end();
-          await this.options.observe({ kind: "steering.deferred", text: "Live steering was not accepted. Message will be sent in this conversation's next turn.", steering_id: local.id });
+          await this.options.observe({ kind: "steering.deferred", text: "The worker already replied, so this message will start its next turn once the current run finishes.", steering_id: local.id });
           return;
         }
         this.received.add(local.id);

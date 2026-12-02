@@ -12,6 +12,7 @@ import type {
 import { startStatusUpdateMcp } from "../../status-update-mcp.js";
 import { assistantActivity, toolResultActivity, type ToolNames } from "./activity.js";
 import { RuntimeProcess, confirmLeaseStopped } from "../process.js";
+import { backgroundState, watchBackground } from "../background-activity.js";
 import { modelProvider } from "../../runtime-routing.js";
 
 const sessionIdSchema = z.uuid();
@@ -60,12 +61,21 @@ const imageTypes = new Map([
 ]);
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const MAX_IMAGE_TOTAL_BYTES = 7 * 1024 * 1024;
+/**
+ * Claude Code waits for its background shells before exiting, so a background
+ * command blocked on input nothing will send (`codex exec` without `< /dev/null`)
+ * would keep a finished run open and hold every later message in the queue. After
+ * a reply, the background processes are checked at this interval; working ones
+ * are waited on however long they take.
+ */
+export const AFTER_REPLY_CHECK_MS = 60_000;
 
 export function claudeModel(model: string): string {
   return modelProvider(model) === "codex" ? "sonnet" : model;
 }
 
-export function createClaudeRuntime(context: AdapterContext, executable: string): ReturnType<RuntimeCreator> {
+export function createClaudeRuntime(context: AdapterContext, executable: string,
+  afterReplyCheckMs = AFTER_REPLY_CHECK_MS): ReturnType<RuntimeCreator> {
   const environment: Record<string, string> = { ...context.environment, DISABLE_AUTOUPDATER: "1" };
   delete environment.CLAUDECODE;
   delete environment.API_KEY;
@@ -161,6 +171,11 @@ export function createClaudeRuntime(context: AdapterContext, executable: string)
       turn.signal?.addEventListener("abort", abort, { once: true });
       let connected = false;
       let result: ClaudeResult | undefined;
+      /** Set when the process was stopped because it stayed open after its last reply. */
+      let reaped = false;
+      /** True between a reply and the next sign of a new turn (init, assistant or tool result). */
+      let replied = false;
+      let reaper: { cancel(): void } | undefined;
       const usage = { input_tokens: 0, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0 };
       try {
         ensureOpen(turn.signal);
@@ -175,6 +190,7 @@ export function createClaudeRuntime(context: AdapterContext, executable: string)
             if (!init.success || init.data.session_id !== sessionId) {
               throw turnFailure("Claude Code connected to an unexpected conversation");
             }
+            replied = false;
             if (connected) continue;
             connected = true;
             resume = true;
@@ -183,11 +199,13 @@ export function createClaudeRuntime(context: AdapterContext, executable: string)
             ensureOpen(turn.signal);
             yield { type: "turn.started" };
           } else if (event.type === "assistant" && connected) {
+            replied = false;
             const assistant = assistantSchema.safeParse(event);
             if (assistant.success && assistant.data.session_id === sessionId) {
               yield* assistantActivity(assistant.data.message.content, tools);
             }
           } else if (event.type === "user" && connected) {
+            replied = false;
             const user = userSchema.safeParse(event);
             if (user.success && user.data.session_id === sessionId && Array.isArray(user.data.message.content)) {
               yield* toolResultActivity(user.data.message.content, tools);
@@ -200,6 +218,24 @@ export function createClaudeRuntime(context: AdapterContext, executable: string)
             result = parsed.data;
             if (inbox === child) inbox = undefined;
             child.endInput();
+            replied = true;
+            const pid = child.pid;
+            // One watcher per process. While Claude Code is answering a message it had
+            // already received, it is never treated as idle.
+            reaper ??= watchBackground({
+              intervalMs: afterReplyCheckMs,
+              state: async () => !replied || pid === undefined ? "unknown" : backgroundState(pid),
+              onWaiting: () => context.logger.warn({ event: "claude.waiting_on_background" },
+                "Claude Code replied and is waiting for its background processes to finish"),
+              onIdle: (reason) => {
+                reaped = true;
+                context.logger.warn({ event: "claude.stopped_after_result", reason },
+                  reason === "stuck"
+                    ? "Claude Code's background processes are blocked waiting for input after its last reply; stopping them"
+                    : "Claude Code stayed open after its last reply with nothing left to run; stopping it");
+                void child.stop().catch(() => undefined);
+              }
+            });
             const cached = result.usage?.cache_read_input_tokens ?? 0;
             const written = result.usage?.cache_creation_input_tokens ?? 0;
             usage.input_tokens += (result.usage?.input_tokens ?? 0) + cached + written;
@@ -213,6 +249,7 @@ export function createClaudeRuntime(context: AdapterContext, executable: string)
           }
         }
 
+        reaper?.cancel();
         const exit = await child.exit;
         ensureOpen(turn.signal);
         if (exit.kind === "unavailable") {
@@ -231,7 +268,8 @@ export function createClaudeRuntime(context: AdapterContext, executable: string)
             result?.result === "Not logged in · Please run /login") {
           throw turnFailure("Claude Code authentication failed. Check the worker account's Claude Code sign-in or API credentials.");
         }
-        if (exit.code !== 0 || child.inputFailed || result?.is_error) {
+        // A reaped process exits by signal after a complete reply; that exit is not a failure.
+        if ((!reaped && (exit.code !== 0 || child.inputFailed)) || result?.is_error) {
           throw turnFailure("Claude Code ended the turn with an error");
         }
         if (!connected || !result || result.subtype !== "success") {
@@ -239,6 +277,7 @@ export function createClaudeRuntime(context: AdapterContext, executable: string)
         }
         return { ...result, usage };
       } finally {
+        reaper?.cancel();
         if (inbox === child) inbox = undefined;
         turn.signal?.removeEventListener("abort", abort);
         await child.stop();

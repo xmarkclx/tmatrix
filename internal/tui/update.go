@@ -468,7 +468,7 @@ func steeringLabel(status string) string {
 	case "responded", "response_observed":
 		return "Message response observed."
 	case "queued":
-		return "Message queued for delivery to this conversation; waiting for runtime receipt."
+		return "Message queued. It joins the current turn if the worker is still working, or starts the next turn once the current run finishes."
 	case "failed":
 		return "Message could not be completed. Check activity for any runtime receipt."
 	default:
