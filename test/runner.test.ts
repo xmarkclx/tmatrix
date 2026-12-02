@@ -1,9 +1,10 @@
-import { access, mkdtemp, readFile } from "node:fs/promises";
+import { access, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Input } from "@openai/codex-sdk";
 import { describe, expect, it, vi } from "vitest";
 import type { TicketApi } from "../src/api-client.js";
+import { ConversationStore } from "../src/conversation-store.js";
 import { RunCancellationError } from "../src/errors.js";
 import { nullLogger } from "../src/logger.js";
 import { Metrics } from "../src/metrics.js";
@@ -79,13 +80,21 @@ function handoffText(
 }
 
 describe("TicketRunner", () => {
-  it.each([true, false])("gates reply updates, the MCP callback and the prompt by the endpoint (%s)", async (enabled) => {
+  it.each([true, false])("gates status updates, the MCP callback and the prompt by the endpoint (%s)", async (enabled) => {
     const api = apiMock();
     const capture: CodexCapture = {};
     const codex = codexMock([[
-      { type: "item.completed", item: { id: "opening", type: "agent_message", text: "Checking the download" } },
+      { type: "item.completed", item: { id: "opening", type: "agent_message", text: "  Checking the download  " } },
+      { type: "item.completed", item: { id: "empty", type: "agent_message", text: "  " } },
       { type: "item.completed", item: { id: "first", type: "agent_message", text: handoffText("AI_DONE", "Private context", "Download finished.") } },
       { type: "item.completed", item: { id: "plain", type: "agent_message", text: "Plain commentary" } },
+      { type: "local.activity", kind: "claude.assistant", text: "  Checking the report  " },
+      { type: "local.activity", kind: "claude.assistant", text: "  " },
+      { type: "local.activity", kind: "claude.assistant", text: handoffText("AI_DONE", "Private context", "Structured assistant block.") },
+      { type: "local.activity", kind: "claude.tool", text: "Read the report" },
+      { type: "local.activity", kind: "claude.todo", text: "Review the report" },
+      { type: "local.activity", kind: "claude.output", text: "Raw output" },
+      { type: "item.completed", item: { id: "reasoning", type: "reasoning", text: "Reasoning summary" } },
       { type: "item.completed", item: { id: "last", type: "agent_message", text: handoffText("AI_DONE", "Final context", "The report is ready.") } },
       { type: "turn.completed", usage }
     ]], capture);
@@ -97,29 +106,38 @@ describe("TicketRunner", () => {
 
     expect(outcome.status).toBe("completed");
     expect(String(capture.prompts?.[0]).includes("## Status updates")).toBe(enabled);
+    expect(String(capture.prompts?.[0]).includes("Your working commentary also appears in the task thread.")).toBe(enabled);
     expect(capture.threadOptions).toEqual(enabled
       ? expect.objectContaining({ postStatusUpdate: expect.any(Function) })
       : expect.not.objectContaining({ postStatusUpdate: expect.anything() }));
-    expect(api.reportStatusUpdate.mock.calls.map(([, update]) => update.text)).toEqual(enabled ? ["Download finished."] : []);
+    expect(api.reportStatusUpdate.mock.calls.map(([, update]) => update.text)).toEqual(enabled
+      ? ["Checking the download", "Download finished.", "Plain commentary", "Checking the report"] : []);
     expect(api.reportResult.mock.calls[0]?.[1]).toMatchObject({ status: "completed", user_message: "The report is ready." });
   });
 
-  it("never posts the final reply when only trailing activity follows it", async () => {
+  it("posts Claude assistant activity without posting a Claude result as commentary", async () => {
     const api = apiMock();
-    const codex = codexMock([[
+    const claude = codexMock([[
+      { type: "item.completed", item: { id: "invalid", type: "agent_message", text: '{"context_summary":"Incomplete result"}' } },
       { type: "item.completed", item: { id: "last", type: "agent_message", text: handoffText("AI_DONE", "Final context", "The report is ready.") } },
-      { type: "local.activity", kind: "local.activity", text: "Closing" },
+      { type: "local.activity", kind: "claude.assistant", text: "Closing the report." },
       { type: "item.updated", item: { id: "todo", type: "todo_list", items: [] } },
       { type: "turn.completed", usage }
     ]], {});
+    const directory = await mkdtemp(join(tmpdir(), "tmatrix-claude-status-"));
     const runner = new TicketRunner({
-      api, runtimeFactory: () => codex, logger: nullLogger(), metrics: new Metrics(), workingDirectory: process.cwd()
+      api, runtimeFactory: () => claude, logger: nullLogger(), metrics: new Metrics(), workingDirectory: process.cwd(),
+      conversationStore: new ConversationStore({ directory, namespace: "fixture", adapterId: "claude" })
     });
 
-    await runner.run(makeStatusTicket(), { runId: "run-trailing", recovered: false });
+    try {
+      await runner.run(makeStatusTicket(), { runId: "run-trailing", recovered: false });
 
-    expect(api.reportStatusUpdate).not.toHaveBeenCalled();
-    expect(api.reportResult.mock.calls[0]?.[1]).toMatchObject({ status: "completed", user_message: "The report is ready." });
+      expect(api.reportStatusUpdate.mock.calls.map(([, update]) => update.text)).toEqual(["Closing the report."]);
+      expect(api.reportResult.mock.calls[0]?.[1]).toMatchObject({ status: "completed", user_message: "The report is ready." });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 
   it("posts the previous turn's handoff at the steering revision and waits before delivering the result", async () => {

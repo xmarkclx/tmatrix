@@ -26,8 +26,10 @@ The local initial-prompt preview stores at most 200 lines and 16 KiB of JSON-enc
 
 ## Status updates
 
-When a ticket includes the optional `status_update` endpoint, TMatrix adds a short "Status updates" section to the prompt and exposes a `post_status_update` tool to Codex and Claude Code. The tool posts a silent note to the task thread. Each structured reply in a run is also posted as a status update once the run continues past it; the last reply becomes the final handoff. Plain commentary is not posted.
+When a ticket includes the optional `status_update` endpoint, TMatrix adds a short "Status updates" section to the prompt and exposes a `post_status_update` tool to Codex and Claude Code. The tool posts a silent note to the task thread. Working commentary also appears in the thread. When the run continues past a structured reply, TMatrix posts its public message as a status update. The last structured reply becomes the final handoff.
 
 The tool accepts an optional `reply_to_comment_id`. When a person's comment arrives mid-run ("Human instruction #ID" in the steering input), the agent can answer it with that ID and keep working; Tzu Do threads the answer under the comment. In-between replies are not threaded automatically, because TMatrix cannot tell which comment a reply answers.
 
-`StatusUpdateReporter` limits each run to 20 posted updates, at least 30 seconds apart. An update that arrives too early waits as the single pending update, and a newer one replaces it. Answers to a person's comment are never replaced: up to 5 wait in order and are sent before the pending progress update. A pending update is dropped when the run ends because the final reply summarises the work. Tickets without the endpoint get no prompt section, no tool and no posted replies.
+`StatusUpdateReporter` limits tool updates and interim replies to 20 successful posts per run, at least 30 seconds apart. Up to five threaded answers wait in order. For progress notes, only the newest pending note waits.
+
+Commentary has no spacing or per-run post limit. TMatrix sends one request at a time and keeps up to 100 commentary messages in order, dropping the oldest when the queue fills. Waiting answers go first, then commentary, then the pending progress note when its spacing allows. An HTTP 429 stops commentary for the rest of the run. TMatrix drops queued updates when the run ends. Tickets without the endpoint have no status update prompt, tool, or posts.

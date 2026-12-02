@@ -72,7 +72,7 @@ describe("StatusUpdateReporter", () => {
     await reporter.close();
   });
 
-  it("does not let a stale timer send while an immediate send is in flight", async () => {
+  it.each(["tool", "commentary"] as const)("does not let a stale timer send during an immediate %s request", async (source) => {
     let now = 0;
     const timers = new Map<number, () => void>();
     let nextTimer = 0;
@@ -91,7 +91,7 @@ describe("StatusUpdateReporter", () => {
     expect(await reporter.post("Waiting", "tool")).toMatchObject({ status: "queued" });
     now = 30_000;
     reportStatusUpdate.mockImplementationOnce(() => inFlight.promise);
-    const immediate = reporter.post("Window open", "tool");
+    const immediate = reporter.post("Window open", source);
     expect(await reporter.post("Answer", "tool", "7")).toMatchObject({ status: "queued" });
     for (const callback of [...timers.values()]) callback();
     expect(reportStatusUpdate.mock.calls.map(([, update]) => update.text)).toEqual(["First", "Window open"]);
@@ -100,14 +100,78 @@ describe("StatusUpdateReporter", () => {
     await reporter.close();
   });
 
-  it("caps the run at twenty posts", async () => {
+  it("caps the run at twenty tool or reply posts and keeps posting commentary", async () => {
     const { reporter, reportStatusUpdate } = setup();
+    for (let index = 1; index <= 21; index += 1) {
+      expect(await reporter.post("Working " + index, "commentary")).toEqual({ status: "posted" });
+    }
     for (let index = 1; index <= 20; index += 1) {
       expect(await reporter.post("Milestone " + index, "tool")).toEqual({ status: "posted" });
       await vi.advanceTimersByTimeAsync(30_000);
     }
     expect(await reporter.post("One more", "reply")).toEqual({ status: "rejected", reason: "limit" });
-    expect(reportStatusUpdate).toHaveBeenCalledTimes(20);
+    expect(await reporter.post("Wrapping up", "commentary")).toEqual({ status: "posted" });
+    expect(reportStatusUpdate.mock.calls.map(([, update]) => update.text)).toEqual([
+      ...Array.from({ length: 21 }, (_, index) => "Working " + (index + 1)),
+      ...Array.from({ length: 20 }, (_, index) => "Milestone " + (index + 1)),
+      "Wrapping up"
+    ]);
+    await reporter.close();
+  });
+
+  it("posts commentary immediately and preserves FIFO order across in-flight requests", async () => {
+    const { reporter, reportStatusUpdate } = setup();
+    const first = deferred<void>();
+    const second = deferred<void>();
+    reportStatusUpdate.mockImplementationOnce(() => first.promise).mockImplementationOnce(() => second.promise);
+    const sending = reporter.post("Starting", "commentary");
+    expect(await reporter.post("Checking", "commentary")).toEqual({
+      status: "queued", send_after_seconds: 0, replaced_previous: false
+    });
+    expect(await reporter.post("  Comparing results  ", "commentary")).toMatchObject({ status: "queued" });
+    expect(reportStatusUpdate.mock.calls.map(([, update]) => update.text)).toEqual(["Starting"]);
+    first.resolve();
+    expect(await sending).toEqual({ status: "posted" });
+    expect(reportStatusUpdate.mock.calls.map(([, update]) => update.text)).toEqual(["Starting", "Checking"]);
+    second.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reportStatusUpdate.mock.calls.map(([, update]) => update.text)).toEqual(["Starting", "Checking", "Comparing results"]);
+    await reporter.close();
+  });
+
+  it("drops the oldest commentary when more than 100 messages are queued", async () => {
+    const { reporter, reportStatusUpdate, metrics } = setup();
+    const pending = deferred<void>();
+    reportStatusUpdate.mockImplementationOnce(() => pending.promise);
+    const sending = reporter.post("Starting", "tool");
+    for (let index = 1; index <= 102; index += 1) await reporter.post("Working " + index, "commentary");
+    expect(reportStatusUpdate.mock.calls.map(([, update]) => update.text)).toEqual(["Starting"]);
+    expect(metrics.snapshot().counters).toMatchObject({ status_update_dropped: 2 });
+    pending.resolve();
+    await sending;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reportStatusUpdate.mock.calls.map(([, update]) => update.text)).toEqual([
+      "Starting", ...Array.from({ length: 100 }, (_, index) => "Working " + (index + 3))
+    ]);
+    await reporter.close();
+  });
+
+  it("sends waiting answers before commentary and keeps the progress spacing", async () => {
+    const { reporter, reportStatusUpdate } = setup();
+    await reporter.post("Starting", "tool");
+    await reporter.post("Progress 50%", "tool");
+    await reporter.post("Yes", "tool", "41");
+    await reporter.post("Checking", "commentary");
+    await reporter.post("Comparing results", "commentary");
+    const texts = () => reportStatusUpdate.mock.calls.map(([, update]) => update.text);
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(texts()).toEqual(["Starting"]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(texts()).toEqual(["Starting", "Yes", "Checking", "Comparing results"]);
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(texts()).toEqual(["Starting", "Yes", "Checking", "Comparing results"]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(texts()).toEqual(["Starting", "Yes", "Checking", "Comparing results", "Progress 50%"]);
     await reporter.close();
   });
 
@@ -122,6 +186,7 @@ describe("StatusUpdateReporter", () => {
     expect(await reporter.post("Queued but finished", "reply")).toEqual({
       status: "queued", send_after_seconds: 30, replaced_previous: false
     });
+    expect(await reporter.post("Wrapping up", "commentary")).toMatchObject({ status: "queued" });
     const close = reporter.close();
     expect(await reporter.post("Too late", "tool")).toEqual({ status: "rejected", reason: "closed" });
     await vi.advanceTimersByTimeAsync(1_999);
@@ -131,7 +196,7 @@ describe("StatusUpdateReporter", () => {
     expect(await first).toEqual({ status: "failed" });
     await vi.advanceTimersByTimeAsync(30_000);
     expect(reportStatusUpdate.mock.calls.map(([, update]) => update.text)).toEqual(["Sending"]);
-    expect(metrics.snapshot().counters).toMatchObject({ status_update_failed: 1, status_update_dropped: 1 });
+    expect(metrics.snapshot().counters).toMatchObject({ status_update_failed: 1, status_update_dropped: 2 });
   });
 
   it("discards the pending slot and aborts immediately when the run is cancelled", async () => {
@@ -144,10 +209,11 @@ describe("StatusUpdateReporter", () => {
     });
     const first = reporter.post("Sending", "tool");
     expect(await reporter.post("Waiting", "reply")).toMatchObject({ status: "queued" });
+    expect(await reporter.post("Wrapping up", "commentary")).toMatchObject({ status: "queued" });
     controller.abort();
     expect(await first).toEqual({ status: "failed" });
     expect(await reporter.post("Finished", "tool")).toEqual({ status: "rejected", reason: "closed" });
-    expect(metrics.snapshot().counters).toMatchObject({ status_update_dropped: 1 });
+    expect(metrics.snapshot().counters).toMatchObject({ status_update_dropped: 2 });
     await reporter.close();
   });
 
@@ -164,15 +230,34 @@ describe("StatusUpdateReporter", () => {
     await reporter.close();
   });
 
-  it.each([[409, "closed"], [429, "limit"]])("stops sending after HTTP %i", async (status, reason) => {
+  it("stops sending after HTTP 409", async () => {
     const { reporter, reportStatusUpdate } = setup();
     reportStatusUpdate.mockRejectedValueOnce(new WorkerError({
-      message: "Rejected", code: "HTTP_STATUS_ERROR", stage: "http.status_update", details: { status }
+      message: "Rejected", code: "HTTP_STATUS_ERROR", stage: "http.status_update", details: { status: 409 }
     }));
-    expect(await reporter.post("Sending", "tool")).toEqual({ status: "failed" });
+    expect(await reporter.post("Sending", "commentary")).toEqual({ status: "failed" });
     await vi.advanceTimersByTimeAsync(30_000);
-    expect(await reporter.post("Another update", "reply")).toEqual({ status: "rejected", reason });
+    expect(await reporter.post("Another update", "reply")).toEqual({ status: "rejected", reason: "closed" });
     expect(reportStatusUpdate.mock.calls.map(([, update]) => update.text)).toEqual(["Sending"]);
+    await reporter.close();
+  });
+
+  it.each(["tool", "commentary"] as const)("stops only commentary after HTTP 429 on a %s request", async (source) => {
+    const { reporter, reportStatusUpdate, metrics } = setup();
+    const pending = deferred<void>();
+    reportStatusUpdate.mockImplementationOnce(() => pending.promise);
+    const sending = reporter.post("Starting", source);
+    await reporter.post("Progress 50%", "tool");
+    await reporter.post("Yes", "tool", "41");
+    await reporter.post("Checking", "commentary");
+    pending.reject(new WorkerError({
+      message: "Rejected", code: "HTTP_STATUS_ERROR", stage: "http.status_update", details: { status: 429 }
+    }));
+    expect(await sending).toEqual({ status: "failed" });
+    expect(await reporter.post("Further commentary", "commentary")).toEqual({ status: "rejected", reason: "limit" });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(reportStatusUpdate.mock.calls.map(([, update]) => update.text)).toEqual(["Starting", "Yes", "Progress 50%"]);
+    expect(metrics.snapshot().counters).toMatchObject({ status_update_dropped: 2 });
     await reporter.close();
   });
 });

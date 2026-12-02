@@ -287,7 +287,7 @@ export class TicketRunner {
         const recoveredReference = options.recovered ? savedConversation(ticket, history) : undefined;
         const recoveredRuntime = recoveredAttempt?.runtime ?? recoveredReference?.runtime;
         let activeSelection: RuntimeSelection | undefined;
-        let activeThread: { thread: ThreadLike; observe: (event: WorkerObservation) => Promise<void> } | undefined;
+        let activeThread: { thread: ThreadLike; isCodex: boolean; observe: (event: WorkerObservation) => Promise<void> } | undefined;
         let turnInput = "";
         let missingConversationText: string | undefined;
         let localSteeringId: string | undefined;
@@ -383,8 +383,9 @@ export class TicketRunner {
               ? runtime.resumeThread(resumeId, threadOptions)
               : runtime.startThread(threadOptions);
             const sessionStore = conversationStore;
+            const isCodex = (selected?.id ?? sessionStore?.runtime ?? "codex") === "codex";
             let rebuiltCodexThread: string | undefined;
-            activeThread = { thread, observe: async event => {
+            activeThread = { thread, isCodex, observe: async event => {
               if (event.thread_id) {
                 if (priorConversation && priorConversation.thread_id !== event.thread_id) throw unverifiedRuntimeRecovery();
                 const openedThread = event.thread_id;
@@ -425,6 +426,7 @@ export class TicketRunner {
               ticket,
               log,
               reporter,
+              activeThread.isCodex,
               options.signal,
               activeThread.observe,
               localSteeringId,
@@ -661,6 +663,7 @@ export class TicketRunner {
     ticket: Ticket,
     log: Logger,
     reporter: ProgressReporter,
+    isCodex: boolean,
     signal?: AbortSignal,
     observe?: (event: WorkerObservation) => void | Promise<void>,
     localSteeringId?: string,
@@ -697,6 +700,7 @@ export class TicketRunner {
         prepared.input,
         log,
         reporter,
+        isCodex,
         signal,
         observe,
         localSteeringId,
@@ -718,6 +722,7 @@ export class TicketRunner {
     input: Input,
     log: Logger,
     reporter: ProgressReporter,
+    isCodex: boolean,
     signal?: AbortSignal,
     observe?: (event: WorkerObservation) => void | Promise<void>,
     localSteeringId?: string,
@@ -791,8 +796,10 @@ export class TicketRunner {
           reporter.enqueue(`item.${event.item.type}.completed`, summary);
           if (event.item.type === "agent_message") {
             finalResponse = event.item.text;
-            replies?.received(finalResponse);
+            replies?.received(finalResponse, isCodex);
           }
+        } else if (event.type === "local.activity" && event.kind === "claude.assistant") {
+          replies?.claudeAssistant(event.text);
         } else if (event.type === "turn.completed") {
           usage = usageSummary(event.usage);
           turnCompleted = true;
@@ -908,15 +915,25 @@ function runtimeThreadOptions(
  * waits until then; the last reply becomes the final handoff instead.
  */
 interface InterimReplies {
-  received(text: string): void;
+  received(text: string, isCodex: boolean): void;
+  claudeAssistant(text: string): void;
   continued(): void;
 }
 
 function interimReplies(statusUpdates: StatusUpdateReporter): InterimReplies {
   let waiting: string | undefined;
+  const postCommentary = (text: string) => {
+    if (text.trim()) void statusUpdates.post(text, "commentary");
+  };
   return {
-    received(text) {
-      try { waiting = parseHandoff(text).user_message; } catch { waiting = undefined; }
+    received(text, isCodex) {
+      try { waiting = parseHandoff(text).user_message; } catch {
+        waiting = undefined;
+        if (isCodex) postCommentary(text);
+      }
+    },
+    claudeAssistant(text) {
+      try { parseHandoff(text); } catch { postCommentary(text); }
     },
     continued() {
       if (waiting !== undefined) void statusUpdates.post(waiting, "reply");
@@ -928,6 +945,7 @@ function interimReplies(statusUpdates: StatusUpdateReporter): InterimReplies {
 const STATUS_UPDATE_PROMPT = [
   "## Status updates",
   'While you work you can call `post_status_update` to post a short, silent note to the task thread. It sends no notifications and does not change the task status. Use it for meaningful milestones, long-running progress (for example "Download 96% done") or to answer a local TMatrix message mid-work. When a person\'s comment arrives while you work (shown as "Human instruction #ID") and asks something you can answer now, answer it with `post_status_update` and set `reply_to_comment_id` to that ID, then keep working; the answer is threaded under their comment. Keep each to one or two sentences and do not narrate routine steps; updates are rate limited. Your final structured handoff is still the one summary reply: make it complete on its own and never leave questions or required actions only in a status update.',
+  "Your working commentary also appears in the task thread. Keep it brief and user-friendly.",
   ""
 ];
 
@@ -1178,7 +1196,7 @@ function observeRuntimeEvent(event: WorkerThreadEvent): WorkerObservation {
       case "command_execution": return { kind, text: `$ ${item.command}\n${item.aggregated_output}` };
       case "agent_message": {
         // The final JSON contains the private handoff. Show its public response
-        // when available; ordinary commentary remains local console activity.
+        // when available.
         try { return { kind, text: parseHandoff(item.text).user_message }; } catch { return { kind, text: item.text }; }
       }
       case "file_change": return { kind, text: item.changes.map((change) => `${change.kind}: ${change.path}`).join("\n") };
