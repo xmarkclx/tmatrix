@@ -61,7 +61,7 @@ type ConversationRecord = z.infer<typeof recordSchema>;
 /** Private IDs link task and comment ancestry to a provider's local history. */
 export class ConversationStore {
   private readonly directory: string;
-  private readonly runtime: string;
+  readonly runtime: string;
   private readonly scope: string;
   private readonly lockDirectory: string;
   private readonly namespace: string;

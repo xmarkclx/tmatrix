@@ -11,6 +11,7 @@ export const STATUS_UPDATE_TEXT_LIMIT = 2_000;
 const FINAL_STATUS_WAIT_MS = 2_000;
 /** Answers to people wait in order instead of replacing each other; this bounds that queue. */
 export const MAX_QUEUED_ANSWERS = 5;
+const MAX_QUEUED_COMMENTARY = 100;
 
 export type StatusUpdateResult =
   | { status: "posted" }
@@ -18,7 +19,7 @@ export type StatusUpdateResult =
   | { status: "rejected"; reason: "limit" | "empty" | "closed" | "queue_full" }
   | { status: "failed" };
 
-type PendingUpdate = { update: StatusUpdate; source: "tool" | "reply" };
+type PendingUpdate = { update: StatusUpdate; source: "tool" | "reply" | "commentary" };
 type Clock = { now(): number; setTimeout: typeof setTimeout; clearTimeout: typeof clearTimeout };
 
 export class StatusUpdateReporter {
@@ -27,13 +28,14 @@ export class StatusUpdateReporter {
   private readonly signal: AbortSignal;
   private inputRevision: number;
   private sent = 0;
-  private limited = false;
+  private commentaryLimited = false;
   private closed = false;
   private nextPostAt = -Infinity;
   /** The newest progress note waiting for the spacing window; a newer one replaces it. */
   private pending: PendingUpdate | undefined;
   /** Answers to a person's comment, sent oldest first before any progress note. */
   private answers: PendingUpdate[] = [];
+  private commentary: PendingUpdate[] = [];
   private timer: ReturnType<typeof setTimeout> | undefined;
   private inFlight: Promise<StatusUpdateResult> | undefined;
   private closing: Promise<void> | undefined;
@@ -65,7 +67,7 @@ export class StatusUpdateReporter {
    */
   async post(text: string, source: PendingUpdate["source"], replyToCommentId?: string): Promise<StatusUpdateResult> {
     if (this.closed || this.signal.aborted) return { status: "rejected", reason: "closed" };
-    if (this.limited || this.sent >= MAX_STATUS_UPDATES_PER_RUN) {
+    if (source === "commentary" ? this.commentaryLimited : this.sent >= MAX_STATUS_UPDATES_PER_RUN) {
       this.options.metrics.increment("status_update_dropped");
       return { status: "rejected", reason: "limit" };
     }
@@ -79,6 +81,16 @@ export class StatusUpdateReporter {
       id: randomUUID(), occurred_at: new Date(now).toISOString(), text: bounded,
       ...(replyToCommentId === undefined ? {} : { reply_to_comment_id: replyToCommentId })
     } };
+    if (source === "commentary") {
+      if (!this.inFlight && this.answers.length === 0) return this.send(next);
+      if (this.commentary.length >= MAX_QUEUED_COMMENTARY) {
+        this.commentary.shift();
+        this.options.metrics.increment("status_update_dropped");
+      }
+      this.commentary.push(next);
+      const sendAfter = this.answers.length ? this.secondsUntilSent(now, this.answers.length - 1) : 0;
+      return { status: "queued", send_after_seconds: sendAfter, replaced_previous: false };
+    }
     const idle = !this.inFlight && now >= this.nextPostAt && this.answers.length === 0;
     if (replyToCommentId !== undefined) {
       if (idle && !this.pending) return this.send(next);
@@ -105,6 +117,7 @@ export class StatusUpdateReporter {
     this.closed = true;
     this.options.signal?.removeEventListener("abort", this.stop);
     this.dropPending();
+    this.dropCommentary();
   };
 
   /** Estimates when the update behind `ahead` queued updates is sent. */
@@ -121,12 +134,22 @@ export class StatusUpdateReporter {
     this.answers = [];
   }
 
+  private dropCommentary(): void {
+    for (const _ of this.commentary) this.options.metrics.increment("status_update_dropped");
+    this.commentary = [];
+  }
+
   private schedule(): void {
-    if ((!this.pending && this.answers.length === 0) || this.inFlight || this.timer) return;
-    if (this.closed || this.limited || this.sent >= MAX_STATUS_UPDATES_PER_RUN) {
-      this.dropPending();
-      return;
+    if (this.inFlight || this.closed) return;
+    if (this.sent >= MAX_STATUS_UPDATES_PER_RUN && (this.pending || this.answers.length > 0)) this.dropPending();
+    if (this.answers.length === 0) {
+      const next = this.commentary.shift();
+      if (next) {
+        void this.send(next);
+        return;
+      }
     }
+    if ((!this.pending && this.answers.length === 0) || this.timer) return;
     this.timer = this.clock.setTimeout(() => {
       this.timer = undefined;
       const next = this.answers.shift() ?? this.pending;
@@ -139,18 +162,21 @@ export class StatusUpdateReporter {
     // Each send owns the timer; schedule() arms the next one after this request settles.
     this.clock.clearTimeout(this.timer);
     this.timer = undefined;
-    this.nextPostAt = this.clock.now() + STATUS_UPDATE_SPACING_MS;
+    if (source !== "commentary") this.nextPostAt = this.clock.now() + STATUS_UPDATE_SPACING_MS;
     const send = async (): Promise<StatusUpdateResult> => {
       try {
         this.signal.throwIfAborted();
         await this.options.api.reportStatusUpdate({ ...this.options.ticket, input_revision: this.inputRevision }, update, this.signal);
-        this.sent += 1;
+        if (source !== "commentary") this.sent += 1;
         this.options.metrics.increment("status_update_sent");
         return { status: "posted" };
       } catch (cause) {
         const status = cause instanceof WorkerError && cause.code === "HTTP_STATUS_ERROR" ? cause.details.status : undefined;
         if (status === 409) this.stop();
-        if (status === 429) this.limited = true;
+        if (status === 429) {
+          this.commentaryLimited = true;
+          this.dropCommentary();
+        }
         this.options.metrics.increment("status_update_failed");
         this.options.logger.error({
           event: "status_update.report_failed", source, update_id: update.id,
@@ -164,7 +190,7 @@ export class StatusUpdateReporter {
         return { status: "failed" };
       } finally {
         // A retry can succeed late in the request, so space updates from settlement.
-        this.nextPostAt = this.clock.now() + STATUS_UPDATE_SPACING_MS;
+        if (source !== "commentary") this.nextPostAt = this.clock.now() + STATUS_UPDATE_SPACING_MS;
         this.inFlight = undefined;
         this.schedule();
       }
