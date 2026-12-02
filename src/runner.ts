@@ -30,7 +30,7 @@ import { ProgressReporter } from "./progress.js";
 import { StatusUpdateReporter } from "./status-updates.js";
 import { deliverResult } from "./result-delivery.js";
 import { prepareCodexInput } from "./adapters/codex/prepare-input.js";
-import { conversationReferenceSchema } from "./types.js";
+import { conversationReferenceSchema, isSteeringComment, steeringCommentContent, steeringCommentLabel } from "./types.js";
 import { isProvider, providers, type Provider } from "./runtime-routing.js";
 import type {
   ExecutionProfile,
@@ -55,6 +55,7 @@ const USER_MESSAGE_FORMAT_INSTRUCTION =
  */
 const ASK_IN_HANDOFF_INSTRUCTION =
   "Nobody can reply to you while this run is in progress. Your working text, chat messages and status updates are one-way, and the person can only answer after you return the structured handoff. If you need a human answer before you can continue, do not ask it in working text and then keep working or waiting: stop starting new work, let any background job you started finish or stop it, and return AI_NEEDS_FEEDBACK right away with the questions at the bottom of user_message. For questions that do not block the work, continue on stated assumptions and list them in the handoff.";
+const STEERING_STATUS_HINT = " You can use `post_status_update` to send a short answer mid-work.";
 const HANDOFF_OUTPUT_SCHEMA = {
   type: "object",
   additionalProperties: false,
@@ -89,13 +90,18 @@ export interface RunOutcome {
   threadId?: string;
 }
 
-/** Keeps only the newest edit for one active worker while its current turn runs. */
+/**
+ * Tzu Do steering for one active worker. New comments queue in order; a task
+ * snapshot already contains every earlier comment, so it replaces them.
+ */
 export class SteeringMailbox {
-  private latest?: SteeringEvent;
+  private readonly pending: SteeringEvent[] = [];
   private readonly deliveredListeners = new Set<(event: SteeringEvent) => void>();
   private readonly local: { id: string; message: string }[] = [];
   private localClosed = false;
   private readonly localListeners = new Set<() => void>();
+
+  constructor(private dispatchedRevision = -1) {}
 
   enqueueLocal(id: string, message: string): boolean {
     if (this.localClosed || this.local.length >= 16) return false;
@@ -125,28 +131,35 @@ export class SteeringMailbox {
   }
 
   enqueue(event: SteeringEvent): boolean {
-    if (event.input_revision <= (this.latest?.input_revision ?? -1)) return false;
-    this.latest = event;
+    if (event.input_revision <= this.dispatchedRevision) return false;
+    const comment = isSteeringComment(event);
+    const first = this.pending[0];
+    if (first && !isSteeringComment(first) && first.input_revision >= event.input_revision) return false;
+    const index = this.pending.findIndex(pending => pending.input_revision >= event.input_revision);
+    if (this.pending[index]?.input_revision === event.input_revision) return false;
+    const position = index < 0 ? this.pending.length : index;
+    if (comment) this.pending.splice(position, 0, event);
+    else this.pending.splice(0, position, event);
     // Let the supervisor record the receipt before live delivery can start.
     queueMicrotask(() => { for (const listener of this.localListeners) listener(); });
     return true;
   }
 
-  /** Takes the newest edit for live delivery into the running turn. */
   takeRevision(): SteeringEvent | undefined {
-    const latest = this.latest;
-    delete this.latest;
-    return latest;
+    const event = this.pending.shift();
+    if (event) this.dispatchedRevision = event.input_revision;
+    return event;
   }
 
-  /** Puts back an edit the runtime rejected unless a newer one arrived meanwhile. */
-  returnRevision(event: SteeringEvent): void {
-    if (event.input_revision > (this.latest?.input_revision ?? -1)) this.latest = event;
+  returnRevision(event: SteeringEvent): boolean {
+    const first = this.pending[0];
+    if (first && !isSteeringComment(first)) return false;
+    this.pending.unshift(event);
+    return true;
   }
 
-  hasRevision(): boolean { return this.latest !== undefined; }
+  hasRevision(): boolean { return this.pending.length > 0; }
 
-  /** Records an edit the runtime accepted mid-turn so the run treats it as applied. */
   revisionDelivered(event: SteeringEvent): void {
     for (const listener of this.deliveredListeners) listener(event);
   }
@@ -157,14 +170,12 @@ export class SteeringMailbox {
   }
 
   takeLatestAfter(inputRevision: number): SteeringEvent | undefined {
-    const latest = this.latest;
-    if (!latest) return undefined;
-    delete this.latest;
-    return latest.input_revision > inputRevision ? latest : undefined;
+    while (this.pending[0] && this.pending[0].input_revision <= inputRevision) this.pending.shift();
+    return this.takeRevision();
   }
 
   get latestRevision(): number | undefined {
-    return this.latest?.input_revision;
+    return this.pending.at(-1)?.input_revision;
   }
 }
 
@@ -233,8 +244,8 @@ export class TicketRunner {
     const profile = executionProfile(ticket);
     const startedAtMs = Date.now();
     const startedAt = new Date(startedAtMs).toISOString();
-    const steering = options.steering ?? new SteeringMailbox();
     let processedInputRevision = ticket.input_revision ?? 0;
+    const steering = options.steering ?? new SteeringMailbox(processedInputRevision);
     const log = this.logger.child({
       ticket_id: ticket.ticket_id,
       worker_id: ticket.worker_id,
@@ -261,7 +272,6 @@ export class TicketRunner {
     const statusUpdates = ticket.endpoints.status_update === undefined ? undefined : new StatusUpdateReporter(reporterOptions);
     const replies = statusUpdates ? interimReplies(statusUpdates) : undefined;
     const flushReports = () => Promise.all([statusUpdates?.close(), reporter.flush()]);
-    /** Marks an edit as applied, whether it reached the runtime mid-turn or as its own turn. */
     const applyRevision = (event: SteeringEvent, live: boolean) => {
       if (event.input_revision <= processedInputRevision) return;
       processedInputRevision = event.input_revision;
@@ -290,6 +300,7 @@ export class TicketRunner {
     let conversationStore = this.conversationStore;
     let lastCompletedRoute: { store: ConversationStore | undefined; threadId: string | undefined } | undefined;
     let pendingLocalMessage: string | undefined;
+    let pendingComment: SteeringEvent | undefined;
 
     const completedResult = (response: Handoff, contextNote?: string): TicketResult => ({
       status: "completed",
@@ -458,6 +469,14 @@ export class TicketRunner {
                 ...event,
                 run_kind: requestedResumeId && event.thread_id === requestedResumeId ? "resumed" : "initial"
               } : event);
+              if (event.kind === "turn.started" && pendingComment) {
+                options.observe?.({
+                  kind: "comment.delivered",
+                  text: `${steeringCommentLabel(pendingComment)} sent in the next runtime turn`,
+                  input_revision: pendingComment.input_revision
+                });
+                pendingComment = undefined;
+              }
             } };
           }
           if (selected && (selected.id !== activeSelection?.id || selected.label !== activeSelection?.label)) {
@@ -511,8 +530,12 @@ export class TicketRunner {
           }
 
           applyRevision(nextSteering, false);
-          options.observe?.({ kind: "revision.delivering", text: "Task update queued for the next runtime turn", input_revision: processedInputRevision });
-          turnInput = buildSteeringPrompt(nextSteering);
+          if (!isSteeringComment(nextSteering)) {
+            options.observe?.({ kind: "revision.delivering", text: "Task update queued for the next runtime turn", input_revision: processedInputRevision });
+          } else {
+            pendingComment = nextSteering;
+          }
+          turnInput = tzuDoSteeringPrompt(nextSteering, !!statusUpdates);
         }
 
         if (!handoff) {
@@ -799,7 +822,7 @@ export class TicketRunner {
     const live = thread.steer && steering && ticket ? new LiveSteering({
       mailbox: steering,
       observe: async (event) => { await observe?.(event); },
-      deliverRevision: (event) => steerText(buildSteeringPrompt(event), "Task update was not sent"),
+      deliverRevision: (event) => steerText(tzuDoSteeringPrompt(event, !!replies), "Tzu Do steering input was not sent"),
       deliver: (message) => steerText(localSteeringPrompt(message, !!replies), "Local message was not sent")
     }) : undefined;
     try {
@@ -1106,6 +1129,17 @@ function buildSteeringPrompt(event: SteeringEvent): string {
   ].join("\n");
 }
 
+function tzuDoSteeringPrompt(event: SteeringEvent, statusUpdates: boolean): string {
+  const comment = steeringCommentContent(event);
+  if (comment === undefined) return buildSteeringPrompt(event);
+  const instruction = event.trigger_comment_id == null ? "" : ` (Human instruction #${event.trigger_comment_id})`;
+  return messageSteeringPrompt(
+    `A person posted a new comment on this task while you work${instruction}. Continue the same conversation and apply it before finalizing.`,
+    comment,
+    statusUpdates
+  );
+}
+
 /** Uses a host-valid absolute project path and otherwise falls back safely. */
 async function resolveWorkingDirectory(
   projectPath: string | undefined,
@@ -1266,6 +1300,10 @@ function observeRuntimeEvent(event: WorkerThreadEvent): WorkerObservation {
 }
 
 function localSteeringPrompt(message: string, statusUpdates: boolean): string {
-  const statusHint = statusUpdates ? " You can use `post_status_update` to send a short answer mid-work." : "";
-  return `The user sent this local TMatrix message. Continue the same conversation and preserve the current task revision.${statusHint} ${ASK_IN_HANDOFF_INSTRUCTION} Return the required structured handoff.\n\n${message}`;
+  return messageSteeringPrompt("The user sent this local TMatrix message. Continue the same conversation and preserve the current task revision.", message, statusUpdates);
+}
+
+function messageSteeringPrompt(framing: string, message: string, statusUpdates: boolean): string {
+  const statusHint = statusUpdates ? STEERING_STATUS_HINT : "";
+  return `${framing}${statusHint} ${ASK_IN_HANDOFF_INSTRUCTION} Return the required structured handoff.\n\n${message}`;
 }

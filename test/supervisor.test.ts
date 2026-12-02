@@ -508,8 +508,14 @@ describe("Supervisor", () => {
       name: "byte limit with credentials",
       content: "API_KEY=fictional-key\n" + "a".repeat(20000),
       expected: "API_KEY=[REDACTED]\n" + "a".repeat(16362) + "\n\n[Credentials redacted]\n\n[Update preview truncated]"
+    },
+    {
+      name: "new comment preview",
+      content: "# Current task\nFull snapshot text.",
+      comment: { kind: "comment_added", trigger_comment_id: 513, comment_content: "New comment instructions.\nAPI_KEY=fictional-key" },
+      expected: "New comment instructions.\nAPI_KEY=[REDACTED]\n\n[Credentials redacted]"
     }
-  ])("shows the $name while routing steering at zero slots", async ({ content, expected }) => {
+  ])("shows the $name while routing steering at zero slots", async ({ content, comment, expected }) => {
     const pending = deferred<RunOutcome>();
     let steering: SteeringMailbox | undefined;
     const run = vi.fn((
@@ -539,7 +545,8 @@ describe("Supervisor", () => {
             steering_events: [{
               worker_id: "w-1001",
               input_revision: 2,
-              content
+              content,
+              ...comment
             }],
             cancellation_requests: []
           };
@@ -568,15 +575,19 @@ describe("Supervisor", () => {
       expect(second.steeringEvents).toBe(1);
       const worker = localState.snapshot()[0]!;
       expect(worker.input_revision).toBe(1);
-      expect(worker.activity.filter((event) => event.kind === "revision.received").map((event) => event.text))
-        .toEqual([`Task update received (revision 2)\n\n${expected}`]);
+      expect(worker.activity.filter((event) => ["revision.received", "comment.received"].includes(event.kind)))
+        .toEqual([expect.objectContaining({
+          kind: comment ? "comment.received" : "revision.received",
+          text: `${comment ? "New comment #513" : "Task update received (revision 2)"}\n\n${expected}`
+        })]);
 
       expect((await supervisor.runOnce()).steeringEvents).toBe(0);
       expect(localState.snapshot()[0]?.activity).toEqual(worker.activity);
       expect(steering?.takeLatestAfter(1)).toEqual({
         worker_id: "w-1001",
         input_revision: 2,
-        content
+        content,
+        ...comment
       });
       const logs = logLines.join("");
       expect(logs).toContain('"event":"steering.queued"');
@@ -586,6 +597,8 @@ describe("Supervisor", () => {
       expect(logs).not.toContain("Use the edited reply.");
       expect(logs).not.toContain("Keep this instruction.");
       expect(logs).not.toContain("Instruction line.");
+      expect(logs).not.toContain("New comment instructions.");
+      expect(logs).not.toContain("Full snapshot text.");
     } finally {
       pending.resolve({ status: "completed" });
       await supervisor.drain();

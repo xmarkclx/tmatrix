@@ -14,6 +14,8 @@ import type { Metrics } from "./metrics.js";
 import { SteeringMailbox, type TicketRunner } from "./runner.js";
 import {
   isRecoverableOwnedTicket,
+  steeringCommentContent,
+  steeringCommentLabel,
   type CancellationRequest,
   type PollRequest,
   type PollResponse,
@@ -588,7 +590,7 @@ export class Supervisor {
 
     const runId = randomUUID();
     const controller = new AbortController();
-    const steering = new SteeringMailbox();
+    const steering = new SteeringMailbox(ticket.input_revision ?? 0);
     const running: RunningWorker = {
       runId,
       ticketId: ticket.ticket_id,
@@ -963,7 +965,6 @@ export class Supervisor {
     }
   }
 
-  /** Routes an edit to its active worker without logging the edited content. */
   private routeSteering(steering: SteeringEvent, pollId: string): boolean {
     const worker = this.running.get(steering.worker_id);
     if (!worker) {
@@ -977,14 +978,17 @@ export class Supervisor {
     }
     if (worker.controller.signal.aborted) return false;
 
+    const comment = steeringCommentContent(steering);
     const queued = worker.steering.enqueue(steering);
     if (queued && this.localState) {
-      const preview = localPromptPreview(steering.content);
+      const preview = localPromptPreview(comment ?? steering.content);
+      const title = comment === undefined ? `Task update received (revision ${steering.input_revision})` : steeringCommentLabel(steering);
+      const previewType = comment === undefined ? "Update" : "Comment";
       this.localState.record(worker.workerId, {
-        kind: "revision.received",
-        text: `Task update received (revision ${steering.input_revision})\n\n${preview.text}` +
+        kind: comment === undefined ? "revision.received" : "comment.received",
+        text: `${title}\n\n${preview.text}` +
           (preview.redacted ? "\n\n[Credentials redacted]" : "") +
-          (preview.truncated ? "\n\n[Update preview truncated]" : "")
+          (preview.truncated ? `\n\n[${previewType} preview truncated]` : "")
       });
     }
     if (queued) this.metrics.increment("steering_queued");
@@ -995,7 +999,7 @@ export class Supervisor {
       worker_id: worker.workerId,
       run_id: worker.runId,
       input_revision: steering.input_revision
-    }, queued ? "Latest steering revision queued" : "Duplicate steering revision ignored");
+    }, queued ? "Steering revision queued" : "Duplicate or stale steering revision ignored");
     return queued;
   }
 }

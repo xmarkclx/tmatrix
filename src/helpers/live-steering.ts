@@ -1,5 +1,5 @@
 import type { WorkerObservation } from "../local-worker-state.js";
-import type { SteeringEvent } from "../types.js";
+import { isSteeringComment, steeringCommentLabel, type SteeringEvent } from "../types.js";
 
 interface LocalMessage { id: string; message: string }
 interface LocalMailbox {
@@ -8,7 +8,7 @@ interface LocalMailbox {
   hasLocal(): boolean;
   subscribeLocal(listener: () => void): () => void;
   takeRevision?(): SteeringEvent | undefined;
-  returnRevision?(event: SteeringEvent): void;
+  returnRevision?(event: SteeringEvent): boolean;
   hasRevision?(): boolean;
   revisionDelivered?(event: SteeringEvent): void;
 }
@@ -72,23 +72,26 @@ export class LiveSteering {
   private async deliverRevision(event: SteeringEvent): Promise<boolean> {
     const { mailbox } = this.options;
     const revision = { input_revision: event.input_revision };
+    const comment = isSteeringComment(event);
+    const kind = comment ? "comment" : "revision";
+    const label = comment ? steeringCommentLabel(event) : `Task update (revision ${event.input_revision})`;
+    const defer = async (preparationFailed: boolean): Promise<false> => {
+      const returned = mailbox.returnRevision?.(event);
+      this.end();
+      const detail = comment && returned === false ? "is included in the newer task update"
+        : preparationFailed ? "could not be prepared now; it will be sent after the current turn"
+          : "will be sent after the current turn";
+      await this.options.observe({ kind: `${kind}.deferred`, text: `${label} ${detail}`, ...revision });
+      return false;
+    };
     try {
-      if (!await this.options.deliverRevision!(event)) {
-        mailbox.returnRevision?.(event);
-        this.end();
-        await this.options.observe({ kind: "revision.deferred", text: `Task update (revision ${event.input_revision}) will be sent after the current turn`, ...revision });
-        return false;
-      }
+      if (!await this.options.deliverRevision!(event)) return defer(false);
       mailbox.revisionDelivered?.(event);
-      await this.options.observe({ kind: "revision.delivered", text: `Task update (revision ${event.input_revision}) sent to the running conversation`, ...revision });
+      await this.options.observe({ kind: `${kind}.delivered`, text: `${label} sent to the running conversation`, ...revision });
     } catch (cause) {
-      if (cause instanceof NotSentError) {
-        mailbox.returnRevision?.(event);
-        this.end();
-        await this.options.observe({ kind: "revision.deferred", text: `Task update (revision ${event.input_revision}) could not be prepared now; it will be sent after the current turn`, ...revision });
-        return false;
-      }
-      await this.options.observe({ kind: "revision.failed", text: "Could not confirm task update delivery. It will not be resent automatically because the runtime may have received it.", ...revision });
+      if (cause instanceof NotSentError) return defer(true);
+      const input = comment ? label : "task update";
+      await this.options.observe({ kind: `${kind}.failed`, text: `Could not confirm ${input} delivery. It will not be resent automatically because the runtime may have received it.`, ...revision });
     }
     return true;
   }
