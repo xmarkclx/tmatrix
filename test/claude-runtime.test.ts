@@ -114,7 +114,8 @@ if (resume && !existsSync(session)) {
     setInterval(() => {}, 1000);
   }
   if (scenario === "lingering") {
-    // Claude Code stays open with nothing left to run.
+    // Claude Code prints a trailing non-turn event, then stays open with nothing left to run.
+    output({ type: "system", subtype: "status" });
     writeFileSync("pids", JSON.stringify([process.pid]));
     setInterval(() => {}, 1000);
   }
@@ -412,7 +413,8 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
     }
   });
 
-  it.each(["stuck-background", "lingering"])("ends the run and stops Claude after its handoff (%s)", async (scenario) => {
+  // Background processes can only be inspected on Linux; elsewhere the run waits for Claude Code to exit.
+  it.skipIf(process.platform !== "linux").each(["stuck-background", "lingering"])("ends the run and stops Claude after its handoff (%s)", async (scenario) => {
     const { dir, runtime, options } = await fixture(scenario, {}, 100);
     try {
       const thread = runtime.startThread(options);

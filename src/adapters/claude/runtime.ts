@@ -171,15 +171,16 @@ export function createClaudeRuntime(context: AdapterContext, executable: string,
       turn.signal?.addEventListener("abort", abort, { once: true });
       let connected = false;
       let result: ClaudeResult | undefined;
-      /** Set when the process was stopped because it stayed open, silent, after its last reply. */
+      /** Set when the process was stopped because it stayed open after its last reply. */
       let reaped = false;
+      /** True between a reply and the next sign of a new turn (init, assistant or tool result). */
+      let replied = false;
       let reaper: { cancel(): void } | undefined;
       const usage = { input_tokens: 0, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0 };
       try {
         ensureOpen(turn.signal);
         child.write(payload);
         for await (const line of child.lines) {
-          reaper?.cancel();
           ensureOpen(turn.signal);
           const event = decode(line);
           if (!event) continue;
@@ -189,6 +190,7 @@ export function createClaudeRuntime(context: AdapterContext, executable: string,
             if (!init.success || init.data.session_id !== sessionId) {
               throw turnFailure("Claude Code connected to an unexpected conversation");
             }
+            replied = false;
             if (connected) continue;
             connected = true;
             resume = true;
@@ -197,11 +199,13 @@ export function createClaudeRuntime(context: AdapterContext, executable: string,
             ensureOpen(turn.signal);
             yield { type: "turn.started" };
           } else if (event.type === "assistant" && connected) {
+            replied = false;
             const assistant = assistantSchema.safeParse(event);
             if (assistant.success && assistant.data.session_id === sessionId) {
               yield* assistantActivity(assistant.data.message.content, tools);
             }
           } else if (event.type === "user" && connected) {
+            replied = false;
             const user = userSchema.safeParse(event);
             if (user.success && user.data.session_id === sessionId && Array.isArray(user.data.message.content)) {
               yield* toolResultActivity(user.data.message.content, tools);
@@ -214,10 +218,13 @@ export function createClaudeRuntime(context: AdapterContext, executable: string,
             result = parsed.data;
             if (inbox === child) inbox = undefined;
             child.endInput();
+            replied = true;
             const pid = child.pid;
-            reaper = watchBackground({
+            // One watcher per process. While Claude Code is answering a message it had
+            // already received, it is never treated as idle.
+            reaper ??= watchBackground({
               intervalMs: afterReplyCheckMs,
-              state: async () => pid === undefined ? "unknown" : backgroundState(pid),
+              state: async () => !replied || pid === undefined ? "unknown" : backgroundState(pid),
               onWaiting: () => context.logger.warn({ event: "claude.waiting_on_background" },
                 "Claude Code replied and is waiting for its background processes to finish"),
               onIdle: (reason) => {
