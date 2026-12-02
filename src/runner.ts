@@ -923,7 +923,7 @@ interface InterimReplies {
 function interimReplies(statusUpdates: StatusUpdateReporter): InterimReplies {
   let waiting: string | undefined;
   const postCommentary = (text: string) => {
-    if (text.trim()) void statusUpdates.post(text, "commentary");
+    if (text.trim() && !handoffShaped(text)) void statusUpdates.post(text, "commentary");
   };
   return {
     received(text, isCodex) {
@@ -933,13 +933,25 @@ function interimReplies(statusUpdates: StatusUpdateReporter): InterimReplies {
       }
     },
     claudeAssistant(text) {
-      try { parseHandoff(text); } catch { postCommentary(text); }
+      postCommentary(text);
     },
     continued() {
       if (waiting !== undefined) void statusUpdates.post(waiting, "reply");
       waiting = undefined;
     }
   };
+}
+
+/**
+ * True for text that is, or tries to be, a structured handoff. Such text can
+ * carry the private context_summary, so it is never posted as commentary even
+ * when it fails handoff validation.
+ */
+function handoffShaped(text: string): boolean {
+  if (/"(?:context_summary|user_message|outcome)"\s*:/.test(text)) return true;
+  const body = text.trim().replace(/^```(?:json)?\s*/i, "").replace(/```$/, "").trim();
+  if (!body.startsWith("{")) return false;
+  try { return typeof JSON.parse(body) === "object"; } catch { return false; }
 }
 
 const STATUS_UPDATE_PROMPT = [

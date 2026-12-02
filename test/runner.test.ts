@@ -140,6 +140,24 @@ describe("TicketRunner", () => {
     }
   });
 
+  it("never posts malformed handoff JSON as commentary", async () => {
+    const api = apiMock();
+    const codex = codexMock([[
+      { type: "local.activity", kind: "claude.assistant", text: '{"context_summary":"Private continuation"}' },
+      { type: "item.completed", item: { id: "bad", type: "agent_message", text: '```json\n{"context_summary":"Private"}\n```' } },
+      { type: "item.completed", item: { id: "prose", type: "agent_message", text: "Checking the build" } },
+      { type: "item.completed", item: { id: "last", type: "agent_message", text: handoffText("AI_DONE", "Final context", "Done.") } },
+      { type: "turn.completed", usage }
+    ]], {});
+    const runner = new TicketRunner({
+      api, runtimeFactory: () => codex, logger: nullLogger(), metrics: new Metrics(), workingDirectory: process.cwd()
+    });
+
+    await runner.run(makeStatusTicket(), { runId: "run-malformed", recovered: false });
+
+    expect(api.reportStatusUpdate.mock.calls.map(([, update]) => update.text)).toEqual(["Checking the build"]);
+  });
+
   it("posts the previous turn's handoff at the steering revision and waits before delivering the result", async () => {
     const api = apiMock();
     const steering = new SteeringMailbox();
