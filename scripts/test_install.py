@@ -144,7 +144,7 @@ class InstallerTests(unittest.TestCase):
 if [ "$1" = --version ]; then echo "TMatrix 1.2.3 (build 42, commit 0123456789ab)"; exit 0; fi
 if [ "$1" = upgrade ]; then
   printf '%s\\n' "$@" >> "$INSTALL_FIXTURE/upgrade-args"
-  if [ -f "$INSTALL_FIXTURE/busy-workers" ]; then echo 'Upgrade deferred while workers are active' >&2; exit 1; fi
+  if [ -f "$INSTALL_FIXTURE/busy-workers" ]; then echo 'Upgrade deferred while workers are active' >&2; exit 75; fi
   exit 0
 fi
 printf '%s\\n' "$@" >> "$INSTALL_FIXTURE/setup-args"
@@ -286,7 +286,7 @@ shutil.copyfile(Path(os.environ['INSTALL_FIXTURE'])/name,args[args.index('-o')+1
         before = config.read_bytes()
         (self.root / "busy-workers").touch()
         result = self.run_installer()
-        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.returncode, 75)
         self.assertIn("Upgrade deferred", result.stderr)
         self.assertFalse(current.is_symlink())
         self.assertIn("1.2.2", current.read_text())
@@ -423,12 +423,12 @@ if action == "start":
         self.assertEqual((self.root / "service-calls").read_text().splitlines(),
                          ["daemon-reload", "enable", "stop", "start"])
         self.assertIn("Currently installed CLI: TMatrix 1.2.3 (build 42, commit 0123456789ab)", upgraded.stdout)
-        self.assertIn("Draining existing TMatrix workers", upgraded.stdout)
+        self.assertIn("Checking that the engine is idle", upgraded.stdout)
         self.assertIn("Service enabled and started", upgraded.stdout)
 
         (self.root / "fail-start").touch()
         failed = self.run_installer()
-        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual(failed.returncode, 76)
         self.assertIn("Service setup incomplete", failed.stderr)
         self.assertNotIn("Service enabled and started", failed.stdout)
         self.assertTrue((config_dir / "install-service-on-connect").exists())
@@ -439,7 +439,7 @@ if action == "start":
         old = (self.prefix / "bin/tmatrix").resolve()
         (self.root / "fail-setup").touch()
         result = self.run_installer()
-        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.returncode, 76)
         self.assertIn("Service setup incomplete", result.stderr)
         self.assertTrue(old.exists())
         self.assertTrue((self.prefix / "bin/tmatrix").exists())

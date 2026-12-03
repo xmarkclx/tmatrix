@@ -960,6 +960,114 @@ describe("TicketRunner", () => {
   });
 });
 
+describe("Tzu Do remote steering", () => {
+  it("runs a follow-up when steering is accepted after the final message", async () => {
+    const mailbox = new SteeringMailbox();
+    const api = apiMock();
+    const steerStarted = deferred();
+    const acceptSteer = deferred();
+    const steer = vi.fn(async () => {
+      steerStarted.resolve(undefined);
+      await acceptSteer.promise;
+      return true;
+    });
+    const runStreamed = vi.fn(async (input: Input) => ({ events: (async function* (): AsyncGenerator<WorkerThreadEvent> {
+      const followUp = typeof input === "string" && input.includes("Check contrast.");
+      yield { type: "turn.started" };
+      if (!followUp) await steerStarted.promise;
+      const message = followUp ? "Contrast checked." : "Original response.";
+      yield { type: "item.completed", item: { id: "final", type: "agent_message", text: handoffText("AI_DONE", "Completed", message) } };
+      if (!followUp) acceptSteer.resolve(undefined);
+      yield { type: "turn.completed", usage };
+    })() }));
+    const runner = new TicketRunner({
+      runtimeFactory: () => ({ startThread: () => ({ runStreamed, steer }) }),
+      api, logger: nullLogger(), metrics: new Metrics()
+    });
+    const ticket = makeTicket({ input_revision: 4 });
+    mailbox.enqueue({ worker_id: ticket.worker_id, input_revision: 5, trigger_comment_id: "105", content: "Check contrast." });
+
+    await expect(runner.run(ticket, { runId: "late-remote-steering", recovered: false, steering: mailbox }))
+      .resolves.toMatchObject({ status: "completed" });
+
+    expect(api.reportResult.mock.calls[0]?.[1]).toMatchObject({ input_revision: 5, user_message: "Contrast checked." });
+    expect(steer).toHaveBeenCalledTimes(1);
+    expect(runStreamed).toHaveBeenCalledTimes(2);
+    expect(runStreamed.mock.calls[1]?.[0]).toContain("Check contrast.");
+  });
+
+  it.each(["accepted", "status disabled", "rejected", "ambiguous", "unsupported", "superseded"])("handles %s delivery during an active turn", async (mode) => {
+    const mailbox = new SteeringMailbox();
+    const api = apiMock();
+    const ready = deferred();
+    const finish = deferred();
+    const localStarted = deferred();
+    const finishLocal = deferred();
+    const statusUpdates = mode !== "status disabled";
+    const superseded = mode === "superseded";
+    const revision = superseded ? 6 : 5;
+    const steer = vi.fn(async (input: Input) => {
+      if (typeof input === "string" && input.endsWith("\n\nCheck focus")) {
+        localStarted.resolve(undefined);
+        await finishLocal.promise;
+      }
+      if (mode === "ambiguous") throw new Error("Fixture transport failure");
+      return mode !== "rejected";
+    });
+    const runStreamed = vi.fn(async (_input: Input) => ({ events: (async function* (): AsyncGenerator<WorkerThreadEvent> {
+      yield { type: "turn.started" };
+      ready.resolve(undefined);
+      await finish.promise;
+      yield { type: "item.completed", item: { id: "final", type: "agent_message", text: handoffText("AI_DONE", "Completed", "Ready") } };
+      yield { type: "turn.completed", usage };
+    })() }));
+    const runner = new TicketRunner({
+      runtimeFactory: () => ({ startThread: () => ({ runStreamed, ...(mode === "unsupported" ? {} : { steer }) }) }),
+      api, logger: nullLogger(), metrics: new Metrics()
+    });
+    const ticket = statusUpdates ? makeStatusTicket() : makeTicket();
+    const observe = vi.fn();
+    const running = runner.run({ ...ticket, input_revision: 4 }, { runId: "remote-steering", recovered: false, steering: mailbox, observe });
+    await ready.promise;
+    if (superseded) {
+      mailbox.enqueueLocal("local", "Check focus");
+      await localStarted.promise;
+    }
+    mailbox.enqueue({ worker_id: ticket.worker_id, input_revision: 5, trigger_comment_id: "105", content: "Human instruction #105. Check contrast." });
+    if (superseded) {
+      mailbox.enqueue({ worker_id: ticket.worker_id, input_revision: 6, trigger_comment_id: "106", content: "Human instruction #106. Check spacing." });
+      expect(steer).toHaveBeenCalledTimes(1);
+      finishLocal.resolve(undefined);
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const liveInputs = steer.mock.calls.map(([input]) => input);
+    finish.resolve(undefined);
+    await expect(running).resolves.toMatchObject({ status: "completed" });
+
+    const fallback = mode === "rejected" || mode === "ambiguous" || mode === "unsupported";
+    expect(runStreamed).toHaveBeenCalledTimes(fallback ? 2 : 1);
+    expect(steer).toHaveBeenCalledTimes(mode === "unsupported" ? 0 : superseded ? 2 : 1);
+    const instruction = superseded ? "Check spacing." : "Check contrast.";
+    if (fallback) expect(runStreamed.mock.calls[1]?.[0]).toContain(instruction);
+    if (mode !== "unsupported") {
+      const prompt = liveInputs.at(-1);
+      expect(prompt).toContain(instruction);
+      expect(prompt).toContain(`revision ${revision}`);
+      expect(prompt).toContain(`Human instruction #10${revision}`);
+      expect(String(prompt).includes("post_status_update")).toBe(statusUpdates);
+      expect(String(prompt).includes(`reply_to_comment_id\` set to 10${revision}`)).toBe(statusUpdates);
+    }
+    if (superseded) expect(JSON.stringify(liveInputs)).not.toContain("Check contrast.");
+    const progress = api.reportProgress.mock.calls.map(([, event]) => event);
+    expect(progress.filter((event) => event.kind === "steering.applied")).toEqual([
+      expect.objectContaining({ input_revision: revision, summary: { input_revision: revision, trigger_comment_id: `10${revision}` } })
+    ]);
+    expect(JSON.stringify(progress)).not.toContain(instruction);
+    expect(observe).toHaveBeenCalledWith(expect.objectContaining({ kind: "revision.delivering", input_revision: revision }));
+    expect(api.reportResult.mock.calls[0]?.[1].input_revision).toBe(revision);
+  });
+});
+
 describe("TMatrix local steering", () => {
   it.each([true, false])("delivers ordered messages during a quiet active turn (status updates enabled: %s)", async (statusUpdates) => {
     const mailbox = new SteeringMailbox();
