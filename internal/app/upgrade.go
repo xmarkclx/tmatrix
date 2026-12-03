@@ -44,6 +44,22 @@ func PrepareUpgrade(ctx context.Context, dir string) error {
 	}
 }
 
+// Hold the startup lock across the final idle check and service stop so a
+// replacement engine cannot admit workers between them.
+func stopServiceForUpgrade(ctx context.Context, dir string, stop func() error) error {
+	release, err := lockEngineStartup(dir)
+	if err != nil {
+		return err
+	}
+	defer release()
+	prepare, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	if err := PrepareUpgrade(prepare, dir); err != nil {
+		return err
+	}
+	return stop()
+}
+
 func upgradeConnection(ctx context.Context, dir string) (*backend.HTTP, error) {
 	path := config.DiscoveryPath(dir)
 	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {

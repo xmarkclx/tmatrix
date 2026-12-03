@@ -186,13 +186,17 @@ func manageLaunchAgent(dir, action string, output io.Writer) error {
 			return errors.New("refusing to replace a loaded LaunchAgent without an owned plist")
 		}
 	}
-	fmt.Fprintln(output, "Draining existing TMatrix workers before starting the LaunchAgent…")
-	if owned {
-		if err := stopLaunchAgent(dir, control); err != nil {
+	fmt.Fprintln(output, "Checking that the engine is idle before starting the LaunchAgent…")
+	if err := stopServiceForUpgrade(context.Background(), dir, func() error {
+		if !owned {
+			return nil
+		}
+		loaded, err := launchAgentLoaded(control)
+		if err != nil || !loaded {
 			return err
 		}
-	}
-	if err := (&Service{Dir: dir}).drainConnection(context.Background()); err != nil {
+		return control("bootout", launchDomain()+"/"+launchAgentLabel)
+	}); err != nil {
 		return err
 	}
 	cfg.EngineDir = engine
