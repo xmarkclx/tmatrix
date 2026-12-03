@@ -764,6 +764,7 @@ export class TicketRunner {
     let threadId: string | undefined;
     let usage: UsageSummary | undefined;
     let turnCompleted = false;
+    let acceptedRemote: { event: SteeringEvent; sawWork: boolean } | undefined;
     const steer = thread.steer?.bind(thread);
     let live: LiveSteering | undefined;
     if (steer && steering && ticket) {
@@ -790,8 +791,7 @@ export class TicketRunner {
           }
           if (!accepted) restoreInput?.();
           if (accepted && remote) {
-            steering.applyRemote(remote);
-            await observe?.({ kind: "revision.delivering", text: "Runtime accepted the task update in the active turn", input_revision: remote.input_revision });
+            acceptedRemote = { event: remote, sawWork: false };
           }
           return accepted;
         } finally { await prepared.cleanup(); }
@@ -814,6 +814,9 @@ export class TicketRunner {
       });
 
       for await (const event of streamed.events) {
+        if (acceptedRemote && (event.type === "item.started" || event.type === "item.completed")) {
+          acceptedRemote.sawWork = true;
+        }
         log.debug({
           event: "codex.event_received",
           stage: "codex.stream",
@@ -879,6 +882,11 @@ export class TicketRunner {
         code: "CODEX_OUTPUT_MISSING",
         stage: "codex.output"
       });
+    }
+
+    if (steering && acceptedRemote?.sawWork) {
+      steering.applyRemote(acceptedRemote.event);
+      await observe?.({ kind: "revision.delivering", text: "Runtime accepted the task update in the active turn", input_revision: acceptedRemote.event.input_revision });
     }
 
     return {

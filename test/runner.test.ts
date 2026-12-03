@@ -961,6 +961,41 @@ describe("TicketRunner", () => {
 });
 
 describe("Tzu Do remote steering", () => {
+  it("runs a follow-up when steering is accepted after the final message", async () => {
+    const mailbox = new SteeringMailbox();
+    const api = apiMock();
+    const steerStarted = deferred();
+    const acceptSteer = deferred();
+    const steer = vi.fn(async () => {
+      steerStarted.resolve(undefined);
+      await acceptSteer.promise;
+      return true;
+    });
+    const runStreamed = vi.fn(async (input: Input) => ({ events: (async function* (): AsyncGenerator<WorkerThreadEvent> {
+      const followUp = typeof input === "string" && input.includes("Check contrast.");
+      yield { type: "turn.started" };
+      if (!followUp) await steerStarted.promise;
+      const message = followUp ? "Contrast checked." : "Original response.";
+      yield { type: "item.completed", item: { id: "final", type: "agent_message", text: handoffText("AI_DONE", "Completed", message) } };
+      if (!followUp) acceptSteer.resolve(undefined);
+      yield { type: "turn.completed", usage };
+    })() }));
+    const runner = new TicketRunner({
+      runtimeFactory: () => ({ startThread: () => ({ runStreamed, steer }) }),
+      api, logger: nullLogger(), metrics: new Metrics()
+    });
+    const ticket = makeTicket({ input_revision: 4 });
+    mailbox.enqueue({ worker_id: ticket.worker_id, input_revision: 5, trigger_comment_id: "105", content: "Check contrast." });
+
+    await expect(runner.run(ticket, { runId: "late-remote-steering", recovered: false, steering: mailbox }))
+      .resolves.toMatchObject({ status: "completed" });
+
+    expect(api.reportResult.mock.calls[0]?.[1]).toMatchObject({ input_revision: 5, user_message: "Contrast checked." });
+    expect(steer).toHaveBeenCalledTimes(1);
+    expect(runStreamed).toHaveBeenCalledTimes(2);
+    expect(runStreamed.mock.calls[1]?.[0]).toContain("Check contrast.");
+  });
+
   it.each(["accepted", "status disabled", "rejected", "ambiguous", "unsupported", "superseded"])("handles %s delivery during an active turn", async (mode) => {
     const mailbox = new SteeringMailbox();
     const api = apiMock();
