@@ -42,6 +42,13 @@ export const conversationReferenceSchema = z.object({
 export type ConversationReference = z.infer<typeof conversationReferenceSchema>;
 
 const ticketContextShape = {
+  supports_recheck: z.boolean().optional(),
+  recheck: z.looseObject({
+    attempt: z.number(),
+    max_attempts: z.number(),
+    scheduled_at: z.string().nullish(),
+    due_at: z.string().nullish()
+  }).optional().catch(undefined),
   conversation: conversationReferenceSchema.nullable().optional(),
   task_id: externalIdSchema.optional(),
   input_revision: z.number().int().nonnegative().optional(),
@@ -156,11 +163,9 @@ export interface UsageSummary {
   reasoning_output_tokens: number;
 }
 
-export interface TicketResult {
+export type TicketResult = {
   status: "completed" | "failed";
   input_revision: number;
-  outcome?: "AI_DONE" | "AI_NEEDS_FEEDBACK";
-  close_task?: boolean;
   context_summary?: string;
   user_message?: string;
   final_response?: string;
@@ -176,4 +181,7 @@ export interface TicketResult {
   completed_at: string;
   duration_ms: number;
   usage?: UsageSummary;
-}
+} & (
+  | { outcome?: "AI_DONE" | "AI_NEEDS_FEEDBACK"; close_task?: boolean; recheck_after_minutes?: never }
+  | { outcome: "AI_RECHECK"; close_task: false; recheck_after_minutes: number }
+);
