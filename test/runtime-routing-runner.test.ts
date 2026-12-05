@@ -40,6 +40,7 @@ async function fixture() {
   const gemini = store("gemini");
   const calls: string[] = [];
   const inputs: string[] = [];
+  const outputSchemas: unknown[] = [];
   const threadOptions: RuntimeThreadOptions[] = [];
   const results: TicketResult[] = [];
   const steering = new SteeringMailbox();
@@ -73,6 +74,7 @@ async function fixture() {
     const threadFor = (threadId: string, model: string): ThreadLike => ({
       async runStreamed(input, turnOptions) {
         inputs.push(text(input));
+        outputSchemas.push(turnOptions?.outputSchema);
         return {
           events: (async function* (): AsyncGenerator<WorkerThreadEvent> {
             yield { type: "thread.started", thread_id: threadId };
@@ -93,7 +95,8 @@ async function fixture() {
               return;
             }
             yield { type: "item.completed", item: { type: "agent_message", id: "message", text: JSON.stringify({
-              outcome: "AI_DONE", user_message: `Finished with ${model}.`, context_summary: options.contextSummary ?? `Completed fixture step on ${threadId}.`
+              outcome: "AI_DONE", user_message: `Finished with ${model}.`, context_summary: options.contextSummary ?? `Completed fixture step on ${threadId}.`,
+              ...(ticket.supports_recheck ? { recheck_after_minutes: null } : {})
             }) } };
             yield { type: "turn.completed", usage };
           })()
@@ -148,7 +151,7 @@ async function fixture() {
     return { local, result, selectRuntime };
   }
 
-  return { codex, claude, gemini, store, ticket, api, calls, inputs, results, route, run, threadOptions };
+  return { codex, claude, gemini, store, ticket, api, calls, inputs, outputSchemas, results, route, run, threadOptions };
 }
 
 describe("Gemini model selection through the ticket runner", () => {
@@ -231,8 +234,9 @@ describe("Gemini model selection through the ticket runner", () => {
     expect(threadOptions[0]?.postStatusUpdate).toEqual(expect.any(Function));
   });
 
-  it("includes the status tool in steering instructions across a switch and on the next Gemini turn", async () => {
-    const { claude, ticket, api, calls, inputs, route, run } = await fixture();
+  it.each([false, true])("includes the status tool across a switch and on the next Gemini turn (recheck: %s)", async (supportsRecheck) => {
+    const { claude, ticket, api, calls, inputs, outputSchemas, route, run } = await fixture();
+    ticket.supports_recheck = supportsRecheck;
     ticket.endpoints.status_update = statusUpdateBinding;
     vi.mocked(api.getHistory).mockResolvedValue({ conversation: claude.reference("prior-claude") });
     const gemini = route("gemini");
@@ -249,6 +253,13 @@ describe("Gemini model selection through the ticket runner", () => {
     expect(inputs[1]).toContain("post_status_update");
     expect(inputs[2]).toContain("Add the release link.");
     expect(inputs[2]).toContain("post_status_update");
+    expect(inputs[2]?.includes('Never ask the human to reply "continue"')).toBe(supportsRecheck);
+    expect(outputSchemas.slice(1)).toHaveLength(2);
+    for (const schema of outputSchemas.slice(1)) {
+      expect(schema).toMatchObject({
+        properties: { outcome: { enum: supportsRecheck ? ["AI_DONE", "AI_NEEDS_FEEDBACK", "AI_RECHECK"] : ["AI_DONE", "AI_NEEDS_FEEDBACK"] } }
+      });
+    }
   });
 
   it("dispatches a Neon model with its original ID and resumes the provider-scoped conversation", async () => {
