@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Input } from "@openai/codex-sdk";
 import { describe, expect, it, vi } from "vitest";
-import type { TicketApi } from "../src/api-client.js";
+import { ApiClient, type TicketApi } from "../src/api-client.js";
 import { ConversationStore } from "../src/conversation-store.js";
 import { RunCancellationError } from "../src/errors.js";
 import { nullLogger } from "../src/logger.js";
@@ -14,8 +14,8 @@ import {
   TicketRunner,
   type WorkerThreadEvent
 } from "../src/runner.js";
-import type { ExecutionProfile, ProgressEvent, TicketResult } from "../src/types.js";
-import { deferred, makeStatusTicket, makeTicket } from "./helpers.js";
+import { pollResponseSchema, type ExecutionProfile, type ProgressEvent, type TicketResult } from "../src/types.js";
+import { deferred, makeConfig, makeStatusTicket, makeTicket } from "./helpers.js";
 
 function apiMock() {
   return {
@@ -82,6 +82,115 @@ function handoffText(
 }
 
 describe("TicketRunner", () => {
+  it.each([
+    { minutes: 2, expected: 5 },
+    { minutes: 60, expected: 60 },
+    { minutes: 1500, expected: 1440 }
+  ])("posts a recheck for $expected minutes when the runtime requests $minutes", async ({ minutes, expected }) => {
+    const resultUrl = "https://tasks.example.test/api/v1/ai/tickets/T-1001/result";
+    const baseTicket = makeTicket();
+    const ticket = pollResponseSchema.parse({
+      new_tickets: [{
+        ...baseTicket, supports_recheck: true,
+        endpoints: { ...baseTicket.endpoints, result: `POST ${resultUrl}` }
+      }]
+    }).new_tickets[0]!;
+    const fetch = vi.fn<typeof globalThis.fetch>().mockImplementation(async () => Response.json({}));
+    const logger = nullLogger();
+    const metrics = new Metrics();
+    const api = new ApiClient({ config: makeConfig(), logger, metrics, fetch });
+    const capture: CodexCapture = {};
+    const runner = new TicketRunner({
+      api, logger, metrics,
+      runtimeFactory: () => codexMock([[
+        { type: "thread.started", thread_id: "recheck-thread" },
+        { type: "item.completed", item: { id: "recheck", type: "agent_message", text: JSON.stringify({
+          outcome: "AI_RECHECK", recheck_after_minutes: minutes, close_task: true,
+          context_summary: "The CI run is queued.", user_message: "Waiting for CI."
+        }) } },
+        { type: "turn.completed", usage }
+      ]], capture)
+    });
+
+    expect(await runner.run(ticket, { runId: "recheck", recovered: false }))
+      .toEqual({ status: "completed", threadId: "recheck-thread" });
+    expect(capture.turnOptions?.[0]).toMatchObject({
+      outputSchema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["outcome", "context_summary", "user_message", "close_task", "recheck_after_minutes"],
+        properties: {
+          outcome: { type: "string", enum: ["AI_DONE", "AI_NEEDS_FEEDBACK", "AI_RECHECK"] },
+          recheck_after_minutes: { type: ["integer", "null"] }
+        }
+      }
+    });
+    expect(capture.prompts?.[0]).toContain('Never ask the human to reply "continue", to wait, or to come back later.');
+    expect(capture.prompts?.[0]).toContain("stay in this session and poll every 1 to 2 minutes");
+    expect(capture.prompts?.[0]).toContain("return AI_RECHECK with recheck_after_minutes set to an integer from 5 to 1440");
+    expect(capture.prompts?.[0]).toContain("Set recheck_after_minutes to null for other outcomes.");
+    expect(capture.prompts?.[0]).toContain("Provider usage limits are not a reason to use AI_RECHECK.");
+    const [, resultRequest] = fetch.mock.calls.find(([url]) => url === resultUrl)!;
+    expect(resultRequest?.method).toBe("POST");
+    expect(JSON.parse(String(resultRequest?.body))).toEqual({
+      ticket_id: "T-1001", worker_id: "w-1001", instance_id: "test-instance", swarm_id: "test-swarm",
+      input_revision: 0, status: "completed", outcome: "AI_RECHECK",
+      close_task: false, recheck_after_minutes: expected,
+      context_summary: "The CI run is queued.", user_message: "Waiting for CI.", final_response: "Waiting for CI.",
+      thread_id: "recheck-thread", started_at: expect.any(String), completed_at: expect.any(String),
+      duration_ms: expect.any(Number),
+      usage: { input_tokens: 10, cached_input_tokens: 2, cache_write_input_tokens: 1, output_tokens: 5, reasoning_output_tokens: 3 }
+    });
+  });
+
+  it.each([
+    { capability: true, outcome: "AI_RECHECK", minutes: undefined },
+    { capability: true, outcome: "AI_RECHECK", minutes: null },
+    { capability: true, outcome: "AI_RECHECK", minutes: "60" },
+    { capability: true, outcome: "AI_RECHECK", minutes: 5.5 },
+    { capability: true, outcome: "AI_DONE", minutes: 60 },
+    { capability: false, outcome: "AI_RECHECK", minutes: 60 },
+    { capability: undefined, outcome: "AI_RECHECK", minutes: 60 }
+  ])("rejects $outcome with delay $minutes and capability $capability", async ({ capability, outcome, minutes }) => {
+    const api = apiMock();
+    const runner = new TicketRunner({
+      api, logger: nullLogger(), metrics: new Metrics(),
+      runtimeFactory: () => codexMock([[
+        { type: "item.completed", item: { id: "invalid", type: "agent_message", text: JSON.stringify({
+          outcome, recheck_after_minutes: minutes, close_task: false,
+          context_summary: "CI is queued.", user_message: "Waiting for CI."
+        }) } },
+        { type: "turn.completed", usage }
+      ]], {})
+    });
+
+    expect(await runner.run(makeTicket({ supports_recheck: capability }), { runId: "invalid-recheck", recovered: false }))
+      .toEqual({ status: "failed" });
+    expect(api.reportResult.mock.calls[0]?.[1]).toMatchObject({
+      status: "failed", error: { code: "CODEX_OUTPUT_INVALID", stage: "codex.output" }
+    });
+  });
+
+  it.each(["AI_DONE", "AI_NEEDS_FEEDBACK"] as const)("accepts %s without a delay on a recheck-capable ticket", async (outcome) => {
+    const api = apiMock();
+    const runner = new TicketRunner({
+      api, logger: nullLogger(), metrics: new Metrics(),
+      runtimeFactory: () => codexMock([[
+        { type: "item.completed", item: {
+          id: "handoff", type: "agent_message",
+          text: handoffText(outcome, "CI finished.", "Checks are green.", false)
+        } },
+        { type: "turn.completed", usage }
+      ]], {})
+    });
+
+    expect(await runner.run(makeTicket({ supports_recheck: true }), { runId: "no-recheck-delay", recovered: false }))
+      .toEqual({ status: "completed" });
+    const result = api.reportResult.mock.calls[0]?.[1];
+    expect(result).toMatchObject({ status: "completed", outcome, user_message: "Checks are green." });
+    expect(result).not.toHaveProperty("recheck_after_minutes");
+  });
+
   it.each([true, false])("gates status updates, the MCP callback and the prompt by the endpoint (%s)", async (enabled) => {
     const api = apiMock();
     const capture: CodexCapture = {};
@@ -961,12 +1070,12 @@ describe("TicketRunner", () => {
 });
 
 describe("Tzu Do remote steering", () => {
-  it("runs a follow-up when steering is accepted after the final message", async () => {
+  it.each([true, false])("runs a follow-up when steering is accepted after the final message (recheck: %s)", async (supportsRecheck) => {
     const mailbox = new SteeringMailbox();
     const api = apiMock();
     const steerStarted = deferred();
     const acceptSteer = deferred();
-    const steer = vi.fn(async () => {
+    const steer = vi.fn(async (_input: Input) => {
       steerStarted.resolve(undefined);
       await acceptSteer.promise;
       return true;
@@ -976,7 +1085,10 @@ describe("Tzu Do remote steering", () => {
       yield { type: "turn.started" };
       if (!followUp) await steerStarted.promise;
       const message = followUp ? "Contrast checked." : "Original response.";
-      yield { type: "item.completed", item: { id: "final", type: "agent_message", text: handoffText("AI_DONE", "Completed", message) } };
+      yield { type: "item.completed", item: { id: "final", type: "agent_message", text: JSON.stringify({
+        outcome: "AI_DONE", context_summary: "Completed", user_message: message,
+        ...(supportsRecheck ? { recheck_after_minutes: null } : {})
+      }) } };
       if (!followUp) acceptSteer.resolve(undefined);
       yield { type: "turn.completed", usage };
     })() }));
@@ -984,7 +1096,7 @@ describe("Tzu Do remote steering", () => {
       runtimeFactory: () => ({ startThread: () => ({ runStreamed, steer }) }),
       api, logger: nullLogger(), metrics: new Metrics()
     });
-    const ticket = makeTicket({ input_revision: 4 });
+    const ticket = makeTicket({ input_revision: 4, supports_recheck: supportsRecheck });
     mailbox.enqueue({ worker_id: ticket.worker_id, input_revision: 5, trigger_comment_id: "105", content: "Check contrast." });
 
     await expect(runner.run(ticket, { runId: "late-remote-steering", recovered: false, steering: mailbox }))
@@ -994,6 +1106,10 @@ describe("Tzu Do remote steering", () => {
     expect(steer).toHaveBeenCalledTimes(1);
     expect(runStreamed).toHaveBeenCalledTimes(2);
     expect(runStreamed.mock.calls[1]?.[0]).toContain("Check contrast.");
+    for (const input of [steer.mock.calls[0]?.[0], runStreamed.mock.calls[1]?.[0]]) {
+      expect(String(input).includes('Never ask the human to reply "continue"')).toBe(supportsRecheck);
+    }
+    expect(api.reportResult.mock.calls[0]?.[1]).not.toHaveProperty("recheck_after_minutes");
   });
 
   it.each(["accepted", "status disabled", "rejected", "ambiguous", "unsupported", "superseded"])("handles %s delivery during an active turn", async (mode) => {
