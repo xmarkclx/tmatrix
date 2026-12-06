@@ -185,7 +185,7 @@ export class WorkerUsageReporter {
 
   private async report(source: ReportingSource, trigger: ReportTrigger): Promise<void> {
     const signal = this.controller.signal;
-    const probeSignal = AbortSignal.any([signal, AbortSignal.timeout(25_000)]);
+    const probeSignal = AbortSignal.any([signal, AbortSignal.timeout(45_000)]);
     const checks = Object.entries(this.probes).flatMap(([provider, probe]) =>
       isProvider(provider) && probe ? [{ provider, result: this.checkProvider(provider, probe, probeSignal) }] : []);
     const results = await Promise.allSettled(checks.map(check => check.result));

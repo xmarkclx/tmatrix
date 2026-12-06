@@ -1,6 +1,8 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import type { Logger } from "pino";
 import { z } from "zod";
 import type { RuntimeQuota } from "../../runtime-adapter.js";
 import { currentResetTime, planWindowDisplay, resetWindowDisplay, type ResetCadence, type UsageCredits, type UsageDisplay } from "../../worker-usage.js";
@@ -33,6 +35,13 @@ const nativeEnvironment = new Set([
 ]);
 type NativeCommand = "usage" | "credits";
 type CommandResult = z.infer<typeof resultSchema>;
+type FailureReason = "timeout" | "nonzero_exit" | "output_limit" | "invalid_json" | "invalid_schema" | "aborted";
+type CommandReading<T> = { value: T; reason?: never } | { value?: never; reason: FailureReason };
+interface GeminiQuotaOptions {
+  timeoutMs?: number;
+  retryDelayMs?: number;
+  logger?: Pick<Logger, "warn">;
+}
 
 function planDisplay(result?: CommandResult): Omit<UsageDisplay, "credits"> {
   const data = usageSchema.safeParse(result?.command?.data);
@@ -116,34 +125,48 @@ async function runNativeCommand(options: {
   executable: string;
   command: NativeCommand;
   environment: Record<string, string>;
-  signal: AbortSignal;
-}): Promise<CommandResult | undefined> {
+  signal: AbortSignal | undefined;
+  timeoutMs: number;
+}): Promise<CommandReading<CommandResult>> {
+  const deadline = AbortSignal.timeout(options.timeoutMs);
+  const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
   let cwd: string | undefined;
+  let child: RuntimeProcess | undefined;
   try {
-    options.signal.throwIfAborted();
+    signal.throwIfAborted();
     cwd = await mkdtemp(join(tmpdir(), "tmatrix-agy-quota-"));
-    options.signal.throwIfAborted();
-    const child = new RuntimeProcess(options.executable, [
-      "--output-format", "json", "--print-timeout", "6s", "--log-file", join(cwd, "agy.log"),
+    signal.throwIfAborted();
+    child = new RuntimeProcess(options.executable, [
+      "--output-format", "json", "--print-timeout", "15s", "--log-file", join(cwd, "agy.log"),
       "--print", `/${options.command}`
     ], cwd, options.environment, "Antigravity CLI quota", MAX_OUTPUT_BYTES);
-    const stop = () => { void child.stop().catch(() => undefined); };
-    options.signal.addEventListener("abort", stop, { once: true });
+    const stop = () => { void child?.stop().catch(() => undefined); };
+    signal.addEventListener("abort", stop, { once: true });
     try {
       child.endInput();
       let output = "";
       for await (const line of child.lines) output += line + "\n";
       const exit = await child.exit;
-      if (options.signal.aborted || child.outputLimitExceeded || exit.kind !== "exited" || exit.code !== 0) return;
-      const result = resultSchema.safeParse(JSON.parse(output));
-      if (result.success && (!result.data.command || result.data.command.name === options.command)) return result.data;
+      if (child.outputLimitExceeded) return { reason: "output_limit" };
+      signal.throwIfAborted();
+      if (exit.kind !== "exited" || exit.code !== 0) return { reason: "nonzero_exit" };
+      let parsed: unknown;
+      try { parsed = JSON.parse(output); }
+      catch { return { reason: "invalid_json" }; }
+      const result = resultSchema.safeParse(parsed);
+      if (!result.success || (result.data.command && result.data.command.name !== options.command)) {
+        return { reason: "invalid_schema" };
+      }
+      return { value: result.data };
     } finally {
-      options.signal.removeEventListener("abort", stop);
+      signal.removeEventListener("abort", stop);
       await child.stop();
     }
   } catch {
     // Native errors may include account details. Only validated display fields leave the probe.
-    return;
+    if (child?.outputLimitExceeded) return { reason: "output_limit" };
+    if (options.signal?.aborted) return { reason: "aborted" };
+    return { reason: deadline.aborted ? "timeout" : "nonzero_exit" };
   } finally {
     if (cwd) await rm(cwd, { recursive: true, force: true }).catch(() => undefined);
   }
@@ -152,22 +175,51 @@ async function runNativeCommand(options: {
 export async function readGeminiQuota(
   executable: string,
   environment: Record<string, string>,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options: GeminiQuotaOptions = {}
 ): Promise<RuntimeQuota> {
   signal?.throwIfAborted();
-  const deadline = AbortSignal.timeout(8_000);
   const probe = {
     executable,
     environment: {
       ...Object.fromEntries(Object.entries(environment).filter(([key]) => nativeEnvironment.has(key.toUpperCase()))),
       LC_ALL: "C"
     },
-    signal: signal ? AbortSignal.any([signal, deadline]) : deadline
+    signal,
+    timeoutMs: options.timeoutMs ?? 20_000
   };
-  const [usage, credits] = await Promise.all([
-    runNativeCommand({ ...probe, command: "usage" }),
-    runNativeCommand({ ...probe, command: "credits" })
-  ]);
+  const read = async <T>(command: NativeCommand, parse: (result: CommandResult) => T | undefined): Promise<CommandReading<T>> => {
+    const result = await runNativeCommand({ ...probe, command });
+    if (result.reason) return { reason: result.reason };
+    const value = parse(result.value);
+    return value === undefined ? { reason: "invalid_schema" } : { value };
+  };
+  const readPlan = () => read("usage", result => {
+    const plan = planDisplay(result);
+    if (plan.plan_remaining_percent !== null || plan.reset_windows || plan.plan_windows) return plan;
+  });
+  const readBalance = () => read("credits", result => {
+    const credits = readCredits(result);
+    if (credits.kind !== "unavailable") return credits;
+  });
+  const retry = async <T>(command: NativeCommand, reason: FailureReason,
+    readMissing: () => Promise<CommandReading<T>>): Promise<CommandReading<T>> => {
+    if (reason === "output_limit") return { reason };
+    try { await delay(options.retryDelayMs ?? 1_000, undefined, { signal }); }
+    catch (error) {
+      signal?.throwIfAborted();
+      throw error;
+    }
+    const result = await readMissing();
+    signal?.throwIfAborted();
+    if (result.reason) options.logger?.warn({ event: "gemini_quota.command_failed", command, reason: result.reason });
+    return result;
+  };
+
+  let [plan, credits] = await Promise.all([readPlan(), readBalance()]);
   signal?.throwIfAborted();
-  return { plan: "unknown", display: { ...planDisplay(usage), credits: readCredits(credits) } };
+  if (plan.reason && !credits.reason) plan = await retry("usage", plan.reason, readPlan);
+  else if (credits.reason && !plan.reason) credits = await retry("credits", credits.reason, readBalance);
+  signal?.throwIfAborted();
+  return { plan: "unknown", display: { ...(plan.value ?? planDisplay()), credits: credits.value ?? readCredits() } };
 }
