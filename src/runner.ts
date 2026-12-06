@@ -515,6 +515,7 @@ export class TicketRunner {
             options.observe?.({ kind: "prompt.prepared", text: runtimeInput, input_revision: processedInputRevision });
           }
           reporter.setInputRevision(processedInputRevision);
+          const turnInputRevision = processedInputRevision;
           const turn = await this.runPreparedTurn(
               activeThread.thread,
               runtimeInput,
@@ -534,7 +535,9 @@ export class TicketRunner {
           threadId = turn.threadId ?? threadId;
           usage = mergeUsage(usage, turn.usage);
           const { preserve_previous_handoff: preservePreviousHandoff, ...response } = parseHandoff(turn.finalResponse, supportsRecheck);
-          if (!(pendingLocal && handoff && preservePreviousHandoff === true)) handoff = response;
+          if (!(pendingLocal && handoff && preservePreviousHandoff === true && processedInputRevision === turnInputRevision)) {
+            handoff = response;
+          }
           lastCompletedRoute = { store: conversationStore, threadId };
           if (threadId) await conversationStore?.rememberContext(ticket, threadId, context);
 

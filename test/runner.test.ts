@@ -1334,6 +1334,50 @@ describe("TMatrix local steering", () => {
     expect(capture.prompts?.[1]).toContain("preserve_previous_handoff to false");
   });
 
+  it("replaces the handoff when a remote revision is live-steered during a local follow-up even if preserve_previous_handoff is true", async () => {
+    const mailbox = new SteeringMailbox();
+    const api = apiMock();
+    const remoteSteered = deferred<void>();
+    let turn = 0;
+    const runStreamed = vi.fn(async () => ({ events: (async function* (): AsyncGenerator<WorkerThreadEvent> {
+      const current = ++turn;
+      yield { type: "turn.started" };
+      if (current === 1) {
+        yield { type: "item.completed", item: { id: "first", type: "agent_message", text: handoffText("AI_DONE", "Rev 1 context", "Original rev 1 handoff.") } };
+        yield { type: "turn.completed", usage };
+        mailbox.enqueueLocal("check-in", "hey");
+        return;
+      }
+      mailbox.enqueue({ worker_id: "w-1001", input_revision: 2, content: "Include the mobile screenshot." });
+      await remoteSteered.promise;
+      yield { type: "item.completed", item: { id: "second", type: "agent_message", text: JSON.stringify({
+        outcome: "AI_DONE", context_summary: "Rev 2 context", user_message: "Updated rev 2 handoff with mobile screenshot.",
+        close_task: false, preserve_previous_handoff: true
+      }) } };
+      yield { type: "turn.completed", usage };
+    })() }));
+    const steer = vi.fn(async () => {
+      remoteSteered.resolve();
+      return true;
+    });
+    const runner = new TicketRunner({
+      api, logger: nullLogger(), metrics: new Metrics(),
+      runtimeFactory: () => ({ startThread: () => ({ runStreamed, steer }) })
+    });
+
+    await runner.run({ ...makeStatusTicket(), input_revision: 1 }, { runId: "local-remote-race", recovered: false, steering: mailbox });
+
+    expect(api.reportStatusUpdate).not.toHaveBeenCalled();
+    expect(steer).toHaveBeenCalledTimes(1);
+    expect(api.reportResult).toHaveBeenCalledTimes(1);
+    expect(api.reportResult.mock.calls[0]?.[1]).toMatchObject({
+      status: "completed",
+      input_revision: 2,
+      context_summary: "Rev 2 context",
+      user_message: "Updated rev 2 handoff with mobile screenshot."
+    });
+  });
+
   it.each(["rejected", "ambiguous", "completion-race", "late-accept"])("handles %s live delivery without losing or duplicating the message", async (mode) => {
     const mailbox = new SteeringMailbox();
     mailbox.enqueueLocal("one", "Check focus");
