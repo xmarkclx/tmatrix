@@ -4,11 +4,15 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 import { createClaudeRuntime } from "../src/adapters/claude/runtime.js";
 import { LEASE_ENV, processStart } from "../src/conversation-recovery.js";
+import { startImageUploadMcp } from "../src/image-upload-mcp.js";
+import type { ImageUploadResult } from "../src/image-uploads.js";
 import type { RuntimeThreadOptions, ThreadLike, WorkerThreadEvent } from "../src/runtime-adapter.js";
 
 vi.mock("node:child_process", { spy: true });
+vi.mock("../src/image-upload-mcp.js", { spy: true });
 
 const cli = String.raw`#!/usr/bin/env node
 import { appendFileSync, existsSync, writeFileSync } from "node:fs";
@@ -47,20 +51,26 @@ if (scenario === "steer") {
   output(handoff("Steered: " + input.message.content));
   continue;
 }
-const status = args.includes("--mcp-config") ? JSON.parse(flag("--mcp-config")).mcpServers["tmatrix-status"] : undefined;
-const statusResponse = status ? await fetch(status.url, {
-  method: "POST",
-  headers: { ...status.headers, "Content-Type": "application/json" },
-  body: JSON.stringify({ jsonrpc: "2.0", id: turn, method: "tools/call",
-    params: { name: "post_status_update", arguments: { text: input.message.content } } })
-}) : undefined;
+const servers = args.includes("--mcp-config") ? JSON.parse(flag("--mcp-config")).mcpServers : {};
+async function callTool(server, name, toolArguments) {
+  const response = await fetch(server.url, {
+    method: "POST",
+    headers: { ...server.headers, "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: turn, method: "tools/call",
+      params: { name, arguments: toolArguments } })
+  });
+  return { type: server.type, url: server.url, response: await response.json() };
+}
+const status = servers["tmatrix-status"];
+const upload = servers["tmatrix-upload"];
 appendFileSync("calls", JSON.stringify({
   session, resume, name: args.find(arg => arg.startsWith("--name=")),
   model: flag("--model"), effort: flag("--effort"),
   schema: JSON.parse(flag("--json-schema")),
   nested: process.env.CLAUDECODE ?? null, queueKey: process.env.API_KEY ?? null,
   autoUpdater: process.env.DISABLE_AUTOUPDATER, content: input.message.content,
-  ...(status ? { statusMcp: { type: status.type, url: status.url, response: await statusResponse.json() } } : {})
+  ...(status ? { statusMcp: await callTool(status, "post_status_update", { text: input.message.content }) } : {}),
+  ...(upload ? { uploadMcp: await callTool(upload, "upload_image", { path: input.message.content }) } : {})
 }) + "\n");
 if (resume && !existsSync(session)) {
   output({ type: "result", subtype: "error_during_execution", is_error: true,
@@ -264,35 +274,54 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
     }
   });
 
-  it("passes a working status tool to Claude and reuses its server across turns", async () => {
+  it("passes working status and upload tools to Claude and reuses both servers across turns", async () => {
     const { runtime, options, calls } = await fixture();
     const postStatusUpdate = vi.fn<NonNullable<RuntimeThreadOptions["postStatusUpdate"]>>().mockResolvedValue({ status: "posted" });
-    let statusUrl: string;
+    const receipt: ImageUploadResult = {
+      status: "uploaded", url: "/api/uploads/images/markdown-images/task/98ec8de2-bd9e-4190-9dff-cdfb61c6ef44.png"
+    };
+    const uploadImage = vi.fn<NonNullable<RuntimeThreadOptions["uploadImage"]>>().mockResolvedValue(receipt);
+    const serverSchema = z.object({ url: z.url() });
+    let urls: { statusMcp: { url: string }; uploadMcp: { url: string } };
     try {
-      const thread = runtime.startThread({ ...options, postStatusUpdate });
-      await run(thread, "Download started.");
-      await run(thread, "Download complete.");
+      const thread = runtime.startThread({ ...options, postStatusUpdate, uploadImage });
+      await run(thread, "/tmp/first.png");
+      await run(thread, "/tmp/second.png");
       const invocations = await calls();
-      const first = invocations[0];
-      if (typeof first !== "object" || first === null || !("statusMcp" in first)) {
-        throw new Error("Claude received no status MCP config");
-      }
-      const status = first.statusMcp;
-      if (typeof status !== "object" || status === null || !("url" in status) || typeof status.url !== "string") {
-        throw new Error("Claude received no status MCP URL");
-      }
-      statusUrl = status.url;
-      const statusMcp = { type: "http", url: statusUrl, response: { jsonrpc: "2.0", id: 1,
-        result: { content: [{ type: "text", text: '{"status":"posted"}' }], isError: false } } };
+      urls = z.object({ statusMcp: serverSchema, uploadMcp: serverSchema }).parse(invocations[0]);
+      const mcpReceipt = (url: string, result: unknown) => ({ type: "http", url, response: { jsonrpc: "2.0", id: 1,
+        result: { content: [{ type: "text", text: JSON.stringify(result) }], isError: false } } });
+      const statusMcp = mcpReceipt(urls.statusMcp.url, { status: "posted" });
+      const uploadMcp = mcpReceipt(urls.uploadMcp.url, receipt);
       expect(invocations).toMatchObject([
-        { resume: false, statusMcp },
-        { resume: true, statusMcp }
+        { resume: false, statusMcp, uploadMcp },
+        { resume: true, statusMcp, uploadMcp }
       ]);
-      expect(postStatusUpdate.mock.calls).toEqual([["Download started."], ["Download complete."]]);
+      expect(postStatusUpdate.mock.calls).toEqual([["/tmp/first.png"], ["/tmp/second.png"]]);
+      expect(uploadImage.mock.calls).toEqual([["/tmp/first.png"], ["/tmp/second.png"]]);
     } finally {
       await runtime.close();
     }
-    await expect(fetch(statusUrl)).rejects.toThrow();
+    await expect(fetch(urls.statusMcp.url)).rejects.toThrow();
+    await expect(fetch(urls.uploadMcp.url)).rejects.toThrow();
+  });
+
+  it("uses and closes the status server when upload server startup fails", async () => {
+    vi.mocked(startImageUploadMcp).mockRejectedValueOnce(new Error("Unable to listen"));
+    const { runtime, options, calls } = await fixture();
+    const postStatusUpdate = vi.fn<NonNullable<RuntimeThreadOptions["postStatusUpdate"]>>().mockResolvedValue({ status: "posted" });
+    const uploadImage = vi.fn<NonNullable<RuntimeThreadOptions["uploadImage"]>>();
+    let url: string;
+    try {
+      await run(runtime.startThread({ ...options, postStatusUpdate, uploadImage }), "Still working.");
+      const [call] = await calls();
+      url = z.object({ statusMcp: z.object({ url: z.url() }) }).parse(call).statusMcp.url;
+      expect(call).not.toHaveProperty("uploadMcp");
+      expect(postStatusUpdate).toHaveBeenCalledWith("Still working.");
+    } finally {
+      await runtime.close();
+    }
+    await expect(fetch(url)).rejects.toThrow();
   });
 
   it("delivers a message sent mid-turn to the running conversation and returns its handoff", async () => {

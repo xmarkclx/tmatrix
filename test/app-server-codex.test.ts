@@ -2,6 +2,7 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import type { Logger } from "pino";
 import { describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 import {
   AppServerCodex,
   type AppServerProcess
@@ -284,6 +285,41 @@ describe("AppServerCodex", () => {
     });
     expect(first).toContainEqual({ type: "thread.started", thread_id: "thread-existing" });
     expect(first).toContainEqual(expect.objectContaining({ type: "local.activity", kind: "conversation.resumed" }));
+  });
+
+  it.each(["fresh", "resumed"] as const)("connects the image upload tool for a %s conversation and closes it", async mode => {
+    const server = resumeServer();
+    const codex = new AppServerCodex({ environment: {}, spawnProcess: () => server.asProcess(), closeTimeoutMs: 20 });
+    const receipt = { status: "uploaded", url: "/api/uploads/images/markdown-images/task/12345678-1234-4234-8234-123456789abc.png" } as const;
+    const uploadImage = vi.fn(async () => receipt);
+    const options = { ...threadOptions, uploadImage };
+    const thread = mode === "fresh" ? codex.startThread(options) : codex.resumeThread("thread-existing", options);
+    const method = mode === "fresh" ? "thread/start" : "thread/resume";
+    let url: string;
+    try {
+      await collect((await thread.runStreamed("Upload the fixture image")).events);
+      const config = z.object({ mcp_servers: z.object({
+        tmatrix_image_upload: z.object({
+          enabled: z.literal(true), url: z.string(), http_headers: z.object({ Authorization: z.string() })
+        })
+      }) }).parse(server.requests.find(request => request.method === method)?.params.config);
+      const endpoint = config.mcp_servers.tmatrix_image_upload;
+      url = endpoint.url;
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { ...endpoint.http_headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
+          params: { name: "upload_image", arguments: { path: "/work/project/screenshot.png" } } })
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({
+        jsonrpc: "2.0", id: 1, result: { isError: false, content: [{ type: "text", text: JSON.stringify(receipt) }] }
+      });
+      expect(uploadImage.mock.calls).toEqual([["/work/project/screenshot.png"]]);
+    } finally {
+      await codex.close();
+    }
+    await expect(fetch(url)).rejects.toThrow();
   });
 
   it.each(["fresh", "resumed"] as const)("omits automatic security context on every turn of a %s conversation", async (mode) => {

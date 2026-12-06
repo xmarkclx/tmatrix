@@ -1,12 +1,77 @@
 import { describe, expect, it, vi } from "vitest";
 import { ApiClient } from "../src/api-client.js";
+import type { UploadImagePayload } from "../src/helpers/read-upload-image.js";
 import { Metrics } from "../src/metrics.js";
 import { nullLogger } from "../src/logger.js";
 import { StatusUpdateReporter } from "../src/status-updates.js";
 import { ticketSchema } from "../src/types.js";
 import { makeCancellation, makeConfig, makeStatusTicket, makeTicket, statusUpdateBinding } from "./helpers.js";
 
+const uploadImageFixture: UploadImagePayload = {
+  bytes: new TextEncoder().encode("GIF89a"),
+  contentType: "image/gif",
+  filename: "screenshot.gif"
+};
+const imagePath = "/api/uploads/images/markdown-images/user_12-a/01994edd-45af-7baa-a478-628490a83d1a.gif";
+
 describe("ApiClient", () => {
+  it.each([imagePath, `https://tasks.example.test${imagePath}`])("posts authenticated multipart data and returns the Markdown path for %s", async url => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async (input, init) => {
+      expect(input).toBe("https://tasks.example.test/api/uploads/images/upload");
+      expect(init).toMatchObject({ method: "POST", redirect: "error" });
+      const request = new Request(input, init);
+      expect(request.headers.get("authorization")).toBe("Bearer test-secret-key");
+      expect(request.headers.get("content-type")).toMatch(/^multipart\/form-data; boundary=/);
+      const form = await request.formData();
+      expect([...form.keys()]).toEqual(["image"]);
+      const file = form.get("image");
+      expect(file).toMatchObject({ name: "screenshot.gif", type: "image/gif" });
+      if (!(file instanceof Blob)) throw new Error("Expected an image part");
+      expect(await file.text()).toBe("GIF89a");
+      return Response.json({ url });
+    });
+    const client = new ApiClient({ config: makeConfig(), logger: nullLogger(), metrics: new Metrics(), fetch });
+    await expect(client.uploadImage(uploadImageFixture)).resolves.toBe(imagePath);
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { url: `https://elsewhere.example.test${imagePath}` },
+    { url: `//elsewhere.example.test${imagePath}` },
+    { url: `http://tasks.example.test${imagePath}` },
+    { url: `https://user:password@tasks.example.test${imagePath}` },
+    { url: `${imagePath}?token=fixture` },
+    { url: `${imagePath}#fragment` },
+    { url: `${imagePath}?` },
+    { url: "/api/uploads/images/markdown-images/user/short.gif" },
+    { url: imagePath.replace(".gif", ".html") },
+    { url: "/image.gif" },
+    { url: "" },
+    { url: 123 },
+    {}
+  ])("rejects untrusted upload receipt %j", async response => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(Response.json(response));
+    const client = new ApiClient({ config: makeConfig(), logger: nullLogger(), metrics: new Metrics(), fetch });
+    await expect(client.uploadImage(uploadImageFixture)).rejects.toMatchObject({
+      code: "IMAGE_UPLOAD_INVALID", stage: "image.upload"
+    });
+  });
+
+  it("rejects invalid JSON in an upload receipt", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response("invalid JSON"));
+    const client = new ApiClient({ config: makeConfig(), logger: nullLogger(), metrics: new Metrics(), fetch });
+    await expect(client.uploadImage(uploadImageFixture)).rejects.toMatchObject({
+      code: "IMAGE_UPLOAD_INVALID", stage: "image.upload"
+    });
+  });
+
+  it("does not automatically retry an ambiguous multipart upload failure", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response(null, { status: 503 }));
+    const client = new ApiClient({ config: makeConfig(), logger: nullLogger(), metrics: new Metrics(), fetch });
+    await expect(client.uploadImage(uploadImageFixture)).rejects.toMatchObject({ code: "HTTP_STATUS_ERROR" });
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
   it("posts the status update and current revision with the same ID on retry", async () => {
     const fetch = vi.fn<typeof globalThis.fetch>()
       .mockResolvedValueOnce(new Response(null, { status: 503 }))
