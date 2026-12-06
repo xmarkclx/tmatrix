@@ -339,7 +339,7 @@ export class TicketRunner {
           const model = selected?.model?.(profile.model) ?? profile.model;
           let runtimeInput = pendingLocalMessage === undefined
             ? turnInput
-            : localSteeringPrompt(pendingLocalMessage, !!statusUpdates && !isGemini);
+            : localSteeringPrompt(pendingLocalMessage, !!statusUpdates);
           if (!activeThread || switching) {
             if (switching) {
               await closeRuntime();
@@ -387,8 +387,7 @@ export class TicketRunner {
             const ticketHistory = runtime.prepareTicketHistory ? prepareTicketHistory(ticket, history) : undefined;
             const deferred = ticketHistory && await runtime.prepareTicketHistory?.(ticketHistory.read)
               ? ticketHistory.deferred : undefined;
-            const statusMode = isGemini ? "commentary" : "tool";
-            const statusPrompt = statusUpdatePrompt(!!statusUpdates, statusMode);
+            const statusPrompt = statusUpdates ? STATUS_UPDATE_PROMPT : [];
             const fullPrompt = buildPrompt(ticket, deferred?.history ?? history, statusPrompt, deferred?.instructions);
             const commentPrompt = resumeId && runtime.resumeThread ? buildCommentPrompt(ticket, history) : undefined;
             const changes = commentPrompt !== undefined && resumeId
@@ -397,7 +396,7 @@ export class TicketRunner {
             const updates = Object.keys(changes).length ? `# Updated task context\n${JSON.stringify(changes, null, 2)}\n\n` : "";
             runtimeInput = switching && handoff ? continueOnNewRuntime(fullPrompt, handoff, runtimeInput)
               : previousAttempt ? recoverInterruptedRuntime(fullPrompt)
-                : commentPrompt === undefined ? fullPrompt : resumedCommentPrompt(updates, commentPrompt, !!statusUpdates, statusMode);
+                : commentPrompt === undefined ? fullPrompt : resumedCommentPrompt(updates, commentPrompt, !!statusUpdates);
             // Tell the runtime, and through its reply the person, why the task moved providers.
             if (providerChanged) {
               runtimeInput = `${providerChangeNote(previousRuntime, selectedId, selected?.label)}\n\n${runtimeInput}`;
@@ -420,7 +419,7 @@ export class TicketRunner {
 
             const threadOptions = runtimeThreadOptions(runtimeProfile, workingDirectory, workerTitle(ticket));
             if (warning) threadOptions.reportSecurityWarning = warning.report;
-            if (statusUpdates && !isGemini) threadOptions.postStatusUpdate = (text, replyTo) => statusUpdates.post(text, "tool", replyTo);
+            if (statusUpdates) threadOptions.postStatusUpdate = (text, replyTo) => statusUpdates.post(text, "tool", replyTo);
             if (!switching && !previousAttempt && releaseConversation?.recovered) threadOptions.rebuildOnResumeRejection = true;
             if (previousAttempt && !runtime.resumeThread) throw unverifiedRuntimeRecovery();
             if (resumeId && !runtime.resumeThread && !providerChanged) {
@@ -781,7 +780,6 @@ export class TicketRunner {
     const steer = thread.steer?.bind(thread);
     let live: LiveSteering | undefined;
     if (steer && steering && ticket) {
-      const statusUpdateTool = !!replies && provider !== "gemini";
       const deliver = async (text: string, remote?: SteeringEvent) => {
         const preparationOptions = {
           origin: new URL(ticket.endpoints.history.replace(/^GET\s+/i, "")).origin,
@@ -813,10 +811,10 @@ export class TicketRunner {
       live = new LiveSteering({
         mailbox: steering.mailbox,
         observe: async (event) => { await observe?.(event); },
-        deliver: async (message) => (await deliver(localSteeringPrompt(message, statusUpdateTool))) === true,
+        deliver: async (message) => (await deliver(localSteeringPrompt(message, !!replies))) === true,
         remote: {
           next: steering.nextRemote,
-          deliver: (event) => deliver(liveRemoteSteeringPrompt(event, statusUpdateTool), event)
+          deliver: (event) => deliver(liveRemoteSteeringPrompt(event, !!replies), event)
         }
       });
     }
@@ -1015,19 +1013,6 @@ const STATUS_UPDATE_PROMPT = [
   ""
 ];
 
-const GEMINI_STATUS_UPDATE_PROMPT = [
-  "## Status updates",
-  "Your brief working commentary appears in the task thread as silent status updates while you work. Use one or two sentences for meaningful milestones and long-running progress. Keep your final structured handoff complete on its own.",
-  ""
-];
-
-type StatusUpdateMode = "tool" | "commentary";
-
-function statusUpdatePrompt(enabled: boolean, mode: StatusUpdateMode): readonly string[] {
-  if (!enabled) return [];
-  return mode === "commentary" ? GEMINI_STATUS_UPDATE_PROMPT : STATUS_UPDATE_PROMPT;
-}
-
 function buildPrompt(ticket: Ticket, history: unknown, statusPrompt: readonly string[], instructions = ticket.instructions): string {
   const serializedHistory = serializePromptHistory(ticket.instructions, history);
   const ticketContext = Object.fromEntries(
@@ -1092,14 +1077,14 @@ export function providerChangeNote(from: Provider, to: Provider, label: string |
 }
 
 /** Frames a new comment on a resumed conversation so the runtime treats earlier turns as this task's context. */
-export function resumedCommentPrompt(updates: string, comment: string, statusUpdates = false, statusMode: StatusUpdateMode = "tool"): string {
+export function resumedCommentPrompt(updates: string, comment: string, statusUpdates = false): string {
   return [
     "# New human comment on this task",
     "This continues the same conversation for this task. The earlier turns in this conversation (the ticket, its durable history and AI comments, and your previous handoffs) are this task's context: use them, and do not treat this as a new or unrelated request.",
     "",
     updates + comment,
     "",
-    ...statusUpdatePrompt(statusUpdates, statusMode),
+    ...(statusUpdates ? STATUS_UPDATE_PROMPT : []),
     "Return the required structured handoff for this comment.",
     CLOSE_TASK_INSTRUCTION,
     "",

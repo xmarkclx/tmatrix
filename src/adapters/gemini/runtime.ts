@@ -1,14 +1,16 @@
 import { randomUUID } from "node:crypto";
-import { copyFile, mkdtemp, rm } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import { z } from "zod";
 import { CGROUP_ENV } from "../../conversation-cgroup.js";
 import { LEASE_ENV } from "../../conversation-recovery.js";
 import { WorkerError } from "../../errors.js";
+import type { LocalMcpServer } from "../../local-mcp.js";
 import type {
   AdapterContext, Input, RuntimeCreator, RuntimeThreadOptions, ThreadLike, WorkerThreadEvent
 } from "../../runtime-adapter.js";
+import { startStatusUpdateMcp } from "../../status-update-mcp.js";
 import { confirmLeaseStopped, RuntimeProcess } from "../process.js";
 import { createGeminiActivity } from "./activity.js";
 
@@ -50,11 +52,14 @@ export function createGeminiRuntime(
   let claimed = false;
   let current: RuntimeProcess | undefined;
   let closePromise: Promise<void> | undefined;
+  let statusServerPromise: Promise<LocalMcpServer | undefined> | undefined;
 
   async function close(): Promise<void> {
     try {
       await current?.stop();
     } finally {
+      try { await (await statusServerPromise)?.close(); }
+      catch { context.logger.warn({ event: "status_update.action_shutdown_unconfirmed" }, "Status update action shutdown unconfirmed"); }
       await confirmLeaseStopped(environment[CGROUP_ENV], environment[LEASE_ENV] ?? "", runtimeName);
     }
   }
@@ -109,19 +114,36 @@ export function createGeminiRuntime(
     async function* attempt(input: Input, turn: TurnOptions): AsyncGenerator<WorkerThreadEvent, Result | "missing"> {
       ensureOpen(turn.signal);
       const prepared = await prepareInput(input, turn.signal);
+      let statusDirectory: string | undefined;
       try {
-        return yield* runProcess(prepared, turn);
+        ensureOpen(turn.signal);
+        if (options.postStatusUpdate) statusServerPromise ??= startStatusUpdateMcp(options.postStatusUpdate).catch(() => {
+          context.logger.warn({ event: "status_update.action_unavailable" }, "Status update action unavailable; execution continues");
+          return undefined;
+        });
+        const statusServer = await statusServerPromise;
+        if (statusServer) {
+          statusDirectory = await prepareStatusDirectory(statusServer).catch(() => {
+            context.logger.warn({ event: "status_update.action_unavailable" }, "Status update action unavailable; execution continues");
+            return undefined;
+          });
+        }
+        return yield* runProcess(prepared, turn, statusDirectory);
       } finally {
-        if (prepared.directory) await rm(prepared.directory, { recursive: true, force: true });
+        await Promise.all([prepared.directory, statusDirectory].map(directory =>
+          directory && rm(directory, { recursive: true, force: true })));
       }
     }
 
-    async function* runProcess(input: PreparedInput, turn: TurnOptions): AsyncGenerator<WorkerThreadEvent, Result | "missing"> {
+    async function* runProcess(
+      input: PreparedInput, turn: TurnOptions, statusDirectory?: string
+    ): AsyncGenerator<WorkerThreadEvent, Result | "missing"> {
       ensureOpen(turn.signal);
 
       const requestedId = id;
       try {
-        current = new RuntimeProcess(executable, argumentsFor(options, requestedId, turn, input.directory), options.workingDirectory, environment, runtimeName);
+        const args = argumentsFor(options, requestedId, turn, input.directory, statusDirectory);
+        current = new RuntimeProcess(executable, args, options.workingDirectory, environment, runtimeName);
       } catch {
         throw launchFailure();
       }
@@ -245,7 +267,7 @@ export function createGeminiRuntime(
 }
 
 function argumentsFor(
-  options: RuntimeThreadOptions, id: string | undefined, turn: TurnOptions, attachmentDirectory?: string
+  options: RuntimeThreadOptions, id: string | undefined, turn: TurnOptions, attachmentDirectory?: string, statusDirectory?: string
 ): string[] {
   return [
     "--input-format", "stream-json", "--output-format", "stream-json",
@@ -255,8 +277,25 @@ function argumentsFor(
     "--model", options.model,
     ...(id ? ["--conversation", id] : []),
     ...(attachmentDirectory ? ["--add-dir", attachmentDirectory] : []),
+    ...(statusDirectory ? ["--add-dir", statusDirectory] : []),
     ...(turn.outputSchema === undefined ? [] : ["--json-schema", JSON.stringify(turn.outputSchema)])
   ];
+}
+
+async function prepareStatusDirectory(server: LocalMcpServer): Promise<string> {
+  const directory = await mkdtemp(join(tmpdir(), "tmatrix-agy-status-"));
+  try {
+    // agy discovers workspace MCP configs in directories passed with --add-dir.
+    const configDirectory = join(directory, ".agents");
+    await mkdir(configDirectory);
+    await writeFile(join(configDirectory, "mcp_config.json"), JSON.stringify({
+      mcpServers: { "tmatrix-status": { serverUrl: server.url, headers: server.headers } }
+    }), { mode: 0o600 });
+    return directory;
+  } catch (error) {
+    await rm(directory, { recursive: true, force: true });
+    throw error;
+  }
 }
 
 function encodeInput(content: string): string {
