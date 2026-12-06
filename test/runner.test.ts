@@ -222,7 +222,7 @@ describe("TicketRunner", () => {
       ? expect.objectContaining({ postStatusUpdate: expect.any(Function) })
       : expect.not.objectContaining({ postStatusUpdate: expect.anything() }));
     expect(api.reportStatusUpdate.mock.calls.map(([, update]) => update.text)).toEqual(enabled
-      ? ["Checking the download", "Download finished.", "Plain commentary", "Checking the report"] : []);
+      ? ["Checking the download", "Plain commentary", "Checking the report"] : []);
     expect(api.reportResult.mock.calls[0]?.[1]).toMatchObject({ status: "completed", user_message: "The report is ready." });
   });
 
@@ -269,8 +269,9 @@ describe("TicketRunner", () => {
     expect(api.reportStatusUpdate.mock.calls.map(([, update]) => update.text)).toEqual(["Checking the build"]);
   });
 
-  it("posts the previous turn's handoff at the steering revision and waits before delivering the result", async () => {
+  it("carries undelivered work into the remote steering prompt without posting the previous handoff", async () => {
     const api = apiMock();
+    const capture: CodexCapture = {};
     const steering = new SteeringMailbox();
     steering.enqueue({ worker_id: "w-1001", input_revision: 2, content: "Include the checksum." });
     const codex = codexMock([
@@ -279,30 +280,22 @@ describe("TicketRunner", () => {
         { type: "turn.completed", usage }
       ],
       [
+        { type: "turn.started" },
         { type: "item.completed", item: { id: "last", type: "agent_message", text: handoffText("AI_DONE", "Final context", "The report includes the checksum.") } },
         { type: "turn.completed", usage }
       ]
-    ], {});
-    const posted = deferred<void>();
-    const requestStarted = deferred<void>();
-    api.reportStatusUpdate.mockImplementation(async () => {
-      requestStarted.resolve();
-      await posted.promise;
-    });
+    ], capture);
     const runner = new TicketRunner({
       api, runtimeFactory: () => codex, logger: nullLogger(), metrics: new Metrics(), workingDirectory: process.cwd()
     });
 
-    const running = runner.run({ ...makeStatusTicket(), input_revision: 1 }, { runId: "run-steering-status", recovered: false, steering });
-    try {
-      await Promise.race([requestStarted.promise, running]);
-      expect(api.reportStatusUpdate.mock.calls.map(([ticket, update]) => [ticket.input_revision, update.text]))
-        .toEqual([[2, "Download finished."]]);
-      expect(api.reportResult).not.toHaveBeenCalled();
-    } finally {
-      posted.resolve();
-      await running;
-    }
+    await runner.run({ ...makeStatusTicket(), input_revision: 1 }, { runId: "run-steering-status", recovered: false, steering });
+
+    expect(api.reportStatusUpdate).not.toHaveBeenCalled();
+    const prompt = capture.prompts?.[1];
+    expect(prompt).toContain("Your previous structured handoff was not posted to Tzu Do because this newer revision arrived first.");
+    expect(prompt).toContain("Carry forward all still-valid completed work, PR and commit links, screenshots, and questions");
+    expect(prompt).toContain("one complete final user_message");
     expect(api.reportResult.mock.calls[0]?.[1]).toMatchObject({
       status: "completed", input_revision: 2, user_message: "The report includes the checksum."
     });
@@ -1225,6 +1218,7 @@ describe("TMatrix local steering", () => {
     const sent = steer.mock.calls.map(call => JSON.stringify(call));
     expect(sent[0]).toContain("LOCAL_GUIDANCE_ONE");
     expect(sent[1]).toContain("LOCAL_GUIDANCE_TWO");
+    expect(sent[1]).toContain("A local check-in must never replace the complete final task handoff");
     expect(sent.map(prompt => prompt.includes("post_status_update"))).toEqual([statusUpdates, statusUpdates]);
     finish.resolve(undefined);
     await expect(running).resolves.toMatchObject({ status: "completed", threadId: "existing-thread" });
@@ -1234,6 +1228,154 @@ describe("TMatrix local steering", () => {
     expect(api.reportStatusUpdate).not.toHaveBeenCalled();
     expect(JSON.stringify([api.reportProgress.mock.calls, api.reportResult.mock.calls])).not.toContain("LOCAL_GUIDANCE");
     expect(mailbox.enqueueLocal("late", "Too late")).toBe(false);
+  });
+
+  it("shows a queued local check-in after remote steering and delivers the full plan once", async () => {
+    const mailbox = new SteeringMailbox();
+    const api = apiMock();
+    const capture: CodexCapture = {};
+    const observations: import("../src/local-worker-state.js").WorkerObservation[] = [];
+    const plan = `The updated plan is ready.\n${"Verify keyboard navigation and record the outcome.\n".repeat(50)}\nPlease approve the plan.`;
+    const localReply = "Hey! The plan is ready.";
+    const runner = new TicketRunner({
+      api, logger: nullLogger(), metrics: new Metrics(),
+      runtimeFactory: () => codexMock([
+        [
+          { type: "turn.started" },
+          { type: "item.completed", item: { id: "first", type: "agent_message", text: handoffText("AI_DONE", "First plan", "Initial plan is ready.") } },
+          { type: "turn.completed", usage }
+        ],
+        [
+          { type: "turn.started" },
+          { type: "item.completed", item: { id: "plan", type: "agent_message", text: handoffText("AI_NEEDS_FEEDBACK", "Plan awaits approval", plan) } },
+          { type: "turn.completed", usage }
+        ],
+        [
+          { type: "thread.started", thread_id: "follow-up-thread" },
+          { type: "turn.started" },
+          { type: "item.completed", item: { id: "local", type: "agent_message", text: JSON.stringify({
+            outcome: "AI_DONE", context_summary: "Answered the check-in", user_message: localReply,
+            close_task: false, preserve_previous_handoff: true
+          }) } },
+          { type: "turn.completed", usage }
+        ]
+      ], capture)
+    });
+    let completedTurns = 0;
+    const outcome = await runner.run({ ...makeStatusTicket(), input_revision: 1 }, {
+      runId: "local-check-in", recovered: false, steering: mailbox,
+      observe: (event) => {
+        observations.push(event);
+        if (event.kind !== "turn.completed") return;
+        completedTurns++;
+        if (completedTurns === 1) mailbox.enqueue({ worker_id: "w-1001", input_revision: 2, content: "Add keyboard navigation to the plan." });
+        if (completedTurns === 2) mailbox.enqueueLocal("check-in", "hey");
+      }
+    });
+
+    expect(api.reportStatusUpdate).not.toHaveBeenCalled();
+    expect(outcome).toEqual({ status: "completed", threadId: "follow-up-thread" });
+    expect(observations).toContainEqual({ kind: "item.completed.agent_message", text: localReply });
+    expect(observations).toContainEqual(expect.objectContaining({ kind: "steering.response_observed", steering_id: "check-in" }));
+    expect(JSON.stringify(observations)).not.toContain("Answered the check-in");
+    expect(api.reportResult).toHaveBeenCalledTimes(1);
+    const result = api.reportResult.mock.calls[0]?.[1];
+    expect(result).toMatchObject({
+      status: "completed", input_revision: 2, outcome: "AI_NEEDS_FEEDBACK", context_summary: "Plan awaits approval",
+      user_message: plan, final_response: plan, thread_id: "follow-up-thread",
+      usage: { input_tokens: 30, cached_input_tokens: 6, cache_write_input_tokens: 3, output_tokens: 15, reasoning_output_tokens: 9 }
+    });
+    expect(result).not.toHaveProperty("preserve_previous_handoff");
+    expect(capture.prompts?.[2]).toContain("hey");
+    expect(capture.prompts?.[2]).toContain("previous structured handoff has not been posted to Tzu Do");
+    expect(capture.prompts?.[2]).toContain("preserve_previous_handoff to true");
+  });
+
+  it("delivers a complete replacement when a queued local message changes the handoff", async () => {
+    const mailbox = new SteeringMailbox();
+    mailbox.enqueueLocal("add-checksum", "Add the checksum to the report.");
+    const api = apiMock();
+    const capture: CodexCapture = {};
+    const runner = new TicketRunner({
+      api, logger: nullLogger(), metrics: new Metrics(),
+      runtimeFactory: () => codexMock([
+        [
+          { type: "turn.started" },
+          { type: "item.completed", item: { id: "first", type: "agent_message", text: handoffText("AI_DONE", "Report prepared", "The report is ready.") } },
+          { type: "turn.completed", usage }
+        ],
+        [
+          { type: "turn.started" },
+          { type: "item.completed", item: { id: "replacement", type: "agent_message", text: JSON.stringify({
+            outcome: "AI_DONE", context_summary: "Checksum verified", user_message: "The report is ready. The checksum is recorded.",
+            close_task: false, recheck_after_minutes: null, preserve_previous_handoff: false
+          }) } },
+          { type: "turn.completed", usage }
+        ]
+      ], capture)
+    });
+
+    await runner.run({ ...makeStatusTicket(), supports_recheck: true }, { runId: "local-replacement", recovered: false, steering: mailbox });
+
+    expect(api.reportStatusUpdate).not.toHaveBeenCalled();
+    expect(api.reportResult).toHaveBeenCalledTimes(1);
+    const result = api.reportResult.mock.calls[0]?.[1];
+    expect(result).toMatchObject({ status: "completed", context_summary: "Checksum verified", user_message: "The report is ready. The checksum is recorded." });
+    expect(result).not.toHaveProperty("preserve_previous_handoff");
+    expect(capture.turnOptions?.[0]).not.toHaveProperty("outputSchema.properties.preserve_previous_handoff");
+    expect(capture.turnOptions?.[1]).toMatchObject({ outputSchema: {
+      additionalProperties: false,
+      required: ["outcome", "context_summary", "user_message", "close_task", "recheck_after_minutes", "preserve_previous_handoff"],
+      properties: {
+        outcome: { enum: ["AI_DONE", "AI_NEEDS_FEEDBACK", "AI_RECHECK"] },
+        preserve_previous_handoff: { type: "boolean" }
+      }
+    } });
+    expect(capture.prompts?.[1]).toContain("preserve_previous_handoff to false");
+  });
+
+  it("replaces the handoff when a remote revision is live-steered during a local follow-up even if preserve_previous_handoff is true", async () => {
+    const mailbox = new SteeringMailbox();
+    const api = apiMock();
+    const remoteSteered = deferred<void>();
+    let turn = 0;
+    const runStreamed = vi.fn(async () => ({ events: (async function* (): AsyncGenerator<WorkerThreadEvent> {
+      const current = ++turn;
+      yield { type: "turn.started" };
+      if (current === 1) {
+        yield { type: "item.completed", item: { id: "first", type: "agent_message", text: handoffText("AI_DONE", "Rev 1 context", "Original rev 1 handoff.") } };
+        yield { type: "turn.completed", usage };
+        mailbox.enqueueLocal("check-in", "hey");
+        return;
+      }
+      mailbox.enqueue({ worker_id: "w-1001", input_revision: 2, content: "Include the mobile screenshot." });
+      await remoteSteered.promise;
+      yield { type: "item.completed", item: { id: "second", type: "agent_message", text: JSON.stringify({
+        outcome: "AI_DONE", context_summary: "Rev 2 context", user_message: "Updated rev 2 handoff with mobile screenshot.",
+        close_task: false, preserve_previous_handoff: true
+      }) } };
+      yield { type: "turn.completed", usage };
+    })() }));
+    const steer = vi.fn(async () => {
+      remoteSteered.resolve();
+      return true;
+    });
+    const runner = new TicketRunner({
+      api, logger: nullLogger(), metrics: new Metrics(),
+      runtimeFactory: () => ({ startThread: () => ({ runStreamed, steer }) })
+    });
+
+    await runner.run({ ...makeStatusTicket(), input_revision: 1 }, { runId: "local-remote-race", recovered: false, steering: mailbox });
+
+    expect(api.reportStatusUpdate).not.toHaveBeenCalled();
+    expect(steer).toHaveBeenCalledTimes(1);
+    expect(api.reportResult).toHaveBeenCalledTimes(1);
+    expect(api.reportResult.mock.calls[0]?.[1]).toMatchObject({
+      status: "completed",
+      input_revision: 2,
+      context_summary: "Rev 2 context",
+      user_message: "Updated rev 2 handoff with mobile screenshot."
+    });
   });
 
   it.each(["rejected", "ambiguous", "completion-race", "late-accept"])("handles %s live delivery without losing or duplicating the message", async (mode) => {
