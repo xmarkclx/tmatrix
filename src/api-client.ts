@@ -26,6 +26,7 @@ type EndpointName =
   | "mark_taken"
   | "progress"
   | "status_update"
+  | "image_upload"
   | "history"
   | "result"
   | "cancellation_ack";
@@ -102,7 +103,7 @@ export interface TicketApi {
   reportProgress(ticket: Ticket, event: ProgressEvent, signal?: AbortSignal): Promise<void>;
   reportStatusUpdate(ticket: Ticket, update: StatusUpdate, signal?: AbortSignal): Promise<void>;
   reportResult(ticket: Ticket, result: TicketResult, signal?: AbortSignal): Promise<unknown>;
-  uploadImage?(image: UploadImagePayload, signal?: AbortSignal): Promise<string>;
+  uploadImage?(ticket: Ticket, image: UploadImagePayload, signal?: AbortSignal): Promise<string>;
 }
 
 export interface CancellationApi {
@@ -255,30 +256,41 @@ export class ApiClient implements TicketApi {
     });
   }
 
-  async uploadImage(image: UploadImagePayload, signal?: AbortSignal): Promise<string> {
-    const path = "/api/uploads/images/upload";
+  async uploadImage(ticket: Ticket, image: UploadImagePayload, signal?: AbortSignal): Promise<string> {
+    const endpoint = this.endpoint(ticket, "image_upload");
     const body = new FormData();
     body.set("image", new Blob([image.bytes], { type: image.contentType }), image.filename);
     const invalid = () => new WorkerError({
-      message: "The upload did not return a trusted Tzu Do image URL.",
+      message: "The upload did not return a trusted image URL.",
       code: "IMAGE_UPLOAD_INVALID",
       stage: "image.upload"
     });
     const response = await this.request({
-      operation: "image_upload", method: "POST", url: new URL(path, this.config.poll_origin).toString(),
-      path, body, expectJson: true, ...(signal ? { signal } : {})
+      operation: "image_upload",
+      ...endpoint,
+      body,
+      expectJson: true,
+      ...(signal ? { signal } : {})
     }).catch((cause: unknown) => {
       if (cause instanceof WorkerError && cause.code === "HTTP_RESPONSE_JSON_INVALID") throw invalid();
       throw cause;
     });
     const parsed = z.object({ url: z.string().min(1) }).safeParse(response);
-    if (!parsed.success || !URL.canParse(parsed.data.url, this.config.poll_origin)) throw invalid();
-    const url = new URL(parsed.data.url, this.config.poll_origin);
-    if (url.origin !== this.config.poll_origin || url.username || url.password || /[?#]/.test(url.href) ||
-        !/^\/api\/uploads\/images\/markdown-images\/[A-Za-z0-9_-]+\/[0-9a-f-]{36}\.(?:gif|jpe?g|png|webp)$/i.test(url.pathname)) {
-      throw invalid();
+    if (!parsed.success) throw invalid();
+    const raw = parsed.data.url;
+    if (/[\s\x00-\x1f\x7f\\]/.test(raw)) throw invalid();
+
+    const relative = raw.startsWith("/") && !raw.startsWith("//");
+    if (!relative && !/^https:\/\//i.test(raw)) throw invalid();
+    const base = relative ? this.config.poll_origin : undefined;
+    if (!URL.canParse(raw, base)) throw invalid();
+    const url = new URL(raw, base);
+    if (url.protocol !== "https:" || url.username || url.password || url.href.includes("#")) throw invalid();
+    if (relative) {
+      if (url.origin !== this.config.poll_origin || url.pathname.startsWith("//")) throw invalid();
+      return `${url.pathname}${url.search}`;
     }
-    return url.pathname;
+    return url.href;
   }
 
   /** Confirms a cancellation only after the owning local process has stopped. */
@@ -326,7 +338,7 @@ export class ApiClient implements TicketApi {
       name,
       ticketId: ticket.ticket_id,
       ...(name === "history" ? { requiredMethod: "GET" as const }
-        : name === "status_update" ? { requiredMethod: "POST" as const } : {})
+        : name === "status_update" || name === "image_upload" ? { requiredMethod: "POST" as const } : {})
     });
   }
 

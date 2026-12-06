@@ -9,7 +9,7 @@ export function startImageUploadMcp(upload: NonNullable<RuntimeThreadOptions["up
     name: "tmatrix-image-upload",
     tool: {
       name: "upload_image",
-      description: "Upload a local PNG, JPEG, GIF, or WebP image (up to 10 MB) to Tzu Do using TMatrix's authenticated session. Pass an absolute path and embed the returned Markdown url as ![Useful alt text](url).",
+      description: "Upload a local PNG, JPEG, GIF, or WebP image (up to 10 MB) to this ticket source using TMatrix's authenticated session. Pass an absolute path and embed the returned Markdown url as ![Useful alt text](url).",
       inputSchema: {
         type: "object",
         properties: { path: { type: "string", minLength: 1, maxLength: PATH_LIMIT } },

@@ -47,7 +47,7 @@ export class ImageUploader {
       if (!result.ok) return this.reject(result.reason, result.message);
       if (!api.uploadImage) throw new Error("Image uploads are unavailable.");
 
-      const url = await api.uploadImage(result.image, signal);
+      const url = await api.uploadImage(ticket, result.image, signal);
       uploaded = true;
       logger.info({ event: "image.upload_completed", ticket_id: ticket.ticket_id }, "Image uploaded");
       return { status: "uploaded", url };

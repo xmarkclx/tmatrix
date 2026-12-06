@@ -19,7 +19,7 @@ describe("image upload MCP tool", () => {
   });
 
   it("requires local authorization, lists the tool, validates arguments, and returns receipts", async () => {
-    const url = "/api/uploads/images/markdown-images/user-1/01994edd-45af-7baa-a478-628490a83d1a.gif";
+    const url = "https://cdn.example/media/image.gif?size=full";
     const upload = vi.fn<NonNullable<RuntimeThreadOptions["uploadImage"]>>()
       .mockResolvedValueOnce({ status: "uploaded", url })
       .mockResolvedValueOnce({ status: "rejected", reason: "invalid_path", message: "Provide an absolute path." })
@@ -41,7 +41,7 @@ describe("image upload MCP tool", () => {
       });
       expect(await (await request("tools/list")).json()).toMatchObject({ result: { tools: [{
         name: "upload_image",
-        description: expect.stringContaining("![Useful alt text](url)"),
+        description: "Upload a local PNG, JPEG, GIF, or WebP image (up to 10 MB) to this ticket source using TMatrix's authenticated session. Pass an absolute path and embed the returned Markdown url as ![Useful alt text](url).",
         inputSchema: {
           type: "object", properties: { path: { type: "string", minLength: 1, maxLength: 4096 } },
           required: ["path"], additionalProperties: false

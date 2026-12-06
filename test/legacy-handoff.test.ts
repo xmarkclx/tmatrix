@@ -3,7 +3,7 @@ import { ApiClient } from "../src/api-client.js";
 import { nullLogger } from "../src/logger.js";
 import { Metrics } from "../src/metrics.js";
 import { TicketRunner } from "../src/runner.js";
-import type { Input, WorkerThreadEvent } from "../src/runtime-adapter.js";
+import type { Input, RuntimeThreadOptions, WorkerThreadEvent } from "../src/runtime-adapter.js";
 import { ticketSchema } from "../src/types.js";
 import { makeConfig, makeTicket, statusUpdateBinding } from "./helpers.js";
 
@@ -15,12 +15,7 @@ Your working commentary also appears in the task thread. Keep it brief and user-
 
 `;
 
-const imageUploadPrompt = `## Image uploads
-Call \`upload_image\` with an absolute path to upload a local or generated PNG, JPEG, GIF, or WebP image up to 10 MB to Tzu Do. Embed the returned \`url\` in your reply as \`![Useful alt text](url)\`. Never read local TMatrix credentials or call \`POST /api/uploads/images/upload\` directly.
-
-`;
-
-it.each([false, true])("adds the upload prompt and preserves the legacy handoff schema and POST body (status updates: %s)", async (statusUpdates) => {
+it.each([false, true])("omits image uploads and preserves the legacy handoff schema and POST body (status updates: %s)", async (statusUpdates) => {
   const logger = nullLogger();
   const metrics = new Metrics();
   const fetch = vi.fn<typeof globalThis.fetch>(async (url) =>
@@ -30,27 +25,31 @@ it.each([false, true])("adds the upload prompt and preserves the legacy handoff 
   );
   const api = new ApiClient({ config: makeConfig(), logger, metrics, fetch });
   const captured: { prompt: Input; schema: string | undefined }[] = [];
+  const threadOptions: RuntimeThreadOptions[] = [];
   const runner = new TicketRunner({
     api, logger, metrics, workingDirectory: process.cwd(),
     runtimeFactory: () => ({
-      startThread: () => ({
-        async runStreamed(prompt, options) {
-          captured.push({ prompt, schema: JSON.stringify(options?.outputSchema) });
-          return {
-            events: (async function* (): AsyncGenerator<WorkerThreadEvent> {
-              yield { type: "thread.started", thread_id: "legacy-thread" };
-              yield { type: "item.completed", item: {
-                id: "handoff", type: "agent_message",
-                text: '{"outcome":"AI_DONE","context_summary":"Work recorded.","user_message":"Ready for review.","close_task":false}'
-              } };
-              yield { type: "turn.completed", usage: {
-                input_tokens: 10, cached_input_tokens: 2, cache_write_input_tokens: 0,
-                output_tokens: 4, reasoning_output_tokens: 1
-              } };
-            })()
-          };
-        }
-      })
+      startThread: (runtimeOptions) => {
+        threadOptions.push(runtimeOptions);
+        return {
+          async runStreamed(prompt, options) {
+            captured.push({ prompt, schema: JSON.stringify(options?.outputSchema) });
+            return {
+              events: (async function* (): AsyncGenerator<WorkerThreadEvent> {
+                yield { type: "thread.started", thread_id: "legacy-thread" };
+                yield { type: "item.completed", item: {
+                  id: "handoff", type: "agent_message",
+                  text: '{"outcome":"AI_DONE","context_summary":"Work recorded.","user_message":"Ready for review.","close_task":false}'
+                } };
+                yield { type: "turn.completed", usage: {
+                  input_tokens: 10, cached_input_tokens: 2, cache_write_input_tokens: 0,
+                  output_tokens: 4, reasoning_output_tokens: 1
+                } };
+              })()
+            };
+          }
+        };
+      }
     })
   });
   const ticket = ticketSchema.parse(makeTicket());
@@ -64,6 +63,8 @@ it.each([false, true])("adds the upload prompt and preserves the legacy handoff 
     vi.useRealTimers();
   }
 
+  expect(threadOptions).toHaveLength(1);
+  expect(threadOptions[0]).not.toHaveProperty("uploadImage");
   expect(captured).toEqual([{
     prompt: `# AI Worker ticket
 Ticket ID: T-1001
@@ -84,7 +85,7 @@ Create HelloWorld.md with Hello World.
 ## Durable ticket history
 {"summary":"Earlier context."}
 
-${statusUpdates ? legacyStatusPrompt : ""}${imageUploadPrompt}Return the required structured handoff. Use outcome AI_DONE when the work is ready for user review, or AI_NEEDS_FEEDBACK when a specific human answer is required. Any inherited_context in durable history is branch-specific prior-session evidence; the current ticket and latest human revision override it, and important claims should be verified against the workspace. context_summary is private rolling operational memory attached to the same comment as user_message: record completed work, artifacts, decisions, verification, blockers, and next steps for a fresh worker; keep it as short as useful and normally under 8000 characters, and never include secrets or hidden chain-of-thought. Keep user_message concise and human-facing, and do not duplicate the context summary in it.
+${statusUpdates ? legacyStatusPrompt : ""}Return the required structured handoff. Use outcome AI_DONE when the work is ready for user review, or AI_NEEDS_FEEDBACK when a specific human answer is required. Any inherited_context in durable history is branch-specific prior-session evidence; the current ticket and latest human revision override it, and important claims should be verified against the workspace. context_summary is private rolling operational memory attached to the same comment as user_message: record completed work, artifacts, decisions, verification, blockers, and next steps for a fresh worker; keep it as short as useful and normally under 8000 characters, and never include secrets or hidden chain-of-thought. Keep user_message concise and human-facing, and do not duplicate the context summary in it.
 Set close_task to true only with AI_DONE and an explicit request in the latest human instructions to close or complete the task.
 ${legacyMessageRule}`,
     schema: JSON.stringify({

@@ -61,6 +61,7 @@ export const ticketEndpointsSchema = z.object({
   mark_taken: z.string().min(1),
   progress: z.string().min(1),
   status_update: z.string().min(1).optional(),
+  image_upload: z.string().min(1).optional(),
   history: z.string().min(1),
   result: z.string().min(1)
 });

@@ -244,9 +244,25 @@ describe("Gemini model selection through the ticket runner", () => {
     expect(threadOptions[0]?.postStatusUpdate).toEqual(expect.any(Function));
   });
 
+  it.each([
+    { binding: true, supported: false },
+    { binding: false, supported: true }
+  ])("omits image uploads when binding is $binding and API support is $supported", async ({ binding, supported }) => {
+    const { ticket, api, inputs, route, run, threadOptions } = await fixture();
+    ticket.model = "gemini-4-neon-high";
+    if (binding) ticket.endpoints.image_upload = "POST https://tasks.example.test/v2/media/upload";
+    if (supported) api.uploadImage = vi.fn(async () => "/media/screenshot.png");
+    const { result } = run([route("gemini")]);
+
+    await expect(result).resolves.toMatchObject({ status: "completed" });
+    expect(inputs[0]).not.toContain("## Image uploads");
+    expect(threadOptions[0]).not.toHaveProperty("uploadImage");
+  });
+
   it.each([false, true])("offers image uploads on the initial turn and local follow-up (resumed: %s)", async (resumed) => {
     const { directory, gemini, ticket, api, inputs, imageReceipts, route, run, threadOptions } = await fixture();
     ticket.model = "gemini-4-neon-high";
+    ticket.endpoints.image_upload = "POST https://tasks.example.test/v2/media/upload";
     if (resumed) ticket.trigger_comment_id = "fresh-comment";
     vi.mocked(api.getHistory).mockResolvedValue(resumed ? {
       conversation: gemini.reference("prior-gemini"),
@@ -255,7 +271,7 @@ describe("Gemini model selection through the ticket runner", () => {
     const path = join(directory, "fixture.png");
     const bytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jZ3sAAAAASUVORK5CYII=", "base64");
     await writeFile(path, bytes);
-    const url = "/api/uploads/images/markdown-images/fixture/12345678-1234-1234-1234-123456789abc.png";
+    const url = "/media/screenshots/fixture.png?size=full";
     const uploadImage = vi.fn(async () => url);
     api.uploadImage = uploadImage;
     const geminiRoute = route("gemini", { uploadImagePath: path, followUp: "Show the uploaded image." });
@@ -266,15 +282,19 @@ describe("Gemini model selection through the ticket runner", () => {
     expect(inputs[0]).toContain(resumed ? "# New human comment on this task" : "# AI Worker ticket");
     expect(inputs[1]).toContain("Show the uploaded image.");
     for (const prompt of inputs) {
+      expect(prompt).toContain("## Image uploads");
       expect(prompt).toContain("Call `upload_image` with an absolute path");
+      expect(prompt).toContain("to this ticket source");
       expect(prompt).toContain("![Useful alt text](url)");
-      expect(prompt).toContain("Never read local TMatrix credentials or call `POST /api/uploads/images/upload` directly.");
+      expect(prompt).toContain("Never read local TMatrix credentials or call the upload endpoint directly.");
     }
     expect(imageReceipts).toEqual([{ status: "uploaded", url }]);
-    expect(uploadImage).toHaveBeenCalledExactlyOnceWith({
+    expect(uploadImage).toHaveBeenCalledExactlyOnceWith(ticket, {
       bytes: new Uint8Array(bytes), contentType: "image/png", filename: "fixture.png"
     }, expect.any(AbortSignal));
-    await expect(threadOptions[0]?.uploadImage?.(path)).resolves.toMatchObject({ status: "rejected", reason: "closed" });
+    const runtimeUpload = threadOptions[0]?.uploadImage;
+    expect(runtimeUpload).toBeTypeOf("function");
+    await expect(runtimeUpload?.(path)).resolves.toMatchObject({ status: "rejected", reason: "closed" });
   });
 
   it.each([false, true])("includes the status tool across a switch and on the next Gemini turn (recheck: %s)", async (supportsRecheck) => {

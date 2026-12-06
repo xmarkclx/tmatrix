@@ -295,9 +295,9 @@ export class TicketRunner {
     };
     const reporter = new ProgressReporter(reporterOptions);
     const statusUpdates = ticket.endpoints.status_update === undefined ? undefined : new StatusUpdateReporter(reporterOptions);
-    const imageUploads = typeof this.api.uploadImage === "function" ? new ImageUploader({
-      api: this.api, ticket, logger: log, ...(options.signal ? { signal: options.signal } : {})
-    }) : undefined;
+    const imageUploads = ticket.endpoints.image_upload !== undefined && typeof this.api.uploadImage === "function"
+      ? new ImageUploader({ api: this.api, ticket, logger: log, ...(options.signal ? { signal: options.signal } : {}) })
+      : undefined;
     const flushReports = () => Promise.all([statusUpdates?.close(), reporter.flush()]);
     const turnSteering: TurnSteering = {
       mailbox: steering,
@@ -1042,7 +1042,7 @@ const STATUS_UPDATE_PROMPT = [
 
 const IMAGE_UPLOAD_PROMPT = [
   "## Image uploads",
-  'Call `upload_image` with an absolute path to upload a local or generated PNG, JPEG, GIF, or WebP image up to 10 MB to Tzu Do. Embed the returned `url` in your reply as `![Useful alt text](url)`. Never read local TMatrix credentials or call `POST /api/uploads/images/upload` directly.',
+  'Call `upload_image` with an absolute path to upload a local or generated PNG, JPEG, GIF, or WebP image up to 10 MB to this ticket source. Embed the returned `url` in your reply as `![Useful alt text](url)`. Never read local TMatrix credentials or call the upload endpoint directly.',
   ""
 ];
 

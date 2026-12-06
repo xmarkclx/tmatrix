@@ -7,7 +7,9 @@ import { ImageUploader } from "../src/image-uploads.js";
 import { nullLogger } from "../src/logger.js";
 import { deferred, makeTicket } from "./helpers.js";
 
-const url = "/api/uploads/images/markdown-images/user-1/01994edd-45af-7baa-a478-628490a83d1a.gif";
+const url = "https://cdn.example/media/image.gif";
+const ticket = makeTicket();
+ticket.endpoints.image_upload = "POST https://tasks.example.test/v2/media/upload";
 
 describe("ImageUploader", () => {
   let directory: string;
@@ -21,7 +23,7 @@ describe("ImageUploader", () => {
   afterEach(async () => { await rm(directory, { recursive: true, force: true }); });
 
   function uploader(uploadImage: NonNullable<TicketApi["uploadImage"]>, signal?: AbortSignal) {
-    return new ImageUploader({ api: { uploadImage }, ticket: makeTicket(), logger: nullLogger(), ...(signal ? { signal } : {}) });
+    return new ImageUploader({ api: { uploadImage }, ticket, logger: nullLogger(), ...(signal ? { signal } : {}) });
   }
 
   it("reserves 20 slots before reading and keeps successful uploads against the limit", async () => {
@@ -47,7 +49,7 @@ describe("ImageUploader", () => {
     const uploads = await Promise.all(Array.from({ length: 20 }, () => images.upload(path)));
     expect(uploads).toEqual(Array.from({ length: 20 }, () => ({ status: "uploaded", url })));
     expect(uploadImage).toHaveBeenCalledTimes(21);
-    expect(uploadImage).toHaveBeenLastCalledWith({
+    expect(uploadImage).toHaveBeenLastCalledWith(ticket, {
       bytes: new TextEncoder().encode("GIF89a"), filename: "image.gif", contentType: "image/gif"
     }, expect.any(AbortSignal));
     images.close();
@@ -56,7 +58,7 @@ describe("ImageUploader", () => {
   it.each(["close", "abort"])("aborts the request and refuses new uploads on %s", async action => {
     const caller = new AbortController();
     const started = deferred<void>();
-    const uploadImage = vi.fn<NonNullable<TicketApi["uploadImage"]>>((_image, signal) => new Promise((_resolve, reject) => {
+    const uploadImage = vi.fn<NonNullable<TicketApi["uploadImage"]>>((_ticket, _image, signal) => new Promise((_resolve, reject) => {
       signal?.addEventListener("abort", () => reject(new Error("Upload aborted")), { once: true });
       started.resolve();
     }));
