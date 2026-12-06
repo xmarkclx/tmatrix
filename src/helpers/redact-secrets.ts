@@ -8,7 +8,7 @@ export function redactSecrets(text: string, markers = { secret: "[redacted]", pr
     .replace(/((?:https?|ssh):\/\/)[^\s/@]+:[^\s/@]+@/gi, "$1" + markers.secret + "@")
     .replace(/\b((?:Bearer|Basic)\s+["'`]?)[A-Za-z0-9+/_=.~:-]*[A-Za-z0-9+/_=~:-]/gi, "$1" + markers.secret)
     .replace(assignment, "$1" + markers.secret)
-    .replace(/\b(?:tzu_live_[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{16,})/g, markers.secret)
+    .replace(/\b(?:tzu_live_[A-Za-z0-9_-]+|tzu_(?:ancestor|banner)_[A-Za-z0-9._~-]+|sk-[A-Za-z0-9_-]{16,})/g, markers.secret)
     .replace(/\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}/g, markers.secret)
     .replace(/\b(?:xoxe\.)?xox[a-z]+-[A-Za-z0-9-]{16,}/g, markers.secret)
     .replace(/\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bAIza[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])/g, markers.secret)

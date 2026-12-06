@@ -4,6 +4,8 @@ import { redactSecrets } from "../src/helpers/redact-secrets.js";
 describe("redactSecrets", () => {
   it.each([
     ["Loaded tzu_live_demoOnly123.", "Loaded [redacted]."],
+    ["Lookup `tzu_ancestor_synthetic.1_~--` and banner `tzu_banner_synthetic.2_~--`", "Lookup `[redacted]` and banner `[redacted]`"],
+    ["https://example.test/?lookup=tzu_ancestor_demo.one&banner=tzu_banner_demo.two", "https://example.test/?lookup=[redacted]&banner=[redacted]"],
     ["Bearer demo+/token== and bearer demo~token.", "Bearer [redacted] and bearer [redacted]."],
     ["Using Bearer `demo-credential`", "Using Bearer `[redacted]`"],
     ['Using Bearer "demo-credential"', 'Using Bearer "[redacted]"'],
