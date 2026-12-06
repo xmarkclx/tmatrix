@@ -36,7 +36,7 @@ export default {
       async readQuota(signal) {
         signal?.throwIfAborted();
         const executable = geminiExecutable(context.environment);
-        return executable ? readGeminiQuota(executable, context.environment, signal) : { plan: "unknown" };
+        return executable ? readGeminiQuota(executable, context.environment, signal, { logger: context.logger }) : { plan: "unknown" };
       }
     };
   }
