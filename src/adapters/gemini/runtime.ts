@@ -10,9 +10,11 @@ import type {
   AdapterContext, Input, RuntimeCreator, RuntimeThreadOptions, ThreadLike, WorkerThreadEvent
 } from "../../runtime-adapter.js";
 import { confirmLeaseStopped, RuntimeProcess } from "../process.js";
+import { createGeminiActivity } from "./activity.js";
 
 const runtimeName = "Antigravity CLI";
 const INIT_TIMEOUT_MS = 60_000;
+export const AFTER_RESULT_EXIT_MS = 15_000;
 const conversationId = z.uuid();
 const eventHeader = z.looseObject({ event: z.string() });
 const initEvent = z.object({
@@ -40,7 +42,9 @@ type Result = z.infer<typeof resultEvent>["result"];
 type PreparedInput = { payload: string; directory?: string };
 type TurnOptions = NonNullable<Parameters<ThreadLike["runStreamed"]>[1]>;
 
-export function createGeminiRuntime(context: AdapterContext, executable: string): ReturnType<RuntimeCreator> {
+export function createGeminiRuntime(
+  context: AdapterContext, executable: string, afterResultExitMs = AFTER_RESULT_EXIT_MS
+): ReturnType<RuntimeCreator> {
   const environment = { ...context.environment };
   delete environment.API_KEY;
   let claimed = false;
@@ -129,8 +133,11 @@ export function createGeminiRuntime(context: AdapterContext, executable: string)
         startupExpired = true;
         abort();
       }, INIT_TIMEOUT_MS);
-      let connected = false;
+      let activity: ReturnType<typeof createGeminiActivity> | undefined;
       let result: Result | undefined;
+      let exitTimer: ReturnType<typeof setTimeout> | undefined;
+      let resultExitDeadline: Promise<void> | undefined;
+      let reaped = false;
       try {
         for await (const line of child.lines) {
           ensureOpen(turn.signal);
@@ -139,14 +146,14 @@ export function createGeminiRuntime(context: AdapterContext, executable: string)
 
           if (event.event === "init") {
             const init = initEvent.safeParse(event);
-            if (connected || result || !init.success || init.data.init.model !== options.model) {
+            if (activity || result || !init.success || init.data.init.model !== options.model) {
               throw turnFailure("Antigravity CLI initialized with unexpected conversation metadata");
             }
             clearTimeout(startupTimer);
             if (requestedId && init.data.conversation_id !== requestedId) return "missing";
 
             id = init.data.conversation_id;
-            connected = true;
+            activity = createGeminiActivity(id);
             yield { type: "thread.started", thread_id: id };
             ensureOpen(turn.signal);
             await turn.beforeStart?.();
@@ -154,21 +161,38 @@ export function createGeminiRuntime(context: AdapterContext, executable: string)
             // agy can replace a missing resume ID. Ticket input stays local until the matching init.
             child.send(input.payload);
             yield { type: "turn.started" };
+          } else if (activity && event.event === "step_update") {
+            yield* activity.handle(event);
           } else if (event.event === "result") {
             const parsed = resultEvent.safeParse(event);
-            if (result || !parsed.success || (connected && parsed.data.result.conversation_id !== id)) {
+            if (result || !parsed.success || (activity && parsed.data.result.conversation_id !== id)) {
               throw turnFailure("Antigravity CLI returned an invalid result");
             }
             result = parsed.data.result;
+            clearTimeout(startupTimer);
+            resultExitDeadline = new Promise(resolve => {
+              exitTimer = setTimeout(() => {
+                context.logger.warn({ event: "gemini.stopped_after_result" },
+                  "Antigravity CLI stayed open after its final result; stopping it");
+                reaped = true;
+                abort();
+                resolve();
+              }, afterResultExitMs);
+            });
+            void child.exit.then(() => clearTimeout(exitTimer));
           }
         }
 
+        // stdout can close before the process exits. Keep the deadline active until either happens.
+        if (resultExitDeadline) await Promise.race([child.exit, resultExitDeadline]);
+        clearTimeout(exitTimer);
+        if (reaped) await child.stop();
         const exit = await child.exit;
         ensureOpen(turn.signal);
         if (startupExpired) {
           throw turnFailure("Antigravity CLI did not initialize within 60 seconds. Update agy and verify sign-in as the worker account.");
         }
-        if (exit.kind === "unavailable" || (!connected && (exit.code === 126 || exit.code === 127))) {
+        if (exit.kind === "unavailable" || (!activity && (exit.code === 126 || exit.code === 127))) {
           throw launchFailure();
         }
         if (result?.status !== "SUCCESS" && /authentication required|unauthenticated|not logged in|please (?:log|sign) in/i.test(result?.error ?? "")) {
@@ -184,15 +208,23 @@ export function createGeminiRuntime(context: AdapterContext, executable: string)
           const tools = [...new Set(result.denied_actions.map(denied => denied.display_name ?? denied.action))].join(", ");
           throw turnFailure(`Antigravity CLI denied ${tools} because the tool needed approval that an unattended run cannot give. Check the worker account's agy permissions before retrying.`);
         }
-        if (exit.code !== 0 || child.inputFailed || (result && result.status !== "SUCCESS")) {
-          throw turnFailure("Antigravity CLI ended the turn with an error");
+        if ((!reaped && exit.code !== 0) || child.inputFailed || (result && result.status !== "SUCCESS")) {
+          const message = "Antigravity CLI ended the turn with an error";
+          context.logger.warn({
+            event: "gemini.turn_error",
+            exit_code: exit.code,
+            result_status: result?.status,
+            result_error: result?.error?.slice(0, 500)
+          }, message);
+          throw turnFailure(message);
         }
-        if (!connected || !result) {
+        if (!activity || !result) {
           throw turnFailure("Antigravity CLI ended the stream before completing the turn");
         }
         return result;
       } finally {
         clearTimeout(startupTimer);
+        clearTimeout(exitTimer);
         turn.signal?.removeEventListener("abort", abort);
         await child.stop();
         current = undefined;

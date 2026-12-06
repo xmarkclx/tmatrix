@@ -4,6 +4,7 @@ import { conversationContext } from "./helpers/conversation-context.js";
 import { buildCommentPrompt } from "./helpers/build-comment-prompt.js";
 import { prepareTicketHistory } from "./helpers/ticket-history.js";
 import { serializePromptHistory } from "./helpers/serialize-prompt-history.js";
+import { handoffShaped } from "./helpers/handoff-shaped.js";
 import { workerTitle } from "./helpers/worker-title.js";
 import { boundContext, stripConversationReference, type ConversationLease, type ConversationStore } from "./conversation-store.js";
 import type { WorkerObservation } from "./local-worker-state.js";
@@ -160,6 +161,7 @@ export interface RuntimeSelection {
 
 /** Selects the runtime for the ticket's exact model. */
 type SelectRuntime = (signal?: AbortSignal, workingDirectory?: string, model?: string) => Promise<RuntimeSelection | undefined>;
+type TurnProvider = "codex" | "gemini" | "other";
 
 interface TurnOutcome {
   finalResponse: string;
@@ -322,7 +324,7 @@ export class TicketRunner {
         const recoveredReference = options.recovered ? savedConversation(ticket, history) : undefined;
         const recoveredRuntime = recoveredAttempt?.runtime ?? recoveredReference?.runtime;
         let activeSelection: RuntimeSelection | undefined;
-        let activeThread: { thread: ThreadLike; isCodex: boolean; observe: (event: WorkerObservation) => Promise<void> } | undefined;
+        let activeThread: { thread: ThreadLike; provider: TurnProvider; observe: (event: WorkerObservation) => Promise<void> } | undefined;
         let turnInput = "";
         let missingConversationText: string | undefined;
         let localSteeringId: string | undefined;
@@ -331,9 +333,13 @@ export class TicketRunner {
         while (true) {
           const selected = await this.selectRuntime?.(options.signal, workingDirectory, profile.model);
           options.signal?.throwIfAborted();
-          const switching = !!activeThread && selected !== undefined && selected.id !== activeSelection?.id;
+          const selectedId = selected?.id;
+          const switching = !!activeThread && selectedId !== undefined && selectedId !== activeSelection?.id;
+          const isGemini = (selectedId ?? activeThread?.provider) === "gemini";
           const model = selected?.model?.(profile.model) ?? profile.model;
-          let runtimeInput = turnInput;
+          let runtimeInput = pendingLocalMessage === undefined
+            ? turnInput
+            : localSteeringPrompt(pendingLocalMessage, !!statusUpdates && !isGemini);
           if (!activeThread || switching) {
             if (switching) {
               await closeRuntime();
@@ -366,7 +372,10 @@ export class TicketRunner {
             if (selected) await releaseConversation?.rememberRuntime?.(selected.id,
               resumeId ? selected.conversationStore.reference(resumeId) : undefined);
             options.signal?.throwIfAborted();
-            if (conversationStore && !switching && !resumeId && hasReplyAncestry(ticket, history)) {
+            const previousRuntime = switching ? activeSelection?.id : savedRuntime;
+            const providerChanged = selectedId !== undefined && previousRuntime !== undefined && previousRuntime !== selectedId &&
+              isProvider(previousRuntime) && isProvider(selectedId);
+            if (conversationStore && !switching && !providerChanged && !resumeId && hasReplyAncestry(ticket, history)) {
               options.observe?.({ kind: "conversation.unlinked", text: "Earlier conversation has no saved link on this engine. Starting a fresh conversation from the task history and saved handoff." });
             }
             const runtimeProfile = model === profile.model ? profile : Object.freeze({ ...profile, model });
@@ -378,20 +387,24 @@ export class TicketRunner {
             const ticketHistory = runtime.prepareTicketHistory ? prepareTicketHistory(ticket, history) : undefined;
             const deferred = ticketHistory && await runtime.prepareTicketHistory?.(ticketHistory.read)
               ? ticketHistory.deferred : undefined;
-            const fullPrompt = buildPrompt(ticket, deferred?.history ?? history, deferred?.instructions);
+            const statusMode = isGemini ? "commentary" : "tool";
+            const statusPrompt = statusUpdatePrompt(!!statusUpdates, statusMode);
+            const fullPrompt = buildPrompt(ticket, deferred?.history ?? history, statusPrompt, deferred?.instructions);
             const commentPrompt = resumeId && runtime.resumeThread ? buildCommentPrompt(ticket, history) : undefined;
             const changes = commentPrompt !== undefined && resumeId
               ? await conversationStore?.contextChanges(ticket, resumeId, context) ?? {}
               : {};
             const updates = Object.keys(changes).length ? `# Updated task context\n${JSON.stringify(changes, null, 2)}\n\n` : "";
-            runtimeInput = switching && handoff ? continueOnNewRuntime(fullPrompt, handoff, turnInput)
+            runtimeInput = switching && handoff ? continueOnNewRuntime(fullPrompt, handoff, runtimeInput)
               : previousAttempt ? recoverInterruptedRuntime(fullPrompt)
-                : commentPrompt === undefined ? fullPrompt : resumedCommentPrompt(updates, commentPrompt, !!statusUpdates);
+                : commentPrompt === undefined ? fullPrompt : resumedCommentPrompt(updates, commentPrompt, !!statusUpdates, statusMode);
             // Tell the runtime, and through its reply the person, why the task moved providers.
-            const previousRuntime = switching ? activeSelection?.id : savedRuntime;
-            if (selected && previousRuntime && previousRuntime !== selected.id && isProvider(previousRuntime) && isProvider(selected.id)) {
-              runtimeInput = `${providerChangeNote(previousRuntime, selected.id, selected.label)}\n\n${runtimeInput}`;
-              options.observe?.({ kind: "runtime.switched", text: providerChangeSummary(previousRuntime, selected.id) });
+            if (providerChanged) {
+              runtimeInput = `${providerChangeNote(previousRuntime, selectedId, selected?.label)}\n\n${runtimeInput}`;
+              options.observe?.({
+                kind: "runtime.switched",
+                text: `${providerChangeSummary(previousRuntime, selectedId)} Starting a fresh ${providers[selectedId].label} conversation from the task history and saved handoff.`
+              });
             }
             missingConversationText = previousAttempt || commentPrompt === undefined ? undefined : fullPrompt;
 
@@ -407,10 +420,10 @@ export class TicketRunner {
 
             const threadOptions = runtimeThreadOptions(runtimeProfile, workingDirectory, workerTitle(ticket));
             if (warning) threadOptions.reportSecurityWarning = warning.report;
-            if (statusUpdates) threadOptions.postStatusUpdate = (text, replyTo) => statusUpdates.post(text, "tool", replyTo);
+            if (statusUpdates && !isGemini) threadOptions.postStatusUpdate = (text, replyTo) => statusUpdates.post(text, "tool", replyTo);
             if (!switching && !previousAttempt && releaseConversation?.recovered) threadOptions.rebuildOnResumeRejection = true;
             if (previousAttempt && !runtime.resumeThread) throw unverifiedRuntimeRecovery();
-            if (resumeId && !runtime.resumeThread) {
+            if (resumeId && !runtime.resumeThread && !providerChanged) {
               options.observe?.({ kind: "conversation.unlinked", text: "This runtime cannot resume conversations. Starting a fresh conversation from the task history and saved handoff." });
             }
             const requestedResumeId = runtime.resumeThread ? resumeId : undefined;
@@ -419,8 +432,9 @@ export class TicketRunner {
               : runtime.startThread(threadOptions);
             const sessionStore = conversationStore;
             const isCodex = (selected?.id ?? sessionStore?.runtime ?? "codex") === "codex";
+            const provider = isGemini ? "gemini" : isCodex ? "codex" : "other";
             let rebuiltCodexThread: string | undefined;
-            activeThread = { thread, isCodex, observe: async event => {
+            activeThread = { thread, provider, observe: async event => {
               if (event.thread_id) {
                 if (priorConversation && priorConversation.thread_id !== event.thread_id) throw unverifiedRuntimeRecovery();
                 const openedThread = event.thread_id;
@@ -461,7 +475,7 @@ export class TicketRunner {
               ticket,
               log,
               reporter,
-              activeThread.isCodex,
+              activeThread.provider,
               options.signal,
               activeThread.observe,
               localSteeringId,
@@ -491,7 +505,6 @@ export class TicketRunner {
             }
             localSteeringId = local.id;
             pendingLocalMessage = local.message;
-            turnInput = localSteeringPrompt(local.message, !!statusUpdates);
             continue;
           }
 
@@ -691,7 +704,7 @@ export class TicketRunner {
     ticket: Ticket,
     log: Logger,
     reporter: ProgressReporter,
-    isCodex: boolean,
+    provider: TurnProvider,
     signal?: AbortSignal,
     observe?: (event: WorkerObservation) => void | Promise<void>,
     localSteeringId?: string,
@@ -728,7 +741,7 @@ export class TicketRunner {
         prepared.input,
         log,
         reporter,
-        isCodex,
+        provider,
         signal,
         observe,
         localSteeringId,
@@ -750,7 +763,7 @@ export class TicketRunner {
     input: Input,
     log: Logger,
     reporter: ProgressReporter,
-    isCodex: boolean,
+    provider: TurnProvider,
     signal?: AbortSignal,
     observe?: (event: WorkerObservation) => void | Promise<void>,
     localSteeringId?: string,
@@ -768,6 +781,7 @@ export class TicketRunner {
     const steer = thread.steer?.bind(thread);
     let live: LiveSteering | undefined;
     if (steer && steering && ticket) {
+      const statusUpdateTool = !!replies && provider !== "gemini";
       const deliver = async (text: string, remote?: SteeringEvent) => {
         const preparationOptions = {
           origin: new URL(ticket.endpoints.history.replace(/^GET\s+/i, "")).origin,
@@ -799,10 +813,10 @@ export class TicketRunner {
       live = new LiveSteering({
         mailbox: steering.mailbox,
         observe: async (event) => { await observe?.(event); },
-        deliver: async (message) => (await deliver(localSteeringPrompt(message, !!replies))) === true,
+        deliver: async (message) => (await deliver(localSteeringPrompt(message, statusUpdateTool))) === true,
         remote: {
           next: steering.nextRemote,
-          deliver: (event) => deliver(liveRemoteSteeringPrompt(event, !!replies), event)
+          deliver: (event) => deliver(liveRemoteSteeringPrompt(event, statusUpdateTool), event)
         }
       });
     }
@@ -843,10 +857,10 @@ export class TicketRunner {
           reporter.enqueue(`item.${event.item.type}.completed`, summary);
           if (event.item.type === "agent_message") {
             finalResponse = event.item.text;
-            replies?.received(finalResponse, isCodex);
+            replies?.received(finalResponse, provider === "codex");
           }
-        } else if (event.type === "local.activity" && event.kind === "claude.assistant") {
-          replies?.claudeAssistant(event.text);
+        } else if (event.type === "local.activity" && (event.kind === "claude.assistant" || event.kind === "gemini.assistant")) {
+          replies?.assistant(event.text);
         } else if (event.type === "turn.completed") {
           usage = usageSummary(event.usage);
           turnCompleted = true;
@@ -968,7 +982,7 @@ function runtimeThreadOptions(
  */
 interface InterimReplies {
   received(text: string, isCodex: boolean): void;
-  claudeAssistant(text: string): void;
+  assistant(text: string): void;
   continued(): void;
 }
 
@@ -984,7 +998,7 @@ function interimReplies(statusUpdates: StatusUpdateReporter): InterimReplies {
         if (isCodex) postCommentary(text);
       }
     },
-    claudeAssistant(text) {
+    assistant(text) {
       postCommentary(text);
     },
     continued() {
@@ -994,18 +1008,6 @@ function interimReplies(statusUpdates: StatusUpdateReporter): InterimReplies {
   };
 }
 
-/**
- * True for text that is, or tries to be, a structured handoff. Such text can
- * carry the private context_summary, so it is never posted as commentary even
- * when it fails handoff validation.
- */
-function handoffShaped(text: string): boolean {
-  if (/"(?:context_summary|user_message|outcome)"\s*:/.test(text)) return true;
-  const body = text.trim().replace(/^```(?:json)?\s*/i, "").replace(/```$/, "").trim();
-  if (!body.startsWith("{")) return false;
-  try { return typeof JSON.parse(body) === "object"; } catch { return false; }
-}
-
 const STATUS_UPDATE_PROMPT = [
   "## Status updates",
   'While you work you can call `post_status_update` to post a short, silent note to the task thread. It sends no notifications and does not change the task status. Use it for meaningful milestones, long-running progress (for example "Download 96% done") or to answer a local TMatrix message mid-work. When a person\'s comment arrives while you work (shown as "Human instruction #ID") and asks something you can answer now, answer it with `post_status_update` and set `reply_to_comment_id` to that ID, then keep working; the answer is threaded under their comment. Keep each to one or two sentences and do not narrate routine steps; updates are rate limited. Your final structured handoff is still the one summary reply: make it complete on its own and never leave questions or required actions only in a status update.',
@@ -1013,7 +1015,20 @@ const STATUS_UPDATE_PROMPT = [
   ""
 ];
 
-function buildPrompt(ticket: Ticket, history: unknown, instructions = ticket.instructions): string {
+const GEMINI_STATUS_UPDATE_PROMPT = [
+  "## Status updates",
+  "Your brief working commentary appears in the task thread as silent status updates while you work. Use one or two sentences for meaningful milestones and long-running progress. Keep your final structured handoff complete on its own.",
+  ""
+];
+
+type StatusUpdateMode = "tool" | "commentary";
+
+function statusUpdatePrompt(enabled: boolean, mode: StatusUpdateMode): readonly string[] {
+  if (!enabled) return [];
+  return mode === "commentary" ? GEMINI_STATUS_UPDATE_PROMPT : STATUS_UPDATE_PROMPT;
+}
+
+function buildPrompt(ticket: Ticket, history: unknown, statusPrompt: readonly string[], instructions = ticket.instructions): string {
   const serializedHistory = serializePromptHistory(ticket.instructions, history);
   const ticketContext = Object.fromEntries(
     Object.entries(ticket).filter(([key]) => !["ticket_id", "worker_id", "instructions", "endpoints"].includes(key))
@@ -1035,7 +1050,7 @@ function buildPrompt(ticket: Ticket, history: unknown, instructions = ticket.ins
     "## Durable ticket history",
     serializedHistory,
     "",
-    ...(ticket.endpoints.status_update === undefined ? [] : STATUS_UPDATE_PROMPT),
+    ...statusPrompt,
     "Return the required structured handoff. Use outcome AI_DONE when the work is ready for user review, or AI_NEEDS_FEEDBACK when a specific human answer is required. Any inherited_context in durable history is branch-specific prior-session evidence; the current ticket and latest human revision override it, and important claims should be verified against the workspace. context_summary is private rolling operational memory attached to the same comment as user_message: record completed work, artifacts, decisions, verification, blockers, and next steps for a fresh worker; keep it as short as useful and normally under 8000 characters, and never include secrets or hidden chain-of-thought. Keep user_message concise and human-facing, and do not duplicate the context summary in it.",
     CLOSE_TASK_INSTRUCTION,
     USER_MESSAGE_FORMAT_INSTRUCTION
@@ -1077,14 +1092,14 @@ export function providerChangeNote(from: Provider, to: Provider, label: string |
 }
 
 /** Frames a new comment on a resumed conversation so the runtime treats earlier turns as this task's context. */
-export function resumedCommentPrompt(updates: string, comment: string, statusUpdates = false): string {
+export function resumedCommentPrompt(updates: string, comment: string, statusUpdates = false, statusMode: StatusUpdateMode = "tool"): string {
   return [
     "# New human comment on this task",
     "This continues the same conversation for this task. The earlier turns in this conversation (the ticket, its durable history and AI comments, and your previous handoffs) are this task's context: use them, and do not treat this as a new or unrelated request.",
     "",
     updates + comment,
     "",
-    ...(statusUpdates ? STATUS_UPDATE_PROMPT : []),
+    ...statusUpdatePrompt(statusUpdates, statusMode),
     "Return the required structured handoff for this comment.",
     CLOSE_TASK_INSTRUCTION,
     "",
