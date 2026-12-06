@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import * as cgroups from "../src/conversation-cgroup.js";
 import * as recovery from "../src/conversation-recovery.js";
 import { ConversationStore } from "../src/conversation-store.js";
+import { conversationContext } from "../src/helpers/conversation-context.js";
 import { makeTicket } from "./helpers.js";
 
 const directories: string[] = [];
@@ -20,6 +21,122 @@ async function setup() {
 }
 
 afterEach(async () => { await Promise.all(directories.splice(0).map((directory) => rm(directory, { force: true, recursive: true }))); });
+
+describe("durable context changes", () => {
+  const dates = { createdAt: "2026-11-21T00:00:00Z", updatedAt: "2026-11-21T00:00:00Z" };
+  const journal = { id: "entry", content: "Check the release notes.", ...dates };
+  const reply = { id: "reply", authorName: "AI worker", isAI: true, content: "The build is ready.",
+    continuationContext: "The staged archive still needs verification.", ...dates };
+  const root = { id: "root", parentId: null, projectId: "release", title: "Root", description: "Plan the release." };
+  const parent = { id: "parent", parentId: "root", projectId: "release", title: "Parent", description: "Stage the release." };
+  const thread = "context-thread";
+
+  async function track(initial: unknown) {
+    const { store } = await setup();
+    await store.rememberContext(ticket, thread, conversationContext(initial));
+    return async (next: unknown, expected: Record<string, unknown>) => {
+      const context = conversationContext(next);
+      expect(await store.contextChanges(ticket, thread, context)).toEqual(expected);
+      await store.rememberContext(ticket, thread, context);
+    };
+  }
+
+  it("tracks ancestor title and description independently even when comments and journals carry the title", async () => {
+    const markedParent = { ...parent, contextComments: [reply], contextJournalEntries: [journal] };
+    const advance = await track({ ancestor_tasks: [root, markedParent] });
+    const renamed = { ...markedParent, title: "New parent title" };
+    await advance({ ancestor_tasks: [root, renamed] }, {
+      "ancestor_tasks.parent.title": { ancestorTaskId: "parent", title: "New parent title" }
+    });
+    await advance({ ancestor_tasks: [root, { ...renamed, description: "Verify the staged release." }] }, {
+      "ancestor_tasks.parent.description": { ancestorTaskId: "parent", title: "New parent title", description: "Verify the staged release." }
+    });
+  });
+
+  it("tracks marking, editing and unmarking a single ancestor comment or journal entry", async () => {
+    const snapshot = (contextComments: typeof reply[], contextJournalEntries: typeof journal[]) => ({
+      ancestor_tasks: [root, { ...parent, contextComments, contextJournalEntries }]
+    });
+    const advance = await track(snapshot([], []));
+    const owner = { ancestorTaskId: "parent", ancestorTitle: "Parent" };
+    const editedReply = { ...reply, continuationContext: "The archive passed verification.", updatedAt: "2026-11-22T00:00:00Z" };
+    const editedJournal = { ...journal, content: "Review the final release notes.", updatedAt: "2026-11-23T00:00:00Z" };
+    await advance(snapshot([reply], []), { "ancestor_tasks.parent.comment.reply": { ...owner, ...reply } });
+    await advance(snapshot([reply], [journal]), { "ancestor_tasks.parent.journal.entry": { ...owner, ...journal } });
+    await advance(snapshot([editedReply], [journal]), { "ancestor_tasks.parent.comment.reply": { ...owner, ...editedReply } });
+    await advance(snapshot([editedReply], [editedJournal]), { "ancestor_tasks.parent.journal.entry": { ...owner, ...editedJournal } });
+    await advance(snapshot([], [editedJournal]), { "ancestor_tasks.parent.comment.reply": { removed: true } });
+    await advance(snapshot([], []), { "ancestor_tasks.parent.journal.entry": { removed: true } });
+    await advance(snapshot([], []), {});
+  });
+
+  it("tracks ancestor order and clears it when the final ancestor is removed", async () => {
+    const advance = await track({ ancestor_tasks: [parent, root] });
+    await advance({ ancestor_tasks: [root, parent] }, { "ancestor_tasks.order": ["root", "parent"] });
+    await advance({ ancestor_tasks: [root] }, {
+      "ancestor_tasks.order": ["root"],
+      "ancestor_tasks.parent.title": { removed: true },
+      "ancestor_tasks.parent.description": { removed: true }
+    });
+    await advance({ ancestor_tasks: [] }, {
+      "ancestor_tasks.order": [],
+      "ancestor_tasks.root.title": { removed: true },
+      "ancestor_tasks.root.description": { removed: true }
+    });
+    await advance({ ancestor_tasks: [] }, {});
+    await advance({ ancestor_tasks: null }, {});
+  });
+
+  const project = { id: "release", name: "Release", description: "Release work", context: "Check the archive.", projectPath: "/release" };
+
+  it.each([
+    { source: "personal_context_journal_entries", key: "personal_context_journal.entry" },
+    { source: "task_context_journal_entries", key: "task.context_journal.entry" }
+  ])("tracks individual entries in $source", async ({ source, key }) => {
+    const advance = await track({});
+    const edited = { ...journal, content: "Verify the archive.", updatedAt: "2026-11-22T00:00:00Z" };
+    await advance({ [source]: [journal] }, { [key]: journal });
+    await advance({ [source]: [edited] }, { [key]: edited });
+    await advance({ [source]: [] }, { [key]: { removed: true } });
+    await advance({}, {});
+  });
+
+  it.each(["task_project", "context_project", "ancestor_projects", "all project roles"])(
+    "tracks project journal changes independently of the base in %s", async (role) => {
+      const snapshot = (entries?: typeof journal[]) => {
+        const value = entries ? { ...project, contextJournalEntries: entries } : project;
+        if (role === "all project roles") return { task_project: value, context_project: value, ancestor_projects: [value] };
+        return { [role]: role === "ancestor_projects" ? [value] : value };
+      };
+      const advance = await track(snapshot());
+      const key = "project_context_journal.release.entry";
+      const owner = { projectId: "release", projectName: "Release" };
+      const edited = { ...journal, content: "Verify the release notes.", updatedAt: "2026-11-22T00:00:00Z" };
+      await advance(snapshot([journal]), { [key]: { ...owner, ...journal } });
+      await advance(snapshot([edited]), { [key]: { ...owner, ...edited } });
+      await advance(snapshot([]), { [key]: { removed: true } });
+      await advance(snapshot(), {});
+    });
+
+  it("migrates a coarse saved ancestor hash without a removal or an initial empty order delta", async () => {
+    const { directory, store } = await setup();
+    const reloaded = new ConversationStore({ directory, namespace });
+    await store.rememberContext(ticket, thread, { ancestor_tasks: [], global_context: "Original." });
+    expect(await reloaded.contextChanges(ticket, thread, conversationContext({ ancestor_tasks: [], global_context: "Changed." })))
+      .toEqual({ global_context: "Changed." });
+    expect(await reloaded.contextChanges(ticket, thread, conversationContext({ ancestor_tasks: null, global_context: "Original." })))
+      .toEqual({});
+    await store.rememberContext(ticket, thread, { ancestor_tasks: [root] });
+    const granular = conversationContext({ ancestor_tasks: [root] });
+    expect(await reloaded.contextChanges(ticket, thread, granular)).toEqual({
+      "ancestor_tasks.order": ["root"],
+      "ancestor_tasks.root.title": { ancestorTaskId: "root", title: "Root" },
+      "ancestor_tasks.root.description": { ancestorTaskId: "root", title: "Root", description: "Plan the release." }
+    });
+    await reloaded.rememberContext(ticket, thread, granular);
+    expect(await store.contextChanges(ticket, thread, granular)).toEqual({});
+  });
+});
 
 describe("ConversationStore", () => {
   it("persists one active conversation per task across restarts", async () => {
