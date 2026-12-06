@@ -16,10 +16,11 @@ export function conversationContext(history: unknown): Record<string, unknown> {
     const project = recordSchema.safeParse(value).data;
     if (!project) return value;
     const { contextJournalEntries, ...base } = project;
-    if (typeof project.id === "string") {
+    const projectId = normalizeId(project.id);
+    if (projectId !== undefined) {
       for (const entry of entriesWithId(contextJournalEntries)) {
-        const key = `project_context_journal.${project.id}.${entry.id}`;
-        context[key] ??= { projectId: project.id, projectName: project.name, ...entry };
+        const key = `project_context_journal.${projectId}.${entry.id}`;
+        context[key] ??= { projectId, projectName: project.name, ...entry };
       }
     }
     return base;
@@ -64,11 +65,18 @@ export function conversationContext(history: unknown): Record<string, unknown> {
   return context;
 }
 
+function normalizeId(value: unknown): string | undefined {
+  if (typeof value === "string" && value.length > 0) return value;
+  if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) return String(value);
+  return undefined;
+}
+
 function entriesWithId(value: unknown): (Record<string, unknown> & { id: string })[] {
   if (!Array.isArray(value)) return [];
   return value.flatMap(entry => {
     const record = recordSchema.safeParse(entry).data;
-    return typeof record?.id === "string" ? [{ ...record, id: record.id }] : [];
+    const id = normalizeId(record?.id);
+    return record && id !== undefined ? [{ ...record, id }] : [];
   });
 }
 

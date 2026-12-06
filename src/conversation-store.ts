@@ -177,10 +177,14 @@ export class ConversationStore {
   /** Compare only durable context fields, never comment history or delivery IDs. */
   async contextChanges(ticket: Ticket, conversationId: string, context: Record<string, unknown>): Promise<Record<string, unknown>> {
     const previous = (await this.read(ticket)).contextHashes[conversationId] ?? {};
+    const legacyNonEmptyAncestors = Object.hasOwn(previous, "ancestor_tasks") && previous.ancestor_tasks !== this.hash("[]");
     const changes = Object.entries(context).filter(([key, value]) => {
-      if (key === ancestorOrderKey && Array.isArray(value) && value.length === 0 && !Object.hasOwn(previous, key)) return false;
+      if (key === ancestorOrderKey && Array.isArray(value) && value.length === 0 && !Object.hasOwn(previous, key) && !legacyNonEmptyAncestors) return false;
       return previous[key] !== this.contextHash(key, value);
     });
+    if (legacyNonEmptyAncestors) {
+      changes.push(["ancestor_tasks", { replaced: true }]);
+    }
     for (const key of Object.keys(previous)) {
       if (!Object.hasOwn(context, key) && isRemovableContextKey(key)) changes.push([key, { removed: true }]);
     }

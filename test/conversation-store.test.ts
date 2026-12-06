@@ -129,12 +129,31 @@ describe("durable context changes", () => {
     await store.rememberContext(ticket, thread, { ancestor_tasks: [root] });
     const granular = conversationContext({ ancestor_tasks: [root] });
     expect(await reloaded.contextChanges(ticket, thread, granular)).toEqual({
+      ancestor_tasks: { replaced: true },
       "ancestor_tasks.order": ["root"],
       "ancestor_tasks.root.title": { ancestorTaskId: "root", title: "Root" },
       "ancestor_tasks.root.description": { ancestorTaskId: "root", title: "Root", description: "Plan the release." }
     });
+    expect(await reloaded.contextChanges(ticket, thread, conversationContext({ ancestor_tasks: [] }))).toEqual({
+      ancestor_tasks: { replaced: true },
+      "ancestor_tasks.order": []
+    });
     await reloaded.rememberContext(ticket, thread, granular);
     expect(await store.contextChanges(ticket, thread, granular)).toEqual({});
+  });
+
+  it("normalizes safe numeric IDs on ancestors, comments, and project journals", async () => {
+    const numericProject = { ...project, id: 7, contextJournalEntries: [{ ...journal, id: 11 }] };
+    const numericRoot = { ...root, id: 42, contextComments: [{ ...reply, id: 99 }], contextJournalEntries: [{ ...journal, id: 12 }] };
+    const advance = await track({ task_project: numericProject, ancestor_tasks: [numericRoot] });
+    await advance({
+      task_project: { ...numericProject, contextJournalEntries: [{ ...journal, id: 11, content: "Updated project note." }] },
+      ancestor_tasks: [{ ...numericRoot, title: "Renamed 42", contextComments: [], contextJournalEntries: [{ ...journal, id: 12 }] }]
+    }, {
+      "project_context_journal.7.11": { projectId: "7", projectName: "Release", ...journal, id: "11", content: "Updated project note." },
+      "ancestor_tasks.42.title": { ancestorTaskId: "42", title: "Renamed 42" },
+      "ancestor_tasks.42.comment.99": { removed: true }
+    });
   });
 });
 
