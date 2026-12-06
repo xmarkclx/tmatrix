@@ -10,9 +10,9 @@ import { nullLogger } from "../src/logger.js";
 import { Metrics } from "../src/metrics.js";
 import { SteeringMailbox, TicketRunner, type RuntimeSelection } from "../src/runner.js";
 import { chooseFundingRoute, geminiModel } from "../src/runtime-routing.js";
-import type { Input, ThreadLike, WorkerThreadEvent } from "../src/runtime-adapter.js";
+import type { Input, RuntimeThreadOptions, ThreadLike, WorkerThreadEvent } from "../src/runtime-adapter.js";
 import type { TicketResult } from "../src/types.js";
-import { makeTicket } from "./helpers.js";
+import { makeTicket, statusUpdateBinding } from "./helpers.js";
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -40,6 +40,7 @@ async function fixture() {
   const gemini = store("gemini");
   const calls: string[] = [];
   const inputs: string[] = [];
+  const threadOptions: RuntimeThreadOptions[] = [];
   const results: TicketResult[] = [];
   const steering = new SteeringMailbox();
   const ticket = makeTicket({ task_id: "fixture-task", input_revision: 3, instructions: "Read the release requirements." });
@@ -66,7 +67,9 @@ async function fixture() {
     failClose?: boolean;
     replacementOnResume?: string;
     contextSummary?: string;
+    activity?: Extract<WorkerThreadEvent, { type: "local.activity" }>[];
   } = {}): RuntimeSelection {
+    let followUp = options.followUp;
     const threadFor = (threadId: string, model: string): ThreadLike => ({
       async runStreamed(input, turnOptions) {
         inputs.push(text(input));
@@ -76,7 +79,11 @@ async function fixture() {
             await turnOptions?.beforeStart?.();
             yield { type: "turn.started" };
             if (options.turnError) throw options.turnError;
-            if (options.followUp) steering.enqueueLocal(`follow-up-${threadId}`, options.followUp);
+            yield* options.activity ?? [];
+            if (followUp) {
+              steering.enqueueLocal(`follow-up-${threadId}`, followUp);
+              followUp = undefined;
+            }
             if (options.failTurn) {
               yield { type: "item.completed", item: {
                 type: "command_execution", id: "ran-command", command: "example",
@@ -100,14 +107,16 @@ async function fixture() {
       ...(id === "claude" ? { model: () => "sonnet" } : id === "gemini" ? { model: geminiModel } : {}),
       runtimeFactory() {
         return {
-          startThread({ model }) {
+          startThread(runtimeOptions) {
+            threadOptions.push(runtimeOptions);
             const thread = options.thread ?? `${id}-fresh`;
             calls.push(`start ${thread}`);
-            return threadFor(thread, model);
+            return threadFor(thread, runtimeOptions.model);
           },
-          resumeThread(thread, { model }) {
+          resumeThread(thread, runtimeOptions) {
+            threadOptions.push(runtimeOptions);
             calls.push(`resume ${thread}`);
-            return threadFor(options.replacementOnResume ?? thread, model);
+            return threadFor(options.replacementOnResume ?? thread, runtimeOptions.model);
           },
           async close() {
             calls.push(`close ${id}`);
@@ -139,10 +148,109 @@ async function fixture() {
     return { local, result, selectRuntime };
   }
 
-  return { codex, claude, gemini, store, ticket, api, calls, inputs, results, route, run };
+  return { codex, claude, gemini, store, ticket, api, calls, inputs, results, route, run, threadOptions };
 }
 
 describe("Gemini model selection through the ticket runner", () => {
+  it("starts a fresh Gemini conversation without an unlinked warning for a reply on Claude", async () => {
+    const { claude, gemini, ticket, api, calls, inputs, results, route, run } = await fixture();
+    ticket.model = "gemini-4-neon-xhigh";
+    ticket.thread_anchor_comment_id = "claude-answer";
+    vi.mocked(api.getHistory).mockResolvedValue({
+      conversation: claude.reference("prior-claude"),
+      inherited_context: { content: "Claude checked the release notes." }
+    });
+    const { local, result } = run([route("gemini")]);
+
+    await expect(result).resolves.toEqual({ status: "completed", threadId: "gemini-fresh" });
+    expect(calls).toEqual(["start gemini-fresh", "close gemini"]);
+    expect(inputs[0]).toContain("Claude checked the release notes.");
+    expect(inputs[0]).not.toContain("Starting a fresh Gemini conversation");
+    expect(local.snapshot()[0]?.activity).toContainEqual(expect.objectContaining({
+      kind: "runtime.switched",
+      text: "Continued on Gemini because the task's selected model runs there; the earlier conversation was on Claude. Starting a fresh Gemini conversation from the task history and saved handoff."
+    }));
+    expect(local.snapshot()[0]?.activity).not.toContainEqual(expect.objectContaining({ kind: "conversation.unlinked" }));
+    expect(results[0]?.conversation).toEqual(gemini.reference("gemini-fresh"));
+  });
+
+  it("keeps the unlinked warning for a reply with no saved conversation", async () => {
+    const { ticket, api, route, run } = await fixture();
+    ticket.model = "gemini-4-neon-high";
+    ticket.thread_anchor_comment_id = "unknown-answer";
+    vi.mocked(api.getHistory).mockResolvedValue({ inherited_context: { content: "Looked at the release notes." } });
+    const { local, result } = run([route("gemini")]);
+    await expect(result).resolves.toMatchObject({ status: "completed" });
+    expect(local.snapshot()[0]?.activity).toContainEqual(expect.objectContaining({ kind: "conversation.unlinked" }));
+  });
+
+  it("posts Gemini commentary while keeping tool activity and private handoff text out of status updates", async () => {
+    const { ticket, api, inputs, route, run, threadOptions } = await fixture();
+    ticket.model = "gemini-4-neon-high";
+    ticket.endpoints.status_update = statusUpdateBinding;
+    const activity = [
+      { type: "local.activity", kind: "gemini.tool", text: "$ read-release-notes" },
+      { type: "local.activity", kind: "gemini.assistant", text: "  Checking the release notes.  " },
+      { type: "local.activity", kind: "gemini.output", text: "Raw tool output" },
+      { type: "local.activity", kind: "gemini.assistant", text: '{"context_summary":"Private continuation"' }
+    ] satisfies Extract<WorkerThreadEvent, { type: "local.activity" }>[];
+    const { local, result } = run([route("gemini", { activity })]);
+    await expect(result).resolves.toMatchObject({ status: "completed" });
+
+    expect(inputs[0]).toContain("Your working commentary also appears in the task thread.");
+    expect(inputs[0]).toContain("post_status_update");
+    expect(threadOptions[0]?.postStatusUpdate).toEqual(expect.any(Function));
+    expect(local.snapshot()[0]?.activity).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: "gemini.assistant", text: "  Checking the release notes.  " }),
+      expect.objectContaining({ kind: "gemini.output", text: "Raw tool output" })
+    ]));
+    expect(api.reportStatusUpdate).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ input_revision: 3 }),
+      expect.objectContaining({ source: "commentary", text: "Checking the release notes." }),
+      expect.any(AbortSignal)
+    );
+    expect(JSON.stringify(vi.mocked(api.reportProgress).mock.calls)).not.toMatch(/Raw tool output|Private continuation/);
+  });
+
+  it("includes the status tool instructions for a new human comment on a resumed Gemini conversation", async () => {
+    const { gemini, ticket, api, calls, inputs, route, run, threadOptions } = await fixture();
+    ticket.model = "gemini-4-neon-high";
+    ticket.trigger_comment_id = "fresh-comment";
+    ticket.endpoints.status_update = statusUpdateBinding;
+    vi.mocked(api.getHistory).mockResolvedValue({
+      conversation: gemini.reference("prior-gemini"), trigger_comment: { id: "fresh-comment", content: "Check the changelog." }
+    });
+    const { result } = run([route("gemini")]);
+
+    await expect(result).resolves.toMatchObject({ status: "completed" });
+    expect(calls).toEqual(["resume prior-gemini", "close gemini"]);
+    expect(inputs[0]).toContain("# New human comment on this task");
+    expect(inputs[0]).toContain("Check the changelog.");
+    expect(inputs[0]).toContain("Your working commentary also appears in the task thread.");
+    expect(inputs[0]).toContain("post_status_update");
+    expect(threadOptions[0]?.postStatusUpdate).toEqual(expect.any(Function));
+  });
+
+  it("includes the status tool in steering instructions across a switch and on the next Gemini turn", async () => {
+    const { claude, ticket, api, calls, inputs, route, run } = await fixture();
+    ticket.endpoints.status_update = statusUpdateBinding;
+    vi.mocked(api.getHistory).mockResolvedValue({ conversation: claude.reference("prior-claude") });
+    const gemini = route("gemini");
+    const { result } = run([
+      route("claude", { followUp: "Add the release date." }),
+      route("gemini", { followUp: "Add the release link." }),
+      gemini
+    ]);
+
+    await expect(result).resolves.toMatchObject({ status: "completed" });
+    expect(calls).toEqual(["resume prior-claude", "close claude", "start gemini-fresh", "close gemini"]);
+    expect(inputs[0]).toContain("post_status_update");
+    expect(inputs[1]).toContain("Add the release date.");
+    expect(inputs[1]).toContain("post_status_update");
+    expect(inputs[2]).toContain("Add the release link.");
+    expect(inputs[2]).toContain("post_status_update");
+  });
+
   it("dispatches a Neon model with its original ID and resumes the provider-scoped conversation", async () => {
     const { gemini, ticket, api, calls, inputs, results, route, run } = await fixture();
     ticket.model = "gemini-4-neon-xhigh";
@@ -160,6 +268,8 @@ describe("Gemini model selection through the ticket runner", () => {
     expect(otherProviderProbe).not.toHaveBeenCalled();
     expect(calls).toEqual(["resume prior-gemini", "close gemini"]);
     expect(inputs[0]).toContain("Read the release requirements.");
+    expect(inputs[0]).not.toContain("## Status updates");
+    expect(api.reportStatusUpdate).not.toHaveBeenCalled();
     expect(results[0]).toMatchObject({
       user_message: "Finished with gemini-4-neon-xhigh.", conversation: gemini.reference("prior-gemini")
     });

@@ -28,7 +28,7 @@ func (m Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.ClearScreen
 	case tickMsg:
 		m.now = time.Time(msg)
-		return m, m.refresh()
+		return m, m.loadSnapshot(true)
 	case snapshotMsg:
 		m.snapshot.RestartPending = msg.snapshot.RestartPending
 		m.now = time.Now()
@@ -78,7 +78,10 @@ func (m Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 			m.syncActivity()
 		}
 		screen := m.startScreenLoop()
-		return m, tea.Batch(nextRefresh(), screen)
+		if msg.periodic {
+			return m, tea.Batch(nextRefresh(), screen)
+		}
+		return m, screen
 	case screenMsg:
 		return m.handleScreen(msg)
 	case screenTickMsg:
@@ -106,6 +109,7 @@ func (m Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 				m.composing = false
 				m.composer.Blur()
 			}
+			return m, m.refresh()
 		case "connect", "add-source":
 			m.editingSource = ""
 			if len(m.form) > 2 {
@@ -256,6 +260,10 @@ func (m Model) handleKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			id := m.selected
+			workerType := ""
+			if worker := m.worker(); worker != nil {
+				workerType = worker.WorkerType
+			}
 			m.drafts[id] = m.composer.Value()
 			m.busy = true
 			m.failure = ""
@@ -266,9 +274,12 @@ func (m Model) handleKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 					return "", err
 				}
 				if steering.Status == "queued" {
+					if workerType == "gemini" {
+						return "Message queued for the next Gemini turn; follow delivery in activity.", nil
+					}
 					return "Message queued; follow runtime delivery in activity.", nil
 				}
-				return steeringLabel(steering.Status), nil
+				return steeringLabel(steering.Status, workerType), nil
 			})
 		}
 		if m.busy {
@@ -461,13 +472,16 @@ func (m Model) handleKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	return m, nil
 }
-func steeringLabel(status string) string {
+func steeringLabel(status, workerType string) string {
 	switch status {
 	case "received", "runtime_received", "delivered":
 		return "Message received by runtime. Waiting for a visible response."
 	case "responded", "response_observed":
 		return "Message response observed."
 	case "queued":
+		if workerType == "gemini" {
+			return "Message queued for the next turn. Gemini does not accept mid-turn messages and will process this once the current turn finishes."
+		}
 		return "Message queued. It joins the current turn if the worker is still working, or starts the next turn once the current run finishes."
 	case "failed":
 		return "Message could not be completed. Check activity for any runtime receipt."

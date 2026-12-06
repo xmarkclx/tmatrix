@@ -151,7 +151,24 @@ describe("active worker retention", () => {
 });
 
 
-describe("worker pins", () => {
+describe("local steering", () => {
+  it.each([
+    ["gemini", "Message queued for the next turn. Gemini does not accept mid-turn messages and will process this once the current turn finishes."],
+    ["claude", "Message queued. It joins the current turn if the worker is still working, or starts the next turn once the current run finishes."],
+    ["codex", "Message queued. It joins the current turn if the worker is still working, or starts the next turn once the current run finishes."]
+  ])("labels queued messages according to the selected %s runtime", (runtime, expected) => {
+    const state = new LocalWorkerState();
+    const ticket = makeTicket();
+    state.start(ticket);
+    state.record(ticket.worker_id, { kind: "runtime.selected", text: "Runtime selected", runtime_adapter: runtime });
+    state.queue(ticket.worker_id, "message-1", "Check focus");
+    const worker = state.snapshot()[0];
+    expect(worker?.steering).toEqual([{ id: "message-1", message: "Check focus", status: "queued" }]);
+    expect(worker?.activity.at(-1)).toMatchObject({
+      kind: "steering.queued", steering_id: "message-1", text: `Check focus\n\n${expected}`
+    });
+  });
+
   it("retains a sanitized steering message and updates its card without duplicates", () => {
     const state = new LocalWorkerState();
     const ticket = makeTicket();
@@ -182,6 +199,9 @@ describe("worker pins", () => {
     state.status(ticket.worker_id, "completed");
     expect(state.snapshot()[0]!.activity.find(event => event.steering_id === "received")?.text).toContain("Runtime received the message");
   });
+});
+
+describe("worker pins", () => {
   it.each(["completed", "failed", "stopped"] as const)("keeps %s and its history until unpinned", (status) => {
     const state = new LocalWorkerState();
     const ticket = makeTicket();

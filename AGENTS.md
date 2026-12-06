@@ -12,6 +12,8 @@ terminal/service code is in `cmd/` and `internal/`.
   drain semantics. A stop request is not confirmation that execution stopped.
 - Keep the terminal separate from transport and runtime logic. Keep helpers
   small and dependencies explicit; do not reorganize unrelated code.
+- Every runtime integration must expose `post_status_update` to its model through
+  `options.postStatusUpdate`.
 - `npm ci` installs this project's pinned engine dependencies. Run `npm run check`
   for TypeScript checks and tests; run `go test -race ./...` and `go vet ./...`
   for Go changes. Rebuild `bin/tmatrix` with `go build -o bin/tmatrix ./cmd/tmatrix`.

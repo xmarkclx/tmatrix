@@ -82,10 +82,11 @@ func (m Model) renderActivity() (string, []activitySpan) {
 		if steeringCards[steer.ID] {
 			continue
 		}
+		label := steeringLabel(steer.Status, worker.WorkerType)
 		if steer.Message != "" {
-			appendCard("steering:"+steer.ID, 0, renderActivityCard("steering", steer.Message+"\n\n"+steeringLabel(steer.Status), "", width))
+			appendCard("steering:"+steer.ID, 0, renderActivityCard("steering", steer.Message+"\n\n"+label, "", width))
 		} else {
-			appendCard("steering:"+steer.ID, 0, mutedStyle.Render(textBlock("↳ "+steeringLabel(steer.Status), width)))
+			appendCard("steering:"+steer.ID, 0, mutedStyle.Render(textBlock("↳ "+label, width)))
 		}
 	}
 	return strings.Join(cards, "\n"), spans

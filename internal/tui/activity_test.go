@@ -103,6 +103,16 @@ func TestQueuedTaskUpdateShowsRevisionAndMultilineContent(t *testing.T) {
 	}
 }
 
+func TestGeminiSteeringFallbackShowsNextTurn(t *testing.T) {
+	m, _ := testModel()
+	m.snapshot.Workers[0].WorkerType = "gemini"
+	m.snapshot.Workers[0].Steering = []backend.Steering{{ID: "local-1", Status: "queued", Message: "Review the layout"}}
+	rendered := ansi.Strip(m.activity())
+	if !strings.Contains(rendered, "Review the layout") || !strings.Contains(rendered, "Message queued for the next turn.") {
+		t.Fatalf("queued steering fallback has the wrong timing: %q", rendered)
+	}
+}
+
 func TestCompactWorkerStateRemainsVisible(t *testing.T) {
 	for _, size := range [][2]int{{40, 16}, {60, 24}} {
 		for _, status := range []string{"running", "stopping", "failed", "stopped", "completed", "stop_unverified"} {

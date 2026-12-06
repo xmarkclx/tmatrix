@@ -40,6 +40,7 @@ type tickMsg time.Time
 type snapshotMsg struct {
 	snapshot backend.Snapshot
 	err      error
+	periodic bool
 }
 type resultMsg struct {
 	kind, workerID, text string
@@ -96,13 +97,14 @@ func New(service backend.Backend, options Options) Model {
 	return Model{mouseDisabled: options.NoMouse, now: time.Now(), backend: service, options: options, width: 100, height: 30, viewport: viewport.New(96, 18), following: true, composer: input, drafts: map[string]string{}, reading: map[string]readingPosition{}}
 }
 
-func (m Model) Init() tea.Cmd { return tea.Batch(tea.SetWindowTitle("TMatrix"), m.refresh()) }
-func (m Model) refresh() tea.Cmd {
+func (m Model) Init() tea.Cmd    { return tea.Batch(tea.SetWindowTitle("TMatrix"), m.loadSnapshot(true)) }
+func (m Model) refresh() tea.Cmd { return m.loadSnapshot(false) }
+func (m Model) loadSnapshot(periodic bool) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
 		snapshot, err := m.backend.Snapshot(ctx)
-		return snapshotMsg{snapshot: snapshot, err: err}
+		return snapshotMsg{snapshot: snapshot, err: err, periodic: periodic}
 	}
 }
 func nextRefresh() tea.Cmd {

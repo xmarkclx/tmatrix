@@ -1,18 +1,22 @@
 import { randomUUID } from "node:crypto";
-import { copyFile, mkdtemp, rm } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import { z } from "zod";
 import { CGROUP_ENV } from "../../conversation-cgroup.js";
 import { LEASE_ENV } from "../../conversation-recovery.js";
 import { WorkerError } from "../../errors.js";
+import type { LocalMcpServer } from "../../local-mcp.js";
 import type {
   AdapterContext, Input, RuntimeCreator, RuntimeThreadOptions, ThreadLike, WorkerThreadEvent
 } from "../../runtime-adapter.js";
+import { startStatusUpdateMcp } from "../../status-update-mcp.js";
 import { confirmLeaseStopped, RuntimeProcess } from "../process.js";
+import { createGeminiActivity } from "./activity.js";
 
 const runtimeName = "Antigravity CLI";
 const INIT_TIMEOUT_MS = 60_000;
+export const AFTER_RESULT_EXIT_MS = 15_000;
 const conversationId = z.uuid();
 const eventHeader = z.looseObject({ event: z.string() });
 const initEvent = z.object({
@@ -40,17 +44,22 @@ type Result = z.infer<typeof resultEvent>["result"];
 type PreparedInput = { payload: string; directory?: string };
 type TurnOptions = NonNullable<Parameters<ThreadLike["runStreamed"]>[1]>;
 
-export function createGeminiRuntime(context: AdapterContext, executable: string): ReturnType<RuntimeCreator> {
+export function createGeminiRuntime(
+  context: AdapterContext, executable: string, afterResultExitMs = AFTER_RESULT_EXIT_MS
+): ReturnType<RuntimeCreator> {
   const environment = { ...context.environment };
   delete environment.API_KEY;
   let claimed = false;
   let current: RuntimeProcess | undefined;
   let closePromise: Promise<void> | undefined;
+  let statusServerPromise: Promise<LocalMcpServer | undefined> | undefined;
 
   async function close(): Promise<void> {
     try {
       await current?.stop();
     } finally {
+      try { await (await statusServerPromise)?.close(); }
+      catch { context.logger.warn({ event: "status_update.action_shutdown_unconfirmed" }, "Status update action shutdown unconfirmed"); }
       await confirmLeaseStopped(environment[CGROUP_ENV], environment[LEASE_ENV] ?? "", runtimeName);
     }
   }
@@ -105,19 +114,36 @@ export function createGeminiRuntime(context: AdapterContext, executable: string)
     async function* attempt(input: Input, turn: TurnOptions): AsyncGenerator<WorkerThreadEvent, Result | "missing"> {
       ensureOpen(turn.signal);
       const prepared = await prepareInput(input, turn.signal);
+      let statusDirectory: string | undefined;
       try {
-        return yield* runProcess(prepared, turn);
+        ensureOpen(turn.signal);
+        if (options.postStatusUpdate) statusServerPromise ??= startStatusUpdateMcp(options.postStatusUpdate).catch(() => {
+          context.logger.warn({ event: "status_update.action_unavailable" }, "Status update action unavailable; execution continues");
+          return undefined;
+        });
+        const statusServer = await statusServerPromise;
+        if (statusServer) {
+          statusDirectory = await prepareStatusDirectory(statusServer).catch(() => {
+            context.logger.warn({ event: "status_update.action_unavailable" }, "Status update action unavailable; execution continues");
+            return undefined;
+          });
+        }
+        return yield* runProcess(prepared, turn, statusDirectory);
       } finally {
-        if (prepared.directory) await rm(prepared.directory, { recursive: true, force: true });
+        await Promise.all([prepared.directory, statusDirectory].map(directory =>
+          directory && rm(directory, { recursive: true, force: true })));
       }
     }
 
-    async function* runProcess(input: PreparedInput, turn: TurnOptions): AsyncGenerator<WorkerThreadEvent, Result | "missing"> {
+    async function* runProcess(
+      input: PreparedInput, turn: TurnOptions, statusDirectory?: string
+    ): AsyncGenerator<WorkerThreadEvent, Result | "missing"> {
       ensureOpen(turn.signal);
 
       const requestedId = id;
       try {
-        current = new RuntimeProcess(executable, argumentsFor(options, requestedId, turn, input.directory), options.workingDirectory, environment, runtimeName);
+        const args = argumentsFor(options, requestedId, turn, input.directory, statusDirectory);
+        current = new RuntimeProcess(executable, args, options.workingDirectory, environment, runtimeName);
       } catch {
         throw launchFailure();
       }
@@ -129,8 +155,11 @@ export function createGeminiRuntime(context: AdapterContext, executable: string)
         startupExpired = true;
         abort();
       }, INIT_TIMEOUT_MS);
-      let connected = false;
+      let activity: ReturnType<typeof createGeminiActivity> | undefined;
       let result: Result | undefined;
+      let exitTimer: ReturnType<typeof setTimeout> | undefined;
+      let resultExitDeadline: Promise<void> | undefined;
+      let reaped = false;
       try {
         for await (const line of child.lines) {
           ensureOpen(turn.signal);
@@ -139,14 +168,14 @@ export function createGeminiRuntime(context: AdapterContext, executable: string)
 
           if (event.event === "init") {
             const init = initEvent.safeParse(event);
-            if (connected || result || !init.success || init.data.init.model !== options.model) {
+            if (activity || result || !init.success || init.data.init.model !== options.model) {
               throw turnFailure("Antigravity CLI initialized with unexpected conversation metadata");
             }
             clearTimeout(startupTimer);
             if (requestedId && init.data.conversation_id !== requestedId) return "missing";
 
             id = init.data.conversation_id;
-            connected = true;
+            activity = createGeminiActivity(id);
             yield { type: "thread.started", thread_id: id };
             ensureOpen(turn.signal);
             await turn.beforeStart?.();
@@ -154,21 +183,38 @@ export function createGeminiRuntime(context: AdapterContext, executable: string)
             // agy can replace a missing resume ID. Ticket input stays local until the matching init.
             child.send(input.payload);
             yield { type: "turn.started" };
+          } else if (activity && event.event === "step_update") {
+            yield* activity.handle(event);
           } else if (event.event === "result") {
             const parsed = resultEvent.safeParse(event);
-            if (result || !parsed.success || (connected && parsed.data.result.conversation_id !== id)) {
+            if (result || !parsed.success || (activity && parsed.data.result.conversation_id !== id)) {
               throw turnFailure("Antigravity CLI returned an invalid result");
             }
             result = parsed.data.result;
+            clearTimeout(startupTimer);
+            resultExitDeadline = new Promise(resolve => {
+              exitTimer = setTimeout(() => {
+                context.logger.warn({ event: "gemini.stopped_after_result" },
+                  "Antigravity CLI stayed open after its final result; stopping it");
+                reaped = true;
+                abort();
+                resolve();
+              }, afterResultExitMs);
+            });
+            void child.exit.then(() => clearTimeout(exitTimer));
           }
         }
 
+        // stdout can close before the process exits. Keep the deadline active until either happens.
+        if (resultExitDeadline) await Promise.race([child.exit, resultExitDeadline]);
+        clearTimeout(exitTimer);
+        if (reaped) await child.stop();
         const exit = await child.exit;
         ensureOpen(turn.signal);
         if (startupExpired) {
           throw turnFailure("Antigravity CLI did not initialize within 60 seconds. Update agy and verify sign-in as the worker account.");
         }
-        if (exit.kind === "unavailable" || (!connected && (exit.code === 126 || exit.code === 127))) {
+        if (exit.kind === "unavailable" || (!activity && (exit.code === 126 || exit.code === 127))) {
           throw launchFailure();
         }
         if (result?.status !== "SUCCESS" && /authentication required|unauthenticated|not logged in|please (?:log|sign) in/i.test(result?.error ?? "")) {
@@ -184,15 +230,23 @@ export function createGeminiRuntime(context: AdapterContext, executable: string)
           const tools = [...new Set(result.denied_actions.map(denied => denied.display_name ?? denied.action))].join(", ");
           throw turnFailure(`Antigravity CLI denied ${tools} because the tool needed approval that an unattended run cannot give. Check the worker account's agy permissions before retrying.`);
         }
-        if (exit.code !== 0 || child.inputFailed || (result && result.status !== "SUCCESS")) {
-          throw turnFailure("Antigravity CLI ended the turn with an error");
+        if ((!reaped && exit.code !== 0) || child.inputFailed || (result && result.status !== "SUCCESS")) {
+          const message = "Antigravity CLI ended the turn with an error";
+          context.logger.warn({
+            event: "gemini.turn_error",
+            exit_code: exit.code,
+            result_status: result?.status,
+            result_error: result?.error?.slice(0, 500)
+          }, message);
+          throw turnFailure(message);
         }
-        if (!connected || !result) {
+        if (!activity || !result) {
           throw turnFailure("Antigravity CLI ended the stream before completing the turn");
         }
         return result;
       } finally {
         clearTimeout(startupTimer);
+        clearTimeout(exitTimer);
         turn.signal?.removeEventListener("abort", abort);
         await child.stop();
         current = undefined;
@@ -213,7 +267,7 @@ export function createGeminiRuntime(context: AdapterContext, executable: string)
 }
 
 function argumentsFor(
-  options: RuntimeThreadOptions, id: string | undefined, turn: TurnOptions, attachmentDirectory?: string
+  options: RuntimeThreadOptions, id: string | undefined, turn: TurnOptions, attachmentDirectory?: string, statusDirectory?: string
 ): string[] {
   return [
     "--input-format", "stream-json", "--output-format", "stream-json",
@@ -223,8 +277,25 @@ function argumentsFor(
     "--model", options.model,
     ...(id ? ["--conversation", id] : []),
     ...(attachmentDirectory ? ["--add-dir", attachmentDirectory] : []),
+    ...(statusDirectory ? ["--add-dir", statusDirectory] : []),
     ...(turn.outputSchema === undefined ? [] : ["--json-schema", JSON.stringify(turn.outputSchema)])
   ];
+}
+
+async function prepareStatusDirectory(server: LocalMcpServer): Promise<string> {
+  const directory = await mkdtemp(join(tmpdir(), "tmatrix-agy-status-"));
+  try {
+    // agy discovers workspace MCP configs in directories passed with --add-dir.
+    const configDirectory = join(directory, ".agents");
+    await mkdir(configDirectory);
+    await writeFile(join(configDirectory, "mcp_config.json"), JSON.stringify({
+      mcpServers: { "tmatrix-status": { serverUrl: server.url, headers: server.headers } }
+    }), { mode: 0o600 });
+    return directory;
+  } catch (error) {
+    await rm(directory, { recursive: true, force: true });
+    throw error;
+  }
 }
 
 function encodeInput(content: string): string {
