@@ -1,10 +1,11 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { TicketApi } from "../src/api-client.js";
 import { ConversationStore } from "../src/conversation-store.js";
 import { WorkerError } from "../src/errors.js";
+import type { ImageUploadResult } from "../src/image-uploads.js";
 import { LocalWorkerState } from "../src/local-worker-state.js";
 import { nullLogger } from "../src/logger.js";
 import { Metrics } from "../src/metrics.js";
@@ -43,6 +44,7 @@ async function fixture() {
   const outputSchemas: unknown[] = [];
   const threadOptions: RuntimeThreadOptions[] = [];
   const results: TicketResult[] = [];
+  const imageReceipts: ImageUploadResult[] = [];
   const steering = new SteeringMailbox();
   const ticket = makeTicket({ task_id: "fixture-task", input_revision: 3, instructions: "Read the release requirements." });
   const api: TicketApi = {
@@ -69,9 +71,11 @@ async function fixture() {
     replacementOnResume?: string;
     contextSummary?: string;
     activity?: Extract<WorkerThreadEvent, { type: "local.activity" }>[];
+    uploadImagePath?: string;
   } = {}): RuntimeSelection {
     let followUp = options.followUp;
-    const threadFor = (threadId: string, model: string): ThreadLike => ({
+    let uploadImagePath = options.uploadImagePath;
+    const threadFor = (threadId: string, runtimeOptions: RuntimeThreadOptions): ThreadLike => ({
       async runStreamed(input, turnOptions) {
         inputs.push(text(input));
         outputSchemas.push(turnOptions?.outputSchema);
@@ -82,6 +86,10 @@ async function fixture() {
             yield { type: "turn.started" };
             if (options.turnError) throw options.turnError;
             yield* options.activity ?? [];
+            if (uploadImagePath && runtimeOptions.uploadImage) {
+              imageReceipts.push(await runtimeOptions.uploadImage(uploadImagePath));
+              uploadImagePath = undefined;
+            }
             if (followUp) {
               steering.enqueueLocal(`follow-up-${threadId}`, followUp);
               followUp = undefined;
@@ -95,7 +103,7 @@ async function fixture() {
               return;
             }
             yield { type: "item.completed", item: { type: "agent_message", id: "message", text: JSON.stringify({
-              outcome: "AI_DONE", user_message: `Finished with ${model}.`, context_summary: options.contextSummary ?? `Completed fixture step on ${threadId}.`,
+              outcome: "AI_DONE", user_message: `Finished with ${runtimeOptions.model}.`, context_summary: options.contextSummary ?? `Completed fixture step on ${threadId}.`,
               ...(ticket.supports_recheck ? { recheck_after_minutes: null } : {})
             }) } };
             yield { type: "turn.completed", usage };
@@ -114,12 +122,12 @@ async function fixture() {
             threadOptions.push(runtimeOptions);
             const thread = options.thread ?? `${id}-fresh`;
             calls.push(`start ${thread}`);
-            return threadFor(thread, runtimeOptions.model);
+            return threadFor(thread, runtimeOptions);
           },
           resumeThread(thread, runtimeOptions) {
             threadOptions.push(runtimeOptions);
             calls.push(`resume ${thread}`);
-            return threadFor(options.replacementOnResume ?? thread, runtimeOptions.model);
+            return threadFor(options.replacementOnResume ?? thread, runtimeOptions);
           },
           async close() {
             calls.push(`close ${id}`);
@@ -151,12 +159,12 @@ async function fixture() {
     return { local, result, selectRuntime };
   }
 
-  return { codex, claude, gemini, store, ticket, api, calls, inputs, outputSchemas, results, route, run, threadOptions };
+  return { directory, codex, claude, gemini, store, ticket, api, calls, inputs, outputSchemas, results, imageReceipts, route, run, threadOptions };
 }
 
 describe("Gemini model selection through the ticket runner", () => {
   it("starts a fresh Gemini conversation without an unlinked warning for a reply on Claude", async () => {
-    const { claude, gemini, ticket, api, calls, inputs, results, route, run } = await fixture();
+    const { claude, gemini, ticket, api, calls, inputs, results, route, run, threadOptions } = await fixture();
     ticket.model = "gemini-4-neon-xhigh";
     ticket.thread_anchor_comment_id = "claude-answer";
     vi.mocked(api.getHistory).mockResolvedValue({
@@ -168,6 +176,8 @@ describe("Gemini model selection through the ticket runner", () => {
     await expect(result).resolves.toEqual({ status: "completed", threadId: "gemini-fresh" });
     expect(calls).toEqual(["start gemini-fresh", "close gemini"]);
     expect(inputs[0]).toContain("Claude checked the release notes.");
+    expect(inputs[0]).not.toContain("upload_image");
+    expect(threadOptions[0]?.uploadImage).toBeUndefined();
     expect(inputs[0]).not.toContain("Starting a fresh Gemini conversation");
     expect(local.snapshot()[0]?.activity).toContainEqual(expect.objectContaining({
       kind: "runtime.switched",
@@ -232,6 +242,59 @@ describe("Gemini model selection through the ticket runner", () => {
     expect(inputs[0]).toContain("Your working commentary also appears in the task thread.");
     expect(inputs[0]).toContain("post_status_update");
     expect(threadOptions[0]?.postStatusUpdate).toEqual(expect.any(Function));
+  });
+
+  it.each([
+    { binding: true, supported: false },
+    { binding: false, supported: true }
+  ])("omits image uploads when binding is $binding and API support is $supported", async ({ binding, supported }) => {
+    const { ticket, api, inputs, route, run, threadOptions } = await fixture();
+    ticket.model = "gemini-4-neon-high";
+    if (binding) ticket.endpoints.image_upload = "POST https://tasks.example.test/v2/media/upload";
+    if (supported) api.uploadImage = vi.fn(async () => "/media/screenshot.png");
+    const { result } = run([route("gemini")]);
+
+    await expect(result).resolves.toMatchObject({ status: "completed" });
+    expect(inputs[0]).not.toContain("## Image uploads");
+    expect(threadOptions[0]).not.toHaveProperty("uploadImage");
+  });
+
+  it.each([false, true])("offers image uploads on the initial turn and local follow-up (resumed: %s)", async (resumed) => {
+    const { directory, gemini, ticket, api, inputs, imageReceipts, route, run, threadOptions } = await fixture();
+    ticket.model = "gemini-4-neon-high";
+    ticket.endpoints.image_upload = "POST https://tasks.example.test/v2/media/upload";
+    if (resumed) ticket.trigger_comment_id = "fresh-comment";
+    vi.mocked(api.getHistory).mockResolvedValue(resumed ? {
+      conversation: gemini.reference("prior-gemini"),
+      trigger_comment: { id: "fresh-comment", content: "Show a screenshot." }
+    } : {});
+    const path = join(directory, "fixture.png");
+    const bytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jZ3sAAAAASUVORK5CYII=", "base64");
+    await writeFile(path, bytes);
+    const url = "/media/screenshots/fixture.png?size=full";
+    const uploadImage = vi.fn(async () => url);
+    api.uploadImage = uploadImage;
+    const geminiRoute = route("gemini", { uploadImagePath: path, followUp: "Show the uploaded image." });
+    const { result } = run([geminiRoute, geminiRoute]);
+
+    await expect(result).resolves.toMatchObject({ status: "completed" });
+    expect(inputs).toHaveLength(2);
+    expect(inputs[0]).toContain(resumed ? "# New human comment on this task" : "# AI Worker ticket");
+    expect(inputs[1]).toContain("Show the uploaded image.");
+    for (const prompt of inputs) {
+      expect(prompt).toContain("## Image uploads");
+      expect(prompt).toContain("Call `upload_image` with an absolute path");
+      expect(prompt).toContain("to this ticket source");
+      expect(prompt).toContain("![Useful alt text](url)");
+      expect(prompt).toContain("Never read local TMatrix credentials or call the upload endpoint directly.");
+    }
+    expect(imageReceipts).toEqual([{ status: "uploaded", url }]);
+    expect(uploadImage).toHaveBeenCalledExactlyOnceWith(ticket, {
+      bytes: new Uint8Array(bytes), contentType: "image/png", filename: "fixture.png"
+    }, expect.any(AbortSignal));
+    const runtimeUpload = threadOptions[0]?.uploadImage;
+    expect(runtimeUpload).toBeTypeOf("function");
+    await expect(runtimeUpload?.(path)).resolves.toMatchObject({ status: "rejected", reason: "closed" });
   });
 
   it.each([false, true])("includes the status tool across a switch and on the next Gemini turn (recheck: %s)", async (supportsRecheck) => {

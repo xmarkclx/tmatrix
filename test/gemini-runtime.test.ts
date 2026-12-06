@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createGeminiActivity } from "../src/adapters/gemini/activity.js";
 import adapter from "../src/adapters/gemini/index.js";
 import { createGeminiRuntime } from "../src/adapters/gemini/runtime.js";
+import * as uploadMcp from "../src/image-upload-mcp.js";
 import type { RuntimeThreadOptions, ThreadLike, WorkerThreadEvent } from "../src/runtime-adapter.js";
 
 const originalId = "12345678-1234-4234-8234-123456789abc";
@@ -41,10 +42,29 @@ if (scenario === "live") emit({ event: "step_update", step_update: {
 emit({ event: "init", conversation_id: id, init: { model: flag("--model") } });
 for await (const line of createInterface({ input: process.stdin })) {
   const addedDir = flag("--add-dir");
-  const staged = addedDir && readdirSync(addedDir);
+  const staged = addedDir ? readdirSync(addedDir) : [];
+  const attachments = staged.filter(name => name !== ".agents");
+  let mcp;
+  if (staged.includes(".agents")) {
+    const config = JSON.parse(readFileSync(join(addedDir, ".agents", "mcp_config.json"), "utf8"));
+    mcp = {};
+    for (const [name, server] of Object.entries(config.mcpServers)) {
+      const params = name === "tmatrix-upload"
+        ? { name: "upload_image", arguments: { path: join(addedDir, "image-1.png") } }
+        : { name: "post_status_update", arguments: { text: "Uploading screenshot" } };
+      const response = await fetch(server.serverUrl, {
+        method: "POST",
+        headers: { ...server.headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params })
+      });
+      const receipt = await response.json();
+      mcp[name] = { url: server.serverUrl, receipt: JSON.parse(receipt.result.content[0].text) };
+    }
+  }
   record({
     input: JSON.parse(line),
-    ...(staged ? { staged, image: readFileSync(join(addedDir, staged[0]), "utf8") } : {})
+    ...(attachments.length ? { staged: attachments, image: readFileSync(join(addedDir, attachments[0]), "utf8") } : {}),
+    ...(mcp ? { mcp } : {})
   });
   if (scenario === "cancel") setInterval(() => {}, 1000);
   if (scenario === "truncated" || scenario === "cancel") continue;
@@ -496,6 +516,50 @@ describe.skipIf(process.platform === "win32")("Gemini Antigravity runtime", () =
       `Original prompt\n\nLocal image attachments (inspect these files):\n@${join(stagedPath, "image-1.png")}`
     );
     await expect(readdir(stagedPath)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it.each(["normal", "wrong-result"])("shares one workspace for MCP tools and attachments and cleans it up after a %s turn", async scenario => {
+    const { runtime, options, calls } = await fixture(scenario);
+    const source = join(options.workingDirectory, "example.png");
+    await writeFile(source, "Fixture image bytes");
+    const receipt = { status: "uploaded", url: "/api/uploads/images/markdown-images/task/12345678-1234-4234-8234-123456789abc.png" } as const;
+    const uploadImage = vi.fn(async () => receipt);
+    const thread = runtime.startThread({ ...options, uploadImage, postStatusUpdate: async () => ({ status: "posted" }) });
+    const { events } = await thread.runStreamed([
+      { type: "text", text: "Upload the fixture image" }, { type: "local_image", path: source }
+    ], { outputSchema });
+    const drain = async () => { for await (const _event of events) { /* drain */ } };
+    if (scenario === "normal") await drain();
+    else await expect(drain()).rejects.toThrow("returned an invalid result");
+
+    const [launch, prompt] = await calls();
+    expect(launch.args.filter((arg: string) => arg === "--add-dir")).toEqual(["--add-dir"]);
+    const stagedPath = launch.args[launch.args.indexOf("--add-dir") + 1];
+    expect(prompt.image).toBe("Fixture image bytes");
+    expect(uploadImage.mock.calls).toEqual([[join(stagedPath, "image-1.png")]]);
+    expect(prompt.mcp["tmatrix-status"].receipt).toEqual({ status: "posted" });
+    expect(prompt.mcp["tmatrix-upload"].receipt).toEqual(receipt);
+    await expect(readdir(stagedPath)).rejects.toMatchObject({ code: "ENOENT" });
+    await runtime.close();
+    await expect(fetch(prompt.mcp["tmatrix-status"].url)).rejects.toThrow();
+    await expect(fetch(prompt.mcp["tmatrix-upload"].url)).rejects.toThrow();
+  });
+
+  it("keeps the status tool available when the upload server fails to start", async () => {
+    vi.spyOn(uploadMcp, "startImageUploadMcp").mockRejectedValue(new Error("Private bind failure"));
+    const { runtime, options, calls, warn } = await fixture();
+    const thread = runtime.startThread({
+      ...options, uploadImage: async () => ({ status: "failed", message: "unavailable" }),
+      postStatusUpdate: async () => ({ status: "posted" })
+    });
+    expect((await collect(thread)).at(-1)?.type).toBe("turn.completed");
+    const [launch, prompt] = await calls();
+    expect(Object.keys(prompt.mcp)).toEqual(["tmatrix-status"]);
+    expect(prompt.mcp["tmatrix-status"].receipt).toEqual({ status: "posted" });
+    expect(warn).toHaveBeenCalledExactlyOnceWith({ event: "image.upload_action_unavailable" }, expect.any(String));
+    await expect(readdir(launch.args[launch.args.indexOf("--add-dir") + 1])).rejects.toMatchObject({ code: "ENOENT" });
+    await runtime.close();
+    await expect(fetch(prompt.mcp["tmatrix-status"].url)).rejects.toThrow();
   });
 
   it("stops an aborted process and preserves the caller's cancellation reason", async () => {

@@ -33,3 +33,9 @@ The tool accepts an optional `reply_to_comment_id`. When a person's comment arri
 `StatusUpdateReporter` limits tool updates to 20 successful posts per run, at least 30 seconds apart. Up to five threaded answers wait in order. For progress notes, only the newest pending note waits.
 
 Commentary has no spacing or per-run post limit. TMatrix sends one request at a time and keeps up to 100 commentary messages in order, dropping the oldest when the queue fills. Waiting answers go first, then commentary, then the pending progress note when its spacing allows. An HTTP 429 stops commentary for the rest of the run. TMatrix drops queued updates when the run ends. Tickets without the endpoint have no status update prompt, tool, or posts.
+
+## Image uploads
+
+When a ticket includes the optional `endpoints.image_upload` binding and the ticket API supports uploads, TMatrix adds an "Image uploads" section to the prompt and exposes the local `upload_image` MCP tool to Codex, Claude Code (headless and tmux), and Gemini. Like `endpoints.status_update`, the binding must declare a credential-free HTTPS `POST` URL on the poll origin. The daemon sends the image to that URL using its authenticated session and keeps worker credentials out of the runtime.
+
+The tool accepts an absolute path to a local PNG, JPEG, GIF, or WebP file up to 10 MiB. It checks the file signature and rejects invalid paths, unsupported files, and calls after teardown. Each run allows 20 successful uploads. The tool returns a Markdown image `url` as a safe same-origin path beginning with `/` (with an optional query string) or a credential-free `https://` URL. Both forms must be free of fragments.

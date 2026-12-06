@@ -1,0 +1,36 @@
+import { startImageUploadMcp } from "../../image-upload-mcp.js";
+import type { LocalMcpServer } from "../../local-mcp.js";
+import type { AdapterContext, RuntimeThreadOptions } from "../../runtime-adapter.js";
+import { startStatusUpdateMcp } from "../../status-update-mcp.js";
+
+export function createClaudeMcp(logger: AdapterContext["logger"]) {
+  const servers = new Map<string, { event: string; pending: Promise<LocalMcpServer | undefined> }>();
+
+  function start(name: string, event: string, open: () => Promise<LocalMcpServer>): void {
+    if (servers.has(name)) return;
+    const pending = open().catch(() => {
+      logger.warn({ event: `${event}.action_unavailable` }, "Claude Code local tool unavailable");
+      return undefined;
+    });
+    servers.set(name, { event, pending });
+  }
+
+  return {
+    async args({ postStatusUpdate, uploadImage }: RuntimeThreadOptions): Promise<string[]> {
+      if (postStatusUpdate) start("tmatrix-status", "status_update", () => startStatusUpdateMcp(postStatusUpdate));
+      if (uploadImage) start("tmatrix-upload", "image.upload", () => startImageUploadMcp(uploadImage));
+      const mcpServers: Record<string, { type: "http"; url: string; headers: LocalMcpServer["headers"] }> = {};
+      await Promise.all([...servers].map(async ([name, { pending }]) => {
+        const server = await pending;
+        if (server) mcpServers[name] = { type: "http", url: server.url, headers: server.headers };
+      }));
+      return Object.keys(mcpServers).length ? ["--mcp-config", JSON.stringify({ mcpServers })] : [];
+    },
+    async close(): Promise<void> {
+      await Promise.all([...servers.values()].map(async ({ event, pending }) => {
+        try { await (await pending)?.close(); }
+        catch { logger.warn({ event: `${event}.action_shutdown_unconfirmed` }, "Claude Code local tool shutdown unconfirmed"); }
+      }));
+    }
+  };
+}

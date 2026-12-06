@@ -3,7 +3,7 @@ import { ApiClient } from "../src/api-client.js";
 import { nullLogger } from "../src/logger.js";
 import { Metrics } from "../src/metrics.js";
 import { TicketRunner } from "../src/runner.js";
-import type { Input, WorkerThreadEvent } from "../src/runtime-adapter.js";
+import type { Input, RuntimeThreadOptions, WorkerThreadEvent } from "../src/runtime-adapter.js";
 import { ticketSchema } from "../src/types.js";
 import { makeConfig, makeTicket, statusUpdateBinding } from "./helpers.js";
 
@@ -15,7 +15,7 @@ Your working commentary also appears in the task thread. Keep it brief and user-
 
 `;
 
-it.each([false, true])("preserves the exact legacy prompt, schema and POST body (status updates: %s)", async (statusUpdates) => {
+it.each([false, true])("omits image uploads and preserves the legacy handoff schema and POST body (status updates: %s)", async (statusUpdates) => {
   const logger = nullLogger();
   const metrics = new Metrics();
   const fetch = vi.fn<typeof globalThis.fetch>(async (url) =>
@@ -25,27 +25,31 @@ it.each([false, true])("preserves the exact legacy prompt, schema and POST body 
   );
   const api = new ApiClient({ config: makeConfig(), logger, metrics, fetch });
   const captured: { prompt: Input; schema: string | undefined }[] = [];
+  const threadOptions: RuntimeThreadOptions[] = [];
   const runner = new TicketRunner({
     api, logger, metrics, workingDirectory: process.cwd(),
     runtimeFactory: () => ({
-      startThread: () => ({
-        async runStreamed(prompt, options) {
-          captured.push({ prompt, schema: JSON.stringify(options?.outputSchema) });
-          return {
-            events: (async function* (): AsyncGenerator<WorkerThreadEvent> {
-              yield { type: "thread.started", thread_id: "legacy-thread" };
-              yield { type: "item.completed", item: {
-                id: "handoff", type: "agent_message",
-                text: '{"outcome":"AI_DONE","context_summary":"Work recorded.","user_message":"Ready for review.","close_task":false}'
-              } };
-              yield { type: "turn.completed", usage: {
-                input_tokens: 10, cached_input_tokens: 2, cache_write_input_tokens: 0,
-                output_tokens: 4, reasoning_output_tokens: 1
-              } };
-            })()
-          };
-        }
-      })
+      startThread: (runtimeOptions) => {
+        threadOptions.push(runtimeOptions);
+        return {
+          async runStreamed(prompt, options) {
+            captured.push({ prompt, schema: JSON.stringify(options?.outputSchema) });
+            return {
+              events: (async function* (): AsyncGenerator<WorkerThreadEvent> {
+                yield { type: "thread.started", thread_id: "legacy-thread" };
+                yield { type: "item.completed", item: {
+                  id: "handoff", type: "agent_message",
+                  text: '{"outcome":"AI_DONE","context_summary":"Work recorded.","user_message":"Ready for review.","close_task":false}'
+                } };
+                yield { type: "turn.completed", usage: {
+                  input_tokens: 10, cached_input_tokens: 2, cache_write_input_tokens: 0,
+                  output_tokens: 4, reasoning_output_tokens: 1
+                } };
+              })()
+            };
+          }
+        };
+      }
     })
   });
   const ticket = ticketSchema.parse(makeTicket());
@@ -59,6 +63,8 @@ it.each([false, true])("preserves the exact legacy prompt, schema and POST body 
     vi.useRealTimers();
   }
 
+  expect(threadOptions).toHaveLength(1);
+  expect(threadOptions[0]).not.toHaveProperty("uploadImage");
   expect(captured).toEqual([{
     prompt: `# AI Worker ticket
 Ticket ID: T-1001

@@ -9,6 +9,7 @@ import { CGROUP_ENV, stopLeaseCgroup, validLeaseCgroup } from "../../conversatio
 import { LEASE_ENV } from "../../conversation-recovery.js";
 import type { Input } from "../../runtime-adapter.js";
 import type { TicketHistoryReader } from "../../helpers/ticket-history.js";
+import { startImageUploadMcp } from "../../image-upload-mcp.js";
 import type { LocalMcpServer } from "../../local-mcp.js";
 import { startSecurityWarningMcp, type SecurityWarningMcpServer } from "../../security-warning-mcp.js";
 import type { ReportSecurityWarning } from "../../security-warning.js";
@@ -86,6 +87,7 @@ export class AppServerCodex implements RuntimeLike {
   private warningServerPromise?: Promise<SecurityWarningMcpServer | undefined>;
   private historyServerPromise?: Promise<LocalMcpServer | undefined>;
   private statusServerPromise?: Promise<LocalMcpServer | undefined>;
+  private uploadServerPromise?: Promise<LocalMcpServer | undefined>;
 
   constructor(options: AppServerCodexOptions) {
     this.environment = options.environment;
@@ -113,7 +115,11 @@ export class AppServerCodex implements RuntimeLike {
     return await this.historyServerPromise !== undefined;
   }
 
-  async mcpServers(report?: ReportSecurityWarning, postStatusUpdate?: RuntimeThreadOptions["postStatusUpdate"]): Promise<Record<string, {
+  async mcpServers(
+    report?: ReportSecurityWarning,
+    postStatusUpdate?: RuntimeThreadOptions["postStatusUpdate"],
+    uploadImage?: RuntimeThreadOptions["uploadImage"]
+  ): Promise<Record<string, {
     url: string; http_headers: { Authorization: string }; enabled: boolean; required?: boolean;
   }>> {
     if (report) this.warningServerPromise ??= startSecurityWarningMcp(report).catch(() => {
@@ -124,9 +130,14 @@ export class AppServerCodex implements RuntimeLike {
       this.logger?.warn({ event: "status_update.action_unavailable" }, "Status update action unavailable; execution continues");
       return undefined;
     });
+    if (uploadImage) this.uploadServerPromise ??= startImageUploadMcp(uploadImage).catch(() => {
+      this.logger?.warn({ event: "image.upload_action_unavailable" }, "Image upload action unavailable; execution continues");
+      return undefined;
+    });
     const warning = await this.warningServerPromise;
     const history = await this.historyServerPromise;
     const status = await this.statusServerPromise;
+    const upload = await this.uploadServerPromise;
     return {
       ...(warning ? { tmatrix_security_warning: {
         url: warning.url, http_headers: warning.headers, enabled: true
@@ -136,6 +147,9 @@ export class AppServerCodex implements RuntimeLike {
       } } : {}),
       ...(status ? { tmatrix_status: {
         url: status.url, http_headers: status.headers, enabled: true
+      } } : {}),
+      ...(upload ? { tmatrix_image_upload: {
+        url: upload.url, http_headers: upload.headers, enabled: true
       } } : {})
     };
   }
@@ -190,6 +204,9 @@ export class AppServerCodex implements RuntimeLike {
       try { await (await this.statusServerPromise)?.close(); }
       catch { this.logger?.warn({ event: "status_update.action_shutdown_unconfirmed" }, "Status update action shutdown unconfirmed"); }
       delete this.statusServerPromise;
+      try { await (await this.uploadServerPromise)?.close(); }
+      catch { this.logger?.warn({ event: "image.upload_action_shutdown_unconfirmed" }, "Image upload action shutdown unconfirmed"); }
+      delete this.uploadServerPromise;
       const cgroup = this.environment[CGROUP_ENV];
       if (cgroup && !await stopLeaseCgroup(cgroup, this.environment[LEASE_ENV] ?? "")) {
         throw new Error("Runtime cgroup shutdown could not be confirmed");
@@ -432,7 +449,7 @@ class AppServerThread implements ThreadLike {
     signal?: AbortSignal
   ): Promise<string> {
     if (this.threadId) return this.threadId;
-    const mcpServers = await this.codex.mcpServers(this.options.reportSecurityWarning, this.options.postStatusUpdate);
+    const mcpServers = await this.codex.mcpServers(this.options.reportSecurityWarning, this.options.postStatusUpdate, this.options.uploadImage);
     const configuration = {
       model: this.options.model,
       serviceTier: this.options.serviceTier,

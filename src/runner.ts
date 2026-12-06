@@ -29,6 +29,7 @@ import {
 import type { Metrics } from "./metrics.js";
 import { ProgressReporter } from "./progress.js";
 import { StatusUpdateReporter } from "./status-updates.js";
+import { ImageUploader } from "./image-uploads.js";
 import { deliverResult } from "./result-delivery.js";
 import { prepareCodexInput } from "./adapters/codex/prepare-input.js";
 import { conversationReferenceSchema } from "./types.js";
@@ -294,6 +295,9 @@ export class TicketRunner {
     };
     const reporter = new ProgressReporter(reporterOptions);
     const statusUpdates = ticket.endpoints.status_update === undefined ? undefined : new StatusUpdateReporter(reporterOptions);
+    const imageUploads = ticket.endpoints.image_upload !== undefined && typeof this.api.uploadImage === "function"
+      ? new ImageUploader({ api: this.api, ticket, logger: log, ...(options.signal ? { signal: options.signal } : {}) })
+      : undefined;
     const flushReports = () => Promise.all([statusUpdates?.close(), reporter.flush()]);
     const turnSteering: TurnSteering = {
       mailbox: steering,
@@ -383,7 +387,7 @@ export class TicketRunner {
           const model = selected?.model?.(profile.model) ?? profile.model;
           let runtimeInput = pendingLocal === undefined
             ? turnInput
-            : localFollowUpPrompt(pendingLocal.message, !!statusUpdates, supportsRecheck);
+            : localFollowUpPrompt(pendingLocal.message, !!statusUpdates, supportsRecheck, !!imageUploads);
           if (!activeThread || switching) {
             if (switching) {
               await closeRuntime();
@@ -431,8 +435,11 @@ export class TicketRunner {
             const ticketHistory = runtime.prepareTicketHistory ? prepareTicketHistory(ticket, history) : undefined;
             const deferred = ticketHistory && await runtime.prepareTicketHistory?.(ticketHistory.read)
               ? ticketHistory.deferred : undefined;
-            const statusPrompt = statusUpdates ? STATUS_UPDATE_PROMPT : [];
-            const fullPrompt = buildPrompt(ticket, deferred?.history ?? history, statusPrompt, deferred?.instructions);
+            const toolPrompt = [
+              ...(statusUpdates ? STATUS_UPDATE_PROMPT : []),
+              ...(imageUploads ? IMAGE_UPLOAD_PROMPT : [])
+            ];
+            const fullPrompt = buildPrompt(ticket, deferred?.history ?? history, toolPrompt, deferred?.instructions);
             const requestedResumeId = runtime.resumeThread ? resumeId : undefined;
             const resumedRecheck = requestedResumeId && supportsRecheck ? ticket.recheck : undefined;
             const commentPrompt = requestedResumeId && !resumedRecheck ? buildCommentPrompt(ticket, history) : undefined;
@@ -440,11 +447,11 @@ export class TicketRunner {
               ? await conversationStore?.contextChanges(ticket, requestedResumeId, context) ?? {}
               : {};
             const updates = Object.keys(changes).length ? `# Updated task context\n${JSON.stringify(changes, null, 2)}\n\n` : "";
-            const recheckPrompt = resumedRecheck ? scheduledRecheckPrompt(resumedRecheck, updates, statusPrompt) : undefined;
+            const recheckPrompt = resumedRecheck ? scheduledRecheckPrompt(resumedRecheck, updates, toolPrompt) : undefined;
             runtimeInput = switching && handoff ? continueOnNewRuntime(fullPrompt, handoff, runtimeInput)
               : previousAttempt ? recoverInterruptedRuntime(recheckPrompt ? `${fullPrompt}\n\n${recheckPrompt}` : fullPrompt)
                 : recheckPrompt ?? (commentPrompt === undefined
-                  ? fullPrompt : resumedCommentPrompt(updates, commentPrompt, !!statusUpdates, supportsRecheck));
+                  ? fullPrompt : resumedCommentPrompt(updates, commentPrompt, !!statusUpdates, supportsRecheck, !!imageUploads));
             // Tell the runtime, and through its reply the person, why the task moved providers.
             if (providerChanged) {
               runtimeInput = `${providerChangeNote(previousRuntime, selectedId, selected?.label)}\n\n${runtimeInput}`;
@@ -468,6 +475,7 @@ export class TicketRunner {
             const threadOptions = runtimeThreadOptions(runtimeProfile, workingDirectory, workerTitle(ticket));
             if (warning) threadOptions.reportSecurityWarning = warning.report;
             if (statusUpdates) threadOptions.postStatusUpdate = (text, replyTo) => statusUpdates.post(text, "tool", replyTo);
+            if (imageUploads) threadOptions.uploadImage = (path) => imageUploads.upload(path);
             if (!switching && !previousAttempt && releaseConversation?.recovered) threadOptions.rebuildOnResumeRejection = true;
             if (previousAttempt && !runtime.resumeThread) throw unverifiedRuntimeRecovery();
             if (resumeId && !runtime.resumeThread && !providerChanged) {
@@ -737,6 +745,7 @@ export class TicketRunner {
 
       return { status: result.status, ...(threadId ? { threadId } : {}) };
     } finally {
+      imageUploads?.close();
       await statusUpdates?.close();
       // Keep the local lease if teardown is unverified: another ticket must
       // not append turns while the prior runtime may still be executing.
@@ -1031,7 +1040,13 @@ const STATUS_UPDATE_PROMPT = [
   ""
 ];
 
-function buildPrompt(ticket: Ticket, history: unknown, statusPrompt: readonly string[], instructions = ticket.instructions): string {
+const IMAGE_UPLOAD_PROMPT = [
+  "## Image uploads",
+  'Call `upload_image` with an absolute path to upload a local or generated PNG, JPEG, GIF, or WebP image up to 10 MB to this ticket source. Embed the returned `url` in your reply as `![Useful alt text](url)`. Never read local TMatrix credentials or call the upload endpoint directly.',
+  ""
+];
+
+function buildPrompt(ticket: Ticket, history: unknown, toolPrompt: readonly string[], instructions = ticket.instructions): string {
   const serializedHistory = serializePromptHistory(ticket.instructions, history);
   const ticketContext = Object.fromEntries(
     Object.entries(ticket).filter(([key]) => !["ticket_id", "worker_id", "instructions", "endpoints", "supports_recheck"].includes(key))
@@ -1053,7 +1068,7 @@ function buildPrompt(ticket: Ticket, history: unknown, statusPrompt: readonly st
     "## Durable ticket history",
     serializedHistory,
     "",
-    ...statusPrompt,
+    ...toolPrompt,
     "Return the required structured handoff. Use outcome AI_DONE when the work is ready for user review, or AI_NEEDS_FEEDBACK when a specific human answer is required. Any inherited_context in durable history is branch-specific prior-session evidence; the current ticket and latest human revision override it, and important claims should be verified against the workspace. context_summary is private rolling operational memory attached to the same comment as user_message: record completed work, artifacts, decisions, verification, blockers, and next steps for a fresh worker; keep it as short as useful and normally under 8000 characters, and never include secrets or hidden chain-of-thought. Keep user_message concise and human-facing, and do not duplicate the context summary in it.",
     CLOSE_TASK_INSTRUCTION,
     ...(ticket.supports_recheck === true ? [RECHECK_INSTRUCTION] : []),
@@ -1096,7 +1111,7 @@ export function providerChangeNote(from: Provider, to: Provider, label: string |
 }
 
 /** Frames a new comment on a resumed conversation so the runtime treats earlier turns as this task's context. */
-export function resumedCommentPrompt(updates: string, comment: string, statusUpdates = false, supportsRecheck = false): string {
+export function resumedCommentPrompt(updates: string, comment: string, statusUpdates = false, supportsRecheck = false, imageUploads = false): string {
   return [
     "# New human comment on this task",
     "This continues the same conversation for this task. The earlier turns in this conversation (the ticket, its durable history and AI comments, and your previous handoffs) are this task's context: use them, and do not treat this as a new or unrelated request.",
@@ -1104,6 +1119,7 @@ export function resumedCommentPrompt(updates: string, comment: string, statusUpd
     updates + comment,
     "",
     ...(statusUpdates ? STATUS_UPDATE_PROMPT : []),
+    ...(imageUploads ? IMAGE_UPLOAD_PROMPT : []),
     "Return the required structured handoff for this comment.",
     CLOSE_TASK_INSTRUCTION,
     ...(supportsRecheck ? [RECHECK_INSTRUCTION] : []),
@@ -1112,13 +1128,13 @@ export function resumedCommentPrompt(updates: string, comment: string, statusUpd
   ].join("\n");
 }
 
-function scheduledRecheckPrompt(recheck: NonNullable<Ticket["recheck"]>, updates: string, statusPrompt: readonly string[]): string {
+function scheduledRecheckPrompt(recheck: NonNullable<Ticket["recheck"]>, updates: string, toolPrompt: readonly string[]): string {
   return [
     `# Scheduled recheck (attempt ${recheck.attempt} of ${recheck.max_attempts})`,
     "This is the automatic recheck you scheduled earlier in this conversation. No new human input arrived. Check what you were waiting for, continue the work, then return the required structured handoff.",
     "",
     ...(updates ? [updates.trimEnd(), ""] : []),
-    ...statusPrompt,
+    ...toolPrompt,
     CLOSE_TASK_INSTRUCTION,
     RECHECK_INSTRUCTION,
     "",
@@ -1318,12 +1334,13 @@ function localSteeringPrompt(message: string, statusUpdates: boolean, supportsRe
   return `The user sent this local TMatrix message. Continue the same conversation and preserve the current task revision.${statusHint} A local check-in must never replace the complete final task handoff. Return the required structured handoff.${recheckHint}\n\n${message}`;
 }
 
-function localFollowUpPrompt(message: string, statusUpdates: boolean, supportsRecheck: boolean): string {
+function localFollowUpPrompt(message: string, statusUpdates: boolean, supportsRecheck: boolean, imageUploads: boolean): string {
   return [
     "The user sent this local TMatrix message after you completed the task handoff. The previous structured handoff has not been posted to Tzu Do yet. Tzu Do receives only one final user_message.",
     'For a check-in or question such as "hey" or "status?" that does not change the task handoff, set preserve_previous_handoff to true and put your brief local reply in user_message. TMatrix shows that reply locally and delivers the earlier completed task handoff unchanged to Tzu Do.',
     "Set preserve_previous_handoff to false only when performing extra task work or changing the Tzu Do reply. Return a complete replacement handoff that carries forward all still-valid results, PR and commit links, screenshots, and questions from the earlier task handoff.",
     ...(statusUpdates ? ["While doing extra task work, you can use `post_status_update` for meaningful progress."] : []),
+    ...(imageUploads ? ["", ...IMAGE_UPLOAD_PROMPT] : []),
     ...(supportsRecheck ? [RECHECK_INSTRUCTION] : []),
     "",
     message
