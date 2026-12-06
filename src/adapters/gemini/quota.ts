@@ -196,7 +196,7 @@ export async function readGeminiQuota(
   };
   const readPlan = () => read("usage", result => {
     const plan = planDisplay(result);
-    if (plan.plan_remaining_percent !== null || plan.reset_windows || plan.plan_windows) return plan;
+    if (plan.plan_remaining_percent !== null || plan.reset_windows || plan.plan_windows) return result;
   });
   const readBalance = () => read("credits", result => {
     const credits = readCredits(result);
@@ -221,5 +221,5 @@ export async function readGeminiQuota(
   if (plan.reason && !credits.reason) plan = await retry("usage", plan.reason, readPlan);
   else if (credits.reason && !plan.reason) credits = await retry("credits", credits.reason, readBalance);
   signal?.throwIfAborted();
-  return { plan: "unknown", display: { ...(plan.value ?? planDisplay()), credits: credits.value ?? readCredits() } };
+  return { plan: "unknown", display: { ...planDisplay(plan.value), credits: credits.value ?? readCredits() } };
 }
