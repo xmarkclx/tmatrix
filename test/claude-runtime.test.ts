@@ -63,6 +63,8 @@ async function callTool(server, name, toolArguments) {
 }
 const status = servers["tmatrix-status"];
 const upload = servers["tmatrix-upload"];
+const tasks = servers["tmatrix-tasks"];
+const permission = servers["tmatrix-permission"];
 appendFileSync("calls", JSON.stringify({
   session, resume, name: args.find(arg => arg.startsWith("--name=")),
   model: flag("--model"), effort: flag("--effort"),
@@ -70,7 +72,9 @@ appendFileSync("calls", JSON.stringify({
   nested: process.env.CLAUDECODE ?? null, queueKey: process.env.API_KEY ?? null,
   autoUpdater: process.env.DISABLE_AUTOUPDATER, content: input.message.content,
   ...(status ? { statusMcp: await callTool(status, "post_status_update", { text: input.message.content }) } : {}),
-  ...(upload ? { uploadMcp: await callTool(upload, "upload_image", { path: input.message.content }) } : {})
+  ...(upload ? { uploadMcp: await callTool(upload, "upload_image", { path: input.message.content }) } : {}),
+  ...(tasks ? { taskMcp: await callTool(tasks, "edit_task", { type: "add_comment", target: "RENEW-39", text: input.message.content }) } : {}),
+  ...(permission ? { permissionMcp: await callTool(permission, "request_permission", { message: input.message.content, edits: 30 }) } : {})
 }) + "\n");
 if (resume && !existsSync(session)) {
   output({ type: "result", subtype: "error_during_execution", is_error: true,
@@ -272,6 +276,38 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
     } finally {
       await runtime.close();
     }
+  });
+
+  it("passes working task edit and permission tools to Claude, reuses both servers across turns and closes them", async () => {
+    const { runtime, options, calls } = await fixture();
+    const applied = { status: "applied", task_id: "task-39", task_label: "RENEW-39", edits_used: 1, edits_free_limit: 20 } as const;
+    const editTask = vi.fn<NonNullable<RuntimeThreadOptions["editTask"]>>().mockResolvedValue(applied);
+    const requestPermission = vi.fn<NonNullable<RuntimeThreadOptions["requestPermission"]>>().mockResolvedValue({ status: "approved" });
+    const serverSchema = z.object({ url: z.url() });
+    let urls: { taskMcp: { url: string }; permissionMcp: { url: string } };
+    try {
+      const thread = runtime.startThread({ ...options, editTask, requestPermission });
+      await run(thread, "First note.");
+      await run(thread, "Second note.");
+      const invocations = await calls();
+      urls = z.object({ taskMcp: serverSchema, permissionMcp: serverSchema }).parse(invocations[0]);
+      const mcpReceipt = (url: string, result: unknown) => ({ type: "http", url, response: { jsonrpc: "2.0", id: 1,
+        result: { content: [{ type: "text", text: JSON.stringify(result) }], isError: false } } });
+      const taskMcp = mcpReceipt(urls.taskMcp.url, applied);
+      const permissionMcp = mcpReceipt(urls.permissionMcp.url, { status: "approved" });
+      expect(invocations).toMatchObject([{ resume: false, taskMcp, permissionMcp }, { resume: true, taskMcp, permissionMcp }]);
+      expect(invocations[0]).not.toHaveProperty("statusMcp");
+      expect(invocations[0]).not.toHaveProperty("uploadMcp");
+      expect(editTask.mock.calls).toEqual([
+        [{ type: "add_comment", target: "RENEW-39", text: "First note." }],
+        [{ type: "add_comment", target: "RENEW-39", text: "Second note." }]
+      ]);
+      expect(requestPermission.mock.calls).toEqual([[{ message: "First note.", edits: 30 }], [{ message: "Second note.", edits: 30 }]]);
+    } finally {
+      await runtime.close();
+    }
+    await expect(fetch(urls.taskMcp.url)).rejects.toThrow();
+    await expect(fetch(urls.permissionMcp.url)).rejects.toThrow();
   });
 
   it("passes working status and upload tools to Claude and reuses both servers across turns", async () => {

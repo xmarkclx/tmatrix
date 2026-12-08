@@ -13,7 +13,9 @@ terminal/service code is in `cmd/` and `internal/`.
 - Keep the terminal separate from transport and runtime logic. Keep helpers
   small and dependencies explicit; do not reorganize unrelated code.
 - Every runtime integration must expose `post_status_update` through
-  `options.postStatusUpdate` and `upload_image` through `options.uploadImage`.
+  `options.postStatusUpdate`, `upload_image` through `options.uploadImage`,
+  `edit_task` through `options.editTask`, and `request_permission` through
+  `options.requestPermission`.
 - `npm ci` installs this project's pinned engine dependencies. Run `npm run check`
   for TypeScript checks and tests; run `go test -race ./...` and `go vet ./...`
   for Go changes. Rebuild `bin/tmatrix` with `go build -o bin/tmatrix ./cmd/tmatrix`.

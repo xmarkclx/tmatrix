@@ -18,7 +18,10 @@ export async function startLocalMcp<Query>(options: {
   argumentsSchema: z.ZodType<Query>;
   call: (query: Query) => unknown | Promise<unknown>;
   errors: { unavailable: string; shutdown: string; arguments: string };
+  /** Largest accepted request body. Defaults to 8,192 bytes. */
+  maxBodyBytes?: number;
 }): Promise<LocalMcpServer> {
+  const maxBodyBytes = options.maxBodyBytes ?? 8_192;
   const callSchema = z.object({ name: z.literal(options.tool.name), arguments: options.argumentsSchema });
   const authorization = `Bearer ${randomBytes(32).toString("hex")}`;
   let host = "";
@@ -58,7 +61,7 @@ export async function startLocalMcp<Query>(options: {
       for await (const chunk of request) {
         const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         bytes += buffer.length;
-        if (bytes > 8_192) { response.writeHead(413).end(); return; }
+        if (bytes > maxBodyBytes) { response.writeHead(413).end(); return; }
         chunks.push(buffer);
       }
       const parsed = requestSchema.safeParse(JSON.parse(Buffer.concat(chunks).toString("utf8")));

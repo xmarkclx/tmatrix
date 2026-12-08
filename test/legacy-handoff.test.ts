@@ -65,6 +65,8 @@ it.each([false, true])("omits image uploads and preserves the legacy handoff sch
 
   expect(threadOptions).toHaveLength(1);
   expect(threadOptions[0]).not.toHaveProperty("uploadImage");
+  expect(threadOptions[0]).not.toHaveProperty("editTask");
+  expect(threadOptions[0]).not.toHaveProperty("requestPermission");
   expect(captured).toEqual([{
     prompt: `# AI Worker ticket
 Ticket ID: T-1001

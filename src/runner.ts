@@ -30,6 +30,8 @@ import type { Metrics } from "./metrics.js";
 import { ProgressReporter } from "./progress.js";
 import { StatusUpdateReporter } from "./status-updates.js";
 import { ImageUploader } from "./image-uploads.js";
+import { TaskEditor } from "./task-edits.js";
+import { PermissionRequester } from "./permission-requests.js";
 import { deliverResult } from "./result-delivery.js";
 import { prepareCodexInput } from "./adapters/codex/prepare-input.js";
 import { conversationReferenceSchema } from "./types.js";
@@ -298,6 +300,17 @@ export class TicketRunner {
     const imageUploads = ticket.endpoints.image_upload !== undefined && typeof this.api.uploadImage === "function"
       ? new ImageUploader({ api: this.api, ticket, logger: log, ...(options.signal ? { signal: options.signal } : {}) })
       : undefined;
+    const taskEdits = ticket.endpoints.task_action !== undefined && typeof this.api.applyTaskAction === "function"
+      ? new TaskEditor(reporterOptions)
+      : undefined;
+    const permissions = ticket.endpoints.permission_request !== undefined && ticket.endpoints.permission_status !== undefined &&
+      typeof this.api.requestPermission === "function" && typeof this.api.permissionStatus === "function"
+      ? new PermissionRequester(reporterOptions)
+      : undefined;
+    const taskToolPrompt = [
+      ...(taskEdits ? TASK_EDIT_PROMPT : []),
+      ...(permissions ? PERMISSION_PROMPT : [])
+    ];
     const flushReports = () => Promise.all([statusUpdates?.close(), reporter.flush()]);
     const turnSteering: TurnSteering = {
       mailbox: steering,
@@ -306,6 +319,8 @@ export class TicketRunner {
         processedInputRevision = event.input_revision;
         reporter.setInputRevision(processedInputRevision);
         statusUpdates?.setInputRevision(processedInputRevision);
+        taskEdits?.setInputRevision(processedInputRevision);
+        permissions?.setInputRevision(processedInputRevision);
         reporter.enqueue("steering.applied", {
           input_revision: processedInputRevision,
           ...(event.trigger_comment_id !== undefined ? { trigger_comment_id: event.trigger_comment_id } : {})
@@ -387,7 +402,7 @@ export class TicketRunner {
           const model = selected?.model?.(profile.model) ?? profile.model;
           let runtimeInput = pendingLocal === undefined
             ? turnInput
-            : localFollowUpPrompt(pendingLocal.message, !!statusUpdates, supportsRecheck, !!imageUploads);
+            : localFollowUpPrompt(pendingLocal.message, !!statusUpdates, supportsRecheck, !!imageUploads, taskToolPrompt);
           if (!activeThread || switching) {
             if (switching) {
               await closeRuntime();
@@ -437,7 +452,8 @@ export class TicketRunner {
               ? ticketHistory.deferred : undefined;
             const toolPrompt = [
               ...(statusUpdates ? STATUS_UPDATE_PROMPT : []),
-              ...(imageUploads ? IMAGE_UPLOAD_PROMPT : [])
+              ...(imageUploads ? IMAGE_UPLOAD_PROMPT : []),
+              ...taskToolPrompt
             ];
             const fullPrompt = buildPrompt(ticket, deferred?.history ?? history, toolPrompt, deferred?.instructions);
             const requestedResumeId = runtime.resumeThread ? resumeId : undefined;
@@ -451,7 +467,7 @@ export class TicketRunner {
             runtimeInput = switching && handoff ? continueOnNewRuntime(fullPrompt, handoff, runtimeInput)
               : previousAttempt ? recoverInterruptedRuntime(recheckPrompt ? `${fullPrompt}\n\n${recheckPrompt}` : fullPrompt)
                 : recheckPrompt ?? (commentPrompt === undefined
-                  ? fullPrompt : resumedCommentPrompt(updates, commentPrompt, !!statusUpdates, supportsRecheck, !!imageUploads));
+                  ? fullPrompt : resumedCommentPrompt(updates, commentPrompt, !!statusUpdates, supportsRecheck, !!imageUploads, taskToolPrompt));
             // Tell the runtime, and through its reply the person, why the task moved providers.
             if (providerChanged) {
               runtimeInput = `${providerChangeNote(previousRuntime, selectedId, selected?.label)}\n\n${runtimeInput}`;
@@ -476,6 +492,8 @@ export class TicketRunner {
             if (warning) threadOptions.reportSecurityWarning = warning.report;
             if (statusUpdates) threadOptions.postStatusUpdate = (text, replyTo) => statusUpdates.post(text, "tool", replyTo);
             if (imageUploads) threadOptions.uploadImage = (path) => imageUploads.upload(path);
+            if (taskEdits) threadOptions.editTask = (action) => taskEdits.edit(action);
+            if (permissions) threadOptions.requestPermission = (request) => permissions.request(request);
             if (!switching && !previousAttempt && releaseConversation?.recovered) threadOptions.rebuildOnResumeRejection = true;
             if (previousAttempt && !runtime.resumeThread) throw unverifiedRuntimeRecovery();
             if (resumeId && !runtime.resumeThread && !providerChanged) {
@@ -746,6 +764,8 @@ export class TicketRunner {
       return { status: result.status, ...(threadId ? { threadId } : {}) };
     } finally {
       imageUploads?.close();
+      taskEdits?.close();
+      permissions?.close();
       await statusUpdates?.close();
       // Keep the local lease if teardown is unverified: another ticket must
       // not append turns while the prior runtime may still be executing.
@@ -1046,6 +1066,18 @@ const IMAGE_UPLOAD_PROMPT = [
   ""
 ];
 
+const TASK_EDIT_PROMPT = [
+  "## Editing other tasks",
+  "Call `edit_task` to change or create another task in this workspace: append to or replace a description, add a comment, set title/status/priority/tags, or create a task. Target a task by its canonical ID or display label (for example RENEW-39). Every edit is logged, shown to the person, and reversible. A comment is a silent note for the person; put instructions for a task's future AI runs in its description. The first 20 edits in a run need no permission. Deleting and moving tasks is not available. Never read local TMatrix credentials or call the Tzu Do API directly. List every task you edited or created in your final handoff.",
+  ""
+];
+
+const PERMISSION_PROMPT = [
+  "## Asking permission",
+  "Starting, queueing or stopping AI runs on other tasks (`queue_ai`, `cancel_ai`) and more than 20 edits in a run need the person's permission. Call `request_permission` ONCE for the whole batch, with `edits` set to how many edits you need beyond the 20 free ones (creating a task counts as an edit), `ai_runs` set to how many runs you will start or stop, and a short `message` saying what you will do and why. Do not ask per task. The call waits up to 10 minutes. If it returns `timeout` or `rejected`, finish the rest of the work without those actions and ask in your final handoff.",
+  ""
+];
+
 function buildPrompt(ticket: Ticket, history: unknown, toolPrompt: readonly string[], instructions = ticket.instructions): string {
   const serializedHistory = serializePromptHistory(ticket.instructions, history);
   const ticketContext = Object.fromEntries(
@@ -1111,7 +1143,10 @@ export function providerChangeNote(from: Provider, to: Provider, label: string |
 }
 
 /** Frames a new comment on a resumed conversation so the runtime treats earlier turns as this task's context. */
-export function resumedCommentPrompt(updates: string, comment: string, statusUpdates = false, supportsRecheck = false, imageUploads = false): string {
+export function resumedCommentPrompt(
+  updates: string, comment: string, statusUpdates = false, supportsRecheck = false, imageUploads = false,
+  taskToolPrompt: readonly string[] = []
+): string {
   return [
     "# New human comment on this task",
     "This continues the same conversation for this task. The earlier turns in this conversation (the ticket, its durable history and AI comments, and your previous handoffs) are this task's context: use them, and do not treat this as a new or unrelated request.",
@@ -1120,6 +1155,7 @@ export function resumedCommentPrompt(updates: string, comment: string, statusUpd
     "",
     ...(statusUpdates ? STATUS_UPDATE_PROMPT : []),
     ...(imageUploads ? IMAGE_UPLOAD_PROMPT : []),
+    ...taskToolPrompt,
     "Return the required structured handoff for this comment.",
     CLOSE_TASK_INSTRUCTION,
     ...(supportsRecheck ? [RECHECK_INSTRUCTION] : []),
@@ -1334,13 +1370,16 @@ function localSteeringPrompt(message: string, statusUpdates: boolean, supportsRe
   return `The user sent this local TMatrix message. Continue the same conversation and preserve the current task revision.${statusHint} A local check-in must never replace the complete final task handoff. Return the required structured handoff.${recheckHint}\n\n${message}`;
 }
 
-function localFollowUpPrompt(message: string, statusUpdates: boolean, supportsRecheck: boolean, imageUploads: boolean): string {
+function localFollowUpPrompt(
+  message: string, statusUpdates: boolean, supportsRecheck: boolean, imageUploads: boolean, taskToolPrompt: readonly string[]
+): string {
+  const toolPrompt = [...(imageUploads ? IMAGE_UPLOAD_PROMPT : []), ...taskToolPrompt];
   return [
     "The user sent this local TMatrix message after you completed the task handoff. The previous structured handoff has not been posted to Tzu Do yet. Tzu Do receives only one final user_message.",
     'For a check-in or question such as "hey" or "status?" that does not change the task handoff, set preserve_previous_handoff to true and put your brief local reply in user_message. TMatrix shows that reply locally and delivers the earlier completed task handoff unchanged to Tzu Do.',
     "Set preserve_previous_handoff to false only when performing extra task work or changing the Tzu Do reply. Return a complete replacement handoff that carries forward all still-valid results, PR and commit links, screenshots, and questions from the earlier task handoff.",
     ...(statusUpdates ? ["While doing extra task work, you can use `post_status_update` for meaningful progress."] : []),
-    ...(imageUploads ? ["", ...IMAGE_UPLOAD_PROMPT] : []),
+    ...(toolPrompt.length ? ["", ...toolPrompt] : []),
     ...(supportsRecheck ? [RECHECK_INSTRUCTION] : []),
     "",
     message
