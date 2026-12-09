@@ -8,10 +8,12 @@ import { LEASE_ENV } from "../../conversation-recovery.js";
 import { WorkerError } from "../../errors.js";
 import { startImageUploadMcp } from "../../image-upload-mcp.js";
 import type { LocalMcpServer } from "../../local-mcp.js";
+import { startPermissionRequestMcp } from "../../permission-request-mcp.js";
 import type {
   AdapterContext, Input, RuntimeCreator, RuntimeThreadOptions, ThreadLike, WorkerThreadEvent
 } from "../../runtime-adapter.js";
 import { startStatusUpdateMcp } from "../../status-update-mcp.js";
+import { startTaskEditMcp } from "../../task-edit-mcp.js";
 import { confirmLeaseStopped, RuntimeProcess } from "../process.js";
 import { createGeminiActivity } from "./activity.js";
 
@@ -55,6 +57,8 @@ export function createGeminiRuntime(
   let closePromise: Promise<void> | undefined;
   let statusServerPromise: Promise<LocalMcpServer | undefined> | undefined;
   let uploadServerPromise: Promise<LocalMcpServer | undefined> | undefined;
+  let taskServerPromise: Promise<LocalMcpServer | undefined> | undefined;
+  let permissionServerPromise: Promise<LocalMcpServer | undefined> | undefined;
 
   async function close(): Promise<void> {
     try {
@@ -64,6 +68,10 @@ export function createGeminiRuntime(
       catch { context.logger.warn({ event: "status_update.action_shutdown_unconfirmed" }, "Status update action shutdown unconfirmed"); }
       try { await (await uploadServerPromise)?.close(); }
       catch { context.logger.warn({ event: "image.upload_action_shutdown_unconfirmed" }, "Image upload action shutdown unconfirmed"); }
+      try { await (await taskServerPromise)?.close(); }
+      catch { context.logger.warn({ event: "task_edit.action_shutdown_unconfirmed" }, "Task edit action shutdown unconfirmed"); }
+      try { await (await permissionServerPromise)?.close(); }
+      catch { context.logger.warn({ event: "permission.action_shutdown_unconfirmed" }, "Permission request action shutdown unconfirmed"); }
       await confirmLeaseStopped(environment[CGROUP_ENV], environment[LEASE_ENV] ?? "", runtimeName);
     }
   }
@@ -129,9 +137,22 @@ export function createGeminiRuntime(
           context.logger.warn({ event: "image.upload_action_unavailable" }, "Image upload action unavailable; execution continues");
           return undefined;
         });
-        const [statusServer, uploadServer] = await Promise.all([statusServerPromise, uploadServerPromise]);
-        if (statusServer || uploadServer) {
-          directory = await prepareMcpDirectory({ statusServer, uploadServer, directory }).catch(() => {
+        if (options.editTask) taskServerPromise ??= startTaskEditMcp(options.editTask).catch(() => {
+          context.logger.warn({ event: "task_edit.action_unavailable" }, "Task edit action unavailable; execution continues");
+          return undefined;
+        });
+        if (options.requestPermission) permissionServerPromise ??= startPermissionRequestMcp(options.requestPermission).catch(() => {
+          context.logger.warn({ event: "permission.action_unavailable" }, "Permission request action unavailable; execution continues");
+          return undefined;
+        });
+        const servers = {
+          "tmatrix-status": await statusServerPromise,
+          "tmatrix-upload": await uploadServerPromise,
+          "tmatrix-tasks": await taskServerPromise,
+          "tmatrix-permission": await permissionServerPromise
+        };
+        if (Object.values(servers).some(Boolean)) {
+          directory = await prepareMcpDirectory(servers, directory).catch(() => {
             context.logger.warn({ event: "gemini.mcp_config_unavailable" }, "Antigravity CLI MCP config unavailable; execution continues");
             return directory;
           });
@@ -288,26 +309,21 @@ function argumentsFor(
   ];
 }
 
-async function prepareMcpDirectory(options: {
-  statusServer: LocalMcpServer | undefined;
-  uploadServer: LocalMcpServer | undefined;
-  directory: string | undefined;
-}): Promise<string> {
-  const { statusServer, uploadServer } = options;
-  const directory = options.directory ?? await mkdtemp(join(tmpdir(), "tmatrix-agy-mcp-"));
+async function prepareMcpDirectory(
+  servers: Record<string, LocalMcpServer | undefined>, existing: string | undefined
+): Promise<string> {
+  const directory = existing ?? await mkdtemp(join(tmpdir(), "tmatrix-agy-mcp-"));
   const configDirectory = join(directory, ".agents");
   try {
     // agy discovers workspace MCP configs in directories passed with --add-dir.
     await mkdir(configDirectory);
     await writeFile(join(configDirectory, "mcp_config.json"), JSON.stringify({
-      mcpServers: {
-        ...(statusServer ? { "tmatrix-status": { serverUrl: statusServer.url, headers: statusServer.headers } } : {}),
-        ...(uploadServer ? { "tmatrix-upload": { serverUrl: uploadServer.url, headers: uploadServer.headers } } : {})
-      }
+      mcpServers: Object.fromEntries(Object.entries(servers).flatMap(([name, server]) =>
+        server ? [[name, { serverUrl: server.url, headers: server.headers }]] : []))
     }), { mode: 0o600 });
     return directory;
   } catch (error) {
-    await rm(options.directory ? configDirectory : directory, { recursive: true, force: true });
+    await rm(existing ? configDirectory : directory, { recursive: true, force: true });
     throw error;
   }
 }

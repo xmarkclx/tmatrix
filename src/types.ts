@@ -62,6 +62,9 @@ export const ticketEndpointsSchema = z.object({
   progress: z.string().min(1),
   status_update: z.string().min(1).optional(),
   image_upload: z.string().min(1).optional(),
+  task_action: z.string().min(1).optional(),
+  permission_request: z.string().min(1).optional(),
+  permission_status: z.string().min(1).optional(),
   history: z.string().min(1),
   result: z.string().min(1)
 });
@@ -155,6 +158,58 @@ export interface StatusUpdate {
   /** The person's comment this update answers; omitted for progress notes. */
   reply_to_comment_id?: string;
 }
+
+export const TASK_ACTION_TEXT_LIMIT = 20_000;
+export const TASK_ACTION_TITLE_LIMIT = 500;
+export const TASK_ACTION_TYPES = [
+  "append_description", "replace_description", "add_comment", "update_fields", "create_task", "queue_ai", "cancel_ai"
+] as const;
+const taskReference = z.string().min(1).max(200);
+
+/** What the agent may send to `edit_task`; TMatrix adds the idempotency `id`. */
+export const taskActionInputSchema = z.object({
+  type: z.enum(TASK_ACTION_TYPES),
+  target: taskReference.optional(),
+  text: z.string().max(TASK_ACTION_TEXT_LIMIT).optional(),
+  title: z.string().min(1).max(TASK_ACTION_TITLE_LIMIT).optional(),
+  project: taskReference.optional(),
+  parent: taskReference.optional(),
+  status: taskReference.optional(),
+  priority: taskReference.optional(),
+  tags: z.array(taskReference).max(50).optional()
+}).strict();
+export type TaskActionInput = z.infer<typeof taskActionInputSchema>;
+export type TaskAction = TaskActionInput & { id: string };
+
+export const taskActionResponseSchema = z.discriminatedUnion("status", [
+  z.object({
+    status: z.literal("applied"), task_id: z.string(), task_label: z.string().nullable(),
+    edits_used: z.number(), edits_free_limit: z.number()
+  }),
+  z.object({ status: z.literal("permission_required"), reason: z.enum(["edit_limit", "ai_run"]), message: z.string() }),
+  z.object({ status: z.literal("blocked"), reason: z.string(), message: z.string() })
+]);
+export type TaskActionResponse = z.infer<typeof taskActionResponseSchema>;
+
+export const PERMISSION_MESSAGE_LIMIT = 1_000;
+export const PERMISSION_EDITS_LIMIT = 1_000;
+export const PERMISSION_AI_RUNS_LIMIT = 500;
+
+/** One batch permission request; TMatrix adds the idempotency `id`. */
+export const permissionRequestInputSchema = z.object({
+  message: z.string().min(1).max(PERMISSION_MESSAGE_LIMIT),
+  edits: z.number().int().min(1).max(PERMISSION_EDITS_LIMIT).optional(),
+  ai_runs: z.number().int().min(1).max(PERMISSION_AI_RUNS_LIMIT).optional()
+}).strict();
+export type PermissionRequestInput = z.infer<typeof permissionRequestInputSchema>;
+export type PermissionRequest = PermissionRequestInput & { id: string };
+
+export const permissionRequestResponseSchema = z.object({
+  request_id: z.string().min(1), status: z.enum(["pending", "approved", "rejected"])
+});
+export type PermissionRequestResponse = z.infer<typeof permissionRequestResponseSchema>;
+export const permissionStatusResponseSchema = z.object({ status: z.enum(["pending", "approved", "rejected", "expired"]) });
+export type PermissionStatus = z.infer<typeof permissionStatusResponseSchema>["status"];
 
 export interface UsageSummary {
   input_tokens: number;

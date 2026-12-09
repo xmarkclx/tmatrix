@@ -7,6 +7,7 @@ import { ConversationStore } from "../src/conversation-store.js";
 import { RunCancellationError } from "../src/errors.js";
 import { nullLogger } from "../src/logger.js";
 import { Metrics } from "../src/metrics.js";
+import type { RuntimeThreadOptions } from "../src/runtime-adapter.js";
 import { TicketRunner, type CodexLike, type WorkerThreadEvent, resumedCommentPrompt } from "../src/runner.js";
 import { ticketSchema, type Ticket, type TicketResult } from "../src/types.js";
 import { deferred, makeTicket, statusUpdateBinding } from "./helpers.js";
@@ -163,6 +164,32 @@ describe("conversation continuity across worker tickets", () => {
     ].join("\n"));
     expect(prompt).toContain("Keep user_message concise: explain what changed and why");
     expect(run.results[0]).toMatchObject({ status: "completed", outcome: "AI_DONE", conversation });
+  });
+
+  it.each([true, false])("resumes a scheduled recheck with task edits and permission requests enabled: %s", async (enabled) => {
+    const store = (await stores())();
+    const conversation = store.reference("scheduled-thread");
+    const run = harness(store, { supportsRecheck: true, history: { conversation } });
+    Object.assign(run.api, { applyTaskAction: vi.fn(), requestPermission: vi.fn(), permissionStatus: vi.fn() });
+    const base = ticket("scheduled");
+    const actions = "POST https://tasks.example.test/api/v1/ai/tickets/scheduled";
+    const wake = ticketSchema.parse({
+      ...base, task_id: "42", conversation, supports_recheck: true,
+      recheck: { attempt: 2, max_attempts: 6, scheduled_at: null },
+      endpoints: { ...base.endpoints, ...(enabled ? {
+        task_action: `${actions}/task-actions`, permission_request: `${actions}/permission-requests`,
+        permission_status: `${actions}/permission-requests/status`
+      } : {}) }
+    });
+
+    await run.runner.run(wake, { runId: "scheduled", recovered: false });
+
+    const prompt = String(run.prompts[0]);
+    expect(prompt.split("\n")[0]).toBe("# Scheduled recheck (attempt 2 of 6)");
+    expect(prompt.includes("## Editing other tasks\nCall `edit_task` to change or create another task in this workspace")).toBe(enabled);
+    expect(prompt.includes("## Asking permission\nStarting, queueing or stopping AI runs on other tasks (`queue_ai`, `cancel_ai`)")).toBe(enabled);
+    expect(typeof (run.threadSettings[0] as RuntimeThreadOptions).editTask).toBe(enabled ? "function" : "undefined");
+    expect(typeof (run.threadSettings[0] as RuntimeThreadOptions).requestPermission).toBe(enabled ? "function" : "undefined");
   });
 
   it("starts a scheduled recheck from full ticket instructions and history without a resumable thread", async () => {

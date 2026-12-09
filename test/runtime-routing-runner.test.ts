@@ -72,7 +72,9 @@ async function fixture() {
     contextSummary?: string;
     activity?: Extract<WorkerThreadEvent, { type: "local.activity" }>[];
     uploadImagePath?: string;
+    useTools?: (runtimeOptions: RuntimeThreadOptions) => Promise<void>;
   } = {}): RuntimeSelection {
+    let useTools = options.useTools;
     let followUp = options.followUp;
     let uploadImagePath = options.uploadImagePath;
     const threadFor = (threadId: string, runtimeOptions: RuntimeThreadOptions): ThreadLike => ({
@@ -89,6 +91,11 @@ async function fixture() {
             if (uploadImagePath && runtimeOptions.uploadImage) {
               imageReceipts.push(await runtimeOptions.uploadImage(uploadImagePath));
               uploadImagePath = undefined;
+            }
+            if (useTools) {
+              const use = useTools;
+              useTools = undefined;
+              await use(runtimeOptions);
             }
             if (followUp) {
               steering.enqueueLocal(`follow-up-${threadId}`, followUp);
@@ -257,6 +264,95 @@ describe("Gemini model selection through the ticket runner", () => {
     await expect(result).resolves.toMatchObject({ status: "completed" });
     expect(inputs[0]).not.toContain("## Image uploads");
     expect(threadOptions[0]).not.toHaveProperty("uploadImage");
+  });
+
+  const taskActionBinding = "POST https://tasks.example.test/api/v1/ai/tickets/T-1001/task-actions";
+  const permissionRequestBinding = "POST https://tasks.example.test/api/v1/ai/tickets/T-1001/permission-requests";
+  const permissionStatusBinding = "POST https://tasks.example.test/api/v1/ai/tickets/T-1001/permission-requests/status";
+  const taskEditPrompt = [
+    "## Editing other tasks",
+    "Call `edit_task` to change or create another task in this workspace: append to or replace a description, add a comment, set title/status/priority/tags, or create a task. Target a task by its canonical ID or display label (for example RENEW-39). Every edit is logged, shown to the person, and reversible. A comment is a silent note for the person; put instructions for a task's future AI runs in its description. The first 20 edits in a run need no permission. Deleting and moving tasks is not available. Never read local TMatrix credentials or call the Tzu Do API directly. List every task you edited or created in your final handoff.",
+    ""
+  ].join("\n");
+  const permissionPrompt = [
+    "## Asking permission",
+    "Starting, queueing or stopping AI runs on other tasks (`queue_ai`, `cancel_ai`) and more than 20 edits in a run need the person's permission. Call `request_permission` ONCE for the whole batch, with `edits` set to how many edits you need beyond the 20 free ones (creating a task counts as an edit), `ai_runs` set to how many runs you will start or stop, and a short `message` saying what you will do and why. Do not ask per task. A call waits up to 45 seconds. While it returns `pending`, call it again with the same arguments to keep waiting on the same request, up to 10 minutes in total; the person is asked only once. If it returns `timeout` or `rejected`, finish the rest of the work without those actions and ask in your final handoff.",
+    ""
+  ].join("\n");
+
+  it.each([
+    { name: "no bindings", endpoints: [], methods: ["applyTaskAction", "requestPermission", "permissionStatus"], edit: false, ask: false },
+    { name: "an API without the methods", endpoints: ["task_action", "permission_request", "permission_status"], methods: [], edit: false, ask: false },
+    { name: "only the task action binding", endpoints: ["task_action"], methods: ["applyTaskAction", "requestPermission", "permissionStatus"], edit: true, ask: false },
+    { name: "no permission status binding", endpoints: ["permission_request"], methods: ["applyTaskAction", "requestPermission", "permissionStatus"], edit: false, ask: false },
+    { name: "no permission status method", endpoints: ["permission_request", "permission_status"], methods: ["requestPermission"], edit: false, ask: false },
+    { name: "only the permission bindings", endpoints: ["permission_request", "permission_status"], methods: ["requestPermission", "permissionStatus"], edit: false, ask: true }
+  ] as const)("gates the task edit and permission tools and prompts with $name", async ({ endpoints, methods, edit, ask }) => {
+    const { ticket, api, inputs, route, run, threadOptions } = await fixture();
+    const bindings = { task_action: taskActionBinding, permission_request: permissionRequestBinding, permission_status: permissionStatusBinding };
+    for (const name of endpoints) ticket.endpoints[name] = bindings[name];
+    const supported: readonly string[] = methods;
+    if (supported.includes("applyTaskAction")) api.applyTaskAction = vi.fn();
+    if (supported.includes("requestPermission")) api.requestPermission = vi.fn();
+    if (supported.includes("permissionStatus")) api.permissionStatus = vi.fn();
+    const { result } = run([route("claude")]);
+
+    await expect(result).resolves.toMatchObject({ status: "completed" });
+    expect(inputs[0]?.includes(taskEditPrompt)).toBe(edit);
+    expect(inputs[0]?.includes(permissionPrompt)).toBe(ask);
+    expect(inputs[0]?.includes("edit_task")).toBe(edit);
+    expect(inputs[0]?.includes("request_permission")).toBe(ask);
+    expect(typeof threadOptions[0]?.editTask).toBe(edit ? "function" : "undefined");
+    expect(typeof threadOptions[0]?.requestPermission).toBe(ask ? "function" : "undefined");
+  });
+
+  it.each([false, true])("offers task edits and permission requests on the initial turn and local follow-up (resumed: %s)", async (resumed) => {
+    const { gemini, ticket, api, inputs, route, run, threadOptions } = await fixture();
+    ticket.model = "gemini-4-neon-high";
+    ticket.endpoints.task_action = taskActionBinding;
+    ticket.endpoints.permission_request = permissionRequestBinding;
+    ticket.endpoints.permission_status = permissionStatusBinding;
+    if (resumed) ticket.trigger_comment_id = "fresh-comment";
+    vi.mocked(api.getHistory).mockResolvedValue(resumed ? {
+      conversation: gemini.reference("prior-gemini"),
+      trigger_comment: { id: "fresh-comment", content: "Tidy the renewal tasks." }
+    } : {});
+    const applied = { status: "applied", task_id: "task-39", task_label: "RENEW-39", edits_used: 1, edits_free_limit: 20 } as const;
+    const receipts: unknown[] = [];
+    const applyTaskAction = vi.fn<NonNullable<TicketApi["applyTaskAction"]>>(async () => applied);
+    const requestPermission = vi.fn<NonNullable<TicketApi["requestPermission"]>>(async () => ({ request_id: "request-7", status: "approved" }));
+    const permissionStatus = vi.fn<NonNullable<TicketApi["permissionStatus"]>>();
+    Object.assign(api, { applyTaskAction, requestPermission, permissionStatus });
+    const geminiRoute = route("gemini", { followUp: "Also check RENEW-40.", useTools: async (options) => {
+      receipts.push(await options.editTask?.({ type: "add_comment", target: "RENEW-39", text: "Renewal sent." }));
+      receipts.push(await options.requestPermission?.({ message: "Queue 30 renewal tasks.", ai_runs: 30 }));
+    } });
+    const { result } = run([geminiRoute, geminiRoute]);
+
+    await expect(result).resolves.toMatchObject({ status: "completed" });
+    expect(inputs).toHaveLength(2);
+    expect(inputs[0]).toContain(resumed ? "# New human comment on this task" : "# AI Worker ticket");
+    expect(inputs[1]).toContain("Also check RENEW-40.");
+    for (const prompt of inputs) {
+      expect(prompt).toContain(taskEditPrompt);
+      expect(prompt).toContain(permissionPrompt);
+    }
+    expect(receipts).toEqual([applied, { status: "approved" }]);
+    expect(applyTaskAction.mock.calls).toEqual([[
+      { ...ticket, input_revision: 3 },
+      { id: expect.stringMatching(/^[0-9a-f-]{36}$/), type: "add_comment", target: "RENEW-39", text: "Renewal sent." },
+      expect.any(AbortSignal)
+    ]]);
+    expect(requestPermission.mock.calls).toEqual([[
+      { ...ticket, input_revision: 3 },
+      { id: expect.stringMatching(/^[0-9a-f-]{36}$/), message: "Queue 30 renewal tasks.", ai_runs: 30 },
+      expect.any(AbortSignal)
+    ]]);
+    expect(permissionStatus).not.toHaveBeenCalled();
+    await expect(threadOptions[0]?.editTask?.({ type: "cancel_ai", target: "RENEW-39" })).resolves.toEqual({ status: "rejected", reason: "closed" });
+    await expect(threadOptions[0]?.requestPermission?.({ message: "Again.", edits: 30 })).resolves.toEqual({
+      status: "failed", message: "Permission requests are closed for this run."
+    });
   });
 
   it.each([false, true])("offers image uploads on the initial turn and local follow-up (resumed: %s)", async (resumed) => {

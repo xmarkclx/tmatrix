@@ -10,12 +10,20 @@ import { errorContext, WorkerError } from "./errors.js";
 import type { UploadImagePayload } from "./helpers/read-upload-image.js";
 import type { Metrics } from "./metrics.js";
 import {
+  permissionRequestResponseSchema,
+  permissionStatusResponseSchema,
   pollResponseSchema,
+  taskActionResponseSchema,
   type CancellationRequest,
+  type PermissionRequest,
+  type PermissionRequestResponse,
+  type PermissionStatus,
   type PollRequest,
   type PollResponse,
   type ProgressEvent,
   type StatusUpdate,
+  type TaskAction,
+  type TaskActionResponse,
   type Ticket,
   type TicketResult
 } from "./types.js";
@@ -27,10 +35,16 @@ type EndpointName =
   | "progress"
   | "status_update"
   | "image_upload"
+  | "task_action"
+  | "permission_request"
+  | "permission_status"
   | "history"
   | "result"
   | "cancellation_ack";
 type TicketEndpointName = Exclude<EndpointName, "cancellation_ack">;
+const postOnlyEndpoints: ReadonlySet<TicketEndpointName> = new Set([
+  "status_update", "image_upload", "task_action", "permission_request", "permission_status"
+]);
 
 interface BoundEndpoint {
   method: "GET" | "POST" | "PUT" | "PATCH";
@@ -104,6 +118,9 @@ export interface TicketApi {
   reportStatusUpdate(ticket: Ticket, update: StatusUpdate, signal?: AbortSignal): Promise<void>;
   reportResult(ticket: Ticket, result: TicketResult, signal?: AbortSignal): Promise<unknown>;
   uploadImage?(ticket: Ticket, image: UploadImagePayload, signal?: AbortSignal): Promise<string>;
+  applyTaskAction?(ticket: Ticket, action: TaskAction, signal?: AbortSignal): Promise<TaskActionResponse>;
+  requestPermission?(ticket: Ticket, request: PermissionRequest, signal?: AbortSignal): Promise<PermissionRequestResponse>;
+  permissionStatus?(ticket: Ticket, requestId: string, signal?: AbortSignal): Promise<PermissionStatus>;
 }
 
 export interface CancellationApi {
@@ -293,6 +310,46 @@ export class ApiClient implements TicketApi {
     return url.href;
   }
 
+  /** Applies one logged edit to another task. `action.id` makes retries idempotent. */
+  async applyTaskAction(ticket: Ticket, action: TaskAction, signal?: AbortSignal): Promise<TaskActionResponse> {
+    return this.postJson(ticket, "task_action", { action }, taskActionResponseSchema, signal);
+  }
+
+  /** Asks the person for one batch permission. Poll `permissionStatus` for the decision. */
+  async requestPermission(ticket: Ticket, request: PermissionRequest, signal?: AbortSignal): Promise<PermissionRequestResponse> {
+    return this.postJson(ticket, "permission_request", { request }, permissionRequestResponseSchema, signal);
+  }
+
+  /** Reads the person's current decision on a permission request. */
+  async permissionStatus(ticket: Ticket, requestId: string, signal?: AbortSignal): Promise<PermissionStatus> {
+    const response = await this.postJson(ticket, "permission_status", { request_id: requestId }, permissionStatusResponseSchema, signal);
+    return response.status;
+  }
+
+  private async postJson<Response>(
+    ticket: Ticket,
+    name: "task_action" | "permission_request" | "permission_status",
+    body: Record<string, unknown>,
+    schema: z.ZodType<Response>,
+    signal?: AbortSignal
+  ): Promise<Response> {
+    const endpoint = this.endpoint(ticket, name);
+    const response = await this.request({
+      operation: name,
+      ...endpoint,
+      body: { ...this.ticketEnvelope(ticket), ...body },
+      expectJson: true,
+      ...(signal ? { signal } : {})
+    });
+    const parsed = schema.safeParse(response);
+    if (parsed.success) return parsed.data;
+    throw new WorkerError({
+      message: `API returned an unexpected response for ${name}`,
+      code: "HTTP_RESPONSE_INVALID",
+      stage: `http.${name}.parse`
+    });
+  }
+
   /** Confirms a cancellation only after the owning local process has stopped. */
   async acknowledgeCancellation(
     request: CancellationRequest,
@@ -338,7 +395,7 @@ export class ApiClient implements TicketApi {
       name,
       ticketId: ticket.ticket_id,
       ...(name === "history" ? { requiredMethod: "GET" as const }
-        : name === "status_update" || name === "image_upload" ? { requiredMethod: "POST" as const } : {})
+        : postOnlyEndpoints.has(name) ? { requiredMethod: "POST" as const } : {})
     });
   }
 

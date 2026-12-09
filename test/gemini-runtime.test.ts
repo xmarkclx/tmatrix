@@ -49,9 +49,12 @@ for await (const line of createInterface({ input: process.stdin })) {
     const config = JSON.parse(readFileSync(join(addedDir, ".agents", "mcp_config.json"), "utf8"));
     mcp = {};
     for (const [name, server] of Object.entries(config.mcpServers)) {
-      const params = name === "tmatrix-upload"
-        ? { name: "upload_image", arguments: { path: join(addedDir, "image-1.png") } }
-        : { name: "post_status_update", arguments: { text: "Uploading screenshot" } };
+      const params = {
+        "tmatrix-status": { name: "post_status_update", arguments: { text: "Uploading screenshot" } },
+        "tmatrix-upload": { name: "upload_image", arguments: { path: join(addedDir, "image-1.png") } },
+        "tmatrix-tasks": { name: "edit_task", arguments: { type: "create_task", title: "Follow up", project: "RENEW" } },
+        "tmatrix-permission": { name: "request_permission", arguments: { message: "Queue 30 renewal tasks.", edits: 30, ai_runs: 30 } }
+      }[name];
       const response = await fetch(server.serverUrl, {
         method: "POST",
         headers: { ...server.headers, "Content-Type": "application/json" },
@@ -543,6 +546,25 @@ describe.skipIf(process.platform === "win32")("Gemini Antigravity runtime", () =
     await runtime.close();
     await expect(fetch(prompt.mcp["tmatrix-status"].url)).rejects.toThrow();
     await expect(fetch(prompt.mcp["tmatrix-upload"].url)).rejects.toThrow();
+  });
+
+  it("offers the task edit and permission tools in the MCP config and closes their servers", async () => {
+    const { runtime, options, calls } = await fixture();
+    const applied = { status: "applied", task_id: "task-40", task_label: "RENEW-40", edits_used: 1, edits_free_limit: 20 } as const;
+    const editTask = vi.fn<NonNullable<RuntimeThreadOptions["editTask"]>>().mockResolvedValue(applied);
+    const requestPermission = vi.fn<NonNullable<RuntimeThreadOptions["requestPermission"]>>().mockResolvedValue({ status: "approved" });
+    const thread = runtime.startThread({ ...options, editTask, requestPermission });
+    expect((await collect(thread)).at(-1)?.type).toBe("turn.completed");
+    const [launch, prompt] = await calls();
+    expect(Object.keys(prompt.mcp)).toEqual(["tmatrix-tasks", "tmatrix-permission"]);
+    expect(prompt.mcp["tmatrix-tasks"].receipt).toEqual(applied);
+    expect(prompt.mcp["tmatrix-permission"].receipt).toEqual({ status: "approved" });
+    expect(editTask.mock.calls).toEqual([[{ type: "create_task", title: "Follow up", project: "RENEW" }]]);
+    expect(requestPermission.mock.calls).toEqual([[{ message: "Queue 30 renewal tasks.", edits: 30, ai_runs: 30 }]]);
+    await expect(readdir(launch.args[launch.args.indexOf("--add-dir") + 1])).rejects.toMatchObject({ code: "ENOENT" });
+    await runtime.close();
+    await expect(fetch(prompt.mcp["tmatrix-tasks"].url)).rejects.toThrow();
+    await expect(fetch(prompt.mcp["tmatrix-permission"].url)).rejects.toThrow();
   });
 
   it("keeps the status tool available when the upload server fails to start", async () => {

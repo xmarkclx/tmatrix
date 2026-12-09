@@ -1,7 +1,9 @@
 import { startImageUploadMcp } from "../../image-upload-mcp.js";
 import type { LocalMcpServer } from "../../local-mcp.js";
+import { startPermissionRequestMcp } from "../../permission-request-mcp.js";
 import type { AdapterContext, RuntimeThreadOptions } from "../../runtime-adapter.js";
 import { startStatusUpdateMcp } from "../../status-update-mcp.js";
+import { startTaskEditMcp } from "../../task-edit-mcp.js";
 
 export function createClaudeMcp(logger: AdapterContext["logger"]) {
   const servers = new Map<string, { event: string; pending: Promise<LocalMcpServer | undefined> }>();
@@ -16,9 +18,11 @@ export function createClaudeMcp(logger: AdapterContext["logger"]) {
   }
 
   return {
-    async args({ postStatusUpdate, uploadImage }: RuntimeThreadOptions): Promise<string[]> {
+    async args({ postStatusUpdate, uploadImage, editTask, requestPermission }: RuntimeThreadOptions): Promise<string[]> {
       if (postStatusUpdate) start("tmatrix-status", "status_update", () => startStatusUpdateMcp(postStatusUpdate));
       if (uploadImage) start("tmatrix-upload", "image.upload", () => startImageUploadMcp(uploadImage));
+      if (editTask) start("tmatrix-tasks", "task_edit", () => startTaskEditMcp(editTask));
+      if (requestPermission) start("tmatrix-permission", "permission", () => startPermissionRequestMcp(requestPermission));
       const mcpServers: Record<string, { type: "http"; url: string; headers: LocalMcpServer["headers"] }> = {};
       await Promise.all([...servers].map(async ([name, { pending }]) => {
         const server = await pending;

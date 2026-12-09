@@ -39,3 +39,19 @@ Commentary has no spacing or per-run post limit. TMatrix sends one request at a 
 When a ticket includes the optional `endpoints.image_upload` binding and the ticket API supports uploads, TMatrix adds an "Image uploads" section to the prompt and exposes the local `upload_image` MCP tool to Codex, Claude Code (headless and tmux), and Gemini. Like `endpoints.status_update`, the binding must declare a credential-free HTTPS `POST` URL on the poll origin. The daemon sends the image to that URL using its authenticated session and keeps worker credentials out of the runtime.
 
 The tool accepts an absolute path to a local PNG, JPEG, GIF, or WebP file up to 10 MiB. It checks the file signature and rejects invalid paths, unsupported files, and calls after teardown. Each run allows 20 successful uploads. The tool returns a Markdown image `url` as a safe same-origin path beginning with `/` (with an optional query string) or a credential-free `https://` URL. Both forms must be free of fragments.
+
+## Editing other tasks
+
+When a ticket includes the optional `endpoints.task_action` binding and the ticket API supports task actions, TMatrix adds an "Editing other tasks" section to the prompt and exposes the local `edit_task` MCP tool (server `tmatrix-tasks`) to Codex, Claude Code (headless and tmux), and Gemini. The binding must declare a credential-free HTTPS `POST` URL on the poll origin. The daemon sends each edit with its authenticated session and keeps worker credentials out of the runtime.
+
+The tool takes a `type` (`append_description`, `replace_description`, `add_comment`, `update_fields`, `create_task`, `queue_ai`, or `cancel_ai`) and the fields that type needs. Every type except `create_task` needs a `target`: a canonical task ID or a display label such as `RENEW-39`. Text can hold up to 20,000 characters and a title up to 500. TMatrix adds a fresh idempotency ID to each edit and reuses it when a request is retried.
+
+The tool returns Tzu Do's answer unchanged: `applied` with the task ID, label, and edit count; `permission_required` with reason `edit_limit` or `ai_run`; or `blocked`. A request that fails returns `failed` with a message. TMatrix sets no per-run limit; Tzu Do enforces the 20 free edits and the permission rules. An HTTP 409 closes the tool for the rest of the run, and later calls return `rejected` with reason `closed`, as do calls after teardown. Tickets without the binding have no prompt section and no tool.
+
+## Asking permission
+
+When a ticket includes both the `endpoints.permission_request` and `endpoints.permission_status` bindings and the ticket API supports them, TMatrix adds an "Asking permission" section to the prompt and exposes the local `request_permission` MCP tool (server `tmatrix-permission`) to the same runtimes. Both bindings must be credential-free HTTPS `POST` URLs on the poll origin.
+
+The tool accepts a `message` of up to 1,000 characters and at least one of `edits` (1 to 1,000) and `ai_runs` (1 to 500). The prompt tells the agent to ask once for the whole batch. TMatrix posts the request, then checks its status every 5 seconds. Each check is a short request. One call waits up to 45 seconds and then returns `pending`; the agent calls again with the same arguments and TMatrix keeps waiting on the same request, up to 10 minutes from the first call, so the person is asked once. The tool returns `approved`, `rejected`, `pending`, `timeout`, or `failed` with a message. An expired request returns `timeout`. A status check that fails with a network or server error counts as no answer yet, and the wait continues. The wait stops when the run is cancelled or ends.
+
+Agent runtimes cut off tool calls that stay silent for about a minute, which is why one call waits at most 45 seconds. TMatrix also sets `tool_timeout_sec` to 120 on Codex's `tmatrix_permission` server; Claude Code and Gemini use their default tool timeouts.

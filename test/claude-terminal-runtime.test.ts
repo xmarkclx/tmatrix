@@ -76,9 +76,13 @@ for await (const line of createInterface({ input: process.stdin })) {
   const message = content.split("\n")[0];
   const status = servers["tmatrix-status"];
   const upload = servers["tmatrix-upload"];
-  if (status || upload) appendFileSync("mcp-calls", JSON.stringify({
+  const tasks = servers["tmatrix-tasks"];
+  const permission = servers["tmatrix-permission"];
+  if (status || upload || tasks || permission) appendFileSync("mcp-calls", JSON.stringify({
     ...(status ? { statusMcp: await callTool(status, "post_status_update", { text: message }) } : {}),
-    ...(upload ? { uploadMcp: await callTool(upload, "upload_image", { path: message }) } : {})
+    ...(upload ? { uploadMcp: await callTool(upload, "upload_image", { path: message }) } : {}),
+    ...(tasks ? { taskMcp: await callTool(tasks, "edit_task", { type: "add_comment", target: "RENEW-39", text: message }) } : {}),
+    ...(permission ? { permissionMcp: await callTool(permission, "request_permission", { message, ai_runs: 2 }) } : {})
   }) + "\n");
   reply("message-" + count, "Working on message " + count + ".");
   if (scenario === "steer" && !waiting) { waiting = handoff; continue; }
@@ -209,6 +213,32 @@ describe.skipIf(process.platform === "win32" || !hasTmux())("Claude Code termina
     } finally {
       await runtime.close();
     }
+  });
+
+  it("passes the task edit and permission tools through tmux and closes their servers with the terminal", { timeout: 30_000 }, async () => {
+    const { runtime, options, lines } = await fixture();
+    const blocked = { status: "blocked", reason: "other_workspace", message: "That task is in another workspace." } as const;
+    const editTask = vi.fn<NonNullable<RuntimeThreadOptions["editTask"]>>().mockResolvedValue(blocked);
+    const requestPermission = vi.fn<NonNullable<RuntimeThreadOptions["requestPermission"]>>().mockResolvedValue({ status: "rejected" });
+    const serverSchema = z.object({ url: z.url() });
+    let urls: { taskMcp: { url: string }; permissionMcp: { url: string } };
+    try {
+      const thread = runtime.startThread({ ...options, editTask, requestPermission });
+      await collect((await thread.runStreamed("Stop the stale runs.", { outputSchema })).events);
+      const calls = await lines("mcp-calls");
+      urls = z.object({ taskMcp: serverSchema, permissionMcp: serverSchema }).parse(calls[0]);
+      const mcpReceipt = (url: string, result: unknown) => ({ type: "http", url, response: { jsonrpc: "2.0", id: 1,
+        result: { content: [{ type: "text", text: JSON.stringify(result) }], isError: false } } });
+      expect(calls).toEqual([{
+        taskMcp: mcpReceipt(urls.taskMcp.url, blocked), permissionMcp: mcpReceipt(urls.permissionMcp.url, { status: "rejected" })
+      }]);
+      expect(editTask.mock.calls).toEqual([[{ type: "add_comment", target: "RENEW-39", text: "Stop the stale runs." }]]);
+      expect(requestPermission.mock.calls).toEqual([[{ message: "Stop the stale runs.", ai_runs: 2 }]]);
+    } finally {
+      await runtime.close();
+    }
+    await expect(fetch(urls.taskMcp.url)).rejects.toThrow();
+    await expect(fetch(urls.permissionMcp.url)).rejects.toThrow();
   });
 
   it("passes both local tools through tmux and closes their servers with the terminal", { timeout: 30_000 }, async () => {
