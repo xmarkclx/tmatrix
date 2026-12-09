@@ -81,7 +81,12 @@ describe("task edit MCP tool", () => {
         });
       }
       expect(edit.mock.calls).toEqual(actions.map(action => [action]));
-      const oversized = await request("tools/call", { name: "edit_task", arguments: { type: "add_comment", target: "x".repeat(100_000) } });
+      // Control characters take six bytes each once JSON escapes them: the largest body a valid text can produce.
+      edit.mockResolvedValueOnce(applied);
+      const escaped = { type: "add_comment", target: "RENEW-39", text: "\u0001".repeat(20_000) };
+      expect(await call(escaped)).toMatchObject({ result: { content: [{ type: "text", text: JSON.stringify(applied) }], isError: false } });
+      expect(edit.mock.calls.at(-1)).toEqual([escaped]);
+      const oversized = await request("tools/call", { name: "edit_task", arguments: { type: "add_comment", target: "x".repeat(200_000) } });
       expect(oversized.status).toBe(413);
     } finally {
       await server.close();

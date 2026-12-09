@@ -3,7 +3,8 @@ import type { RuntimeThreadOptions } from "./runtime-adapter.js";
 import { TASK_ACTION_TEXT_LIMIT, TASK_ACTION_TITLE_LIMIT, TASK_ACTION_TYPES, taskActionInputSchema } from "./types.js";
 
 // 20,000 characters of description can take several bytes each once JSON-escaped.
-const MAX_BODY_BYTES = 96 * 1024;
+// A 20,000-character text can grow sixfold when JSON escapes control characters, plus the other fields and the MCP envelope.
+const MAX_BODY_BYTES = 160 * 1024;
 const reference = { type: "string", minLength: 1, maxLength: 200 };
 
 /** Starts the loopback MCP server that offers `edit_task` to one runtime. */

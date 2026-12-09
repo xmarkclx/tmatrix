@@ -276,7 +276,7 @@ describe("Gemini model selection through the ticket runner", () => {
   ].join("\n");
   const permissionPrompt = [
     "## Asking permission",
-    "Starting, queueing or stopping AI runs on other tasks (`queue_ai`, `cancel_ai`) and more than 20 edits in a run need the person's permission. Call `request_permission` ONCE for the whole batch, with `edits` set to how many edits you need beyond the 20 free ones (creating a task counts as an edit), `ai_runs` set to how many runs you will start or stop, and a short `message` saying what you will do and why. Do not ask per task. The call waits up to 10 minutes. If it returns `timeout` or `rejected`, finish the rest of the work without those actions and ask in your final handoff.",
+    "Starting, queueing or stopping AI runs on other tasks (`queue_ai`, `cancel_ai`) and more than 20 edits in a run need the person's permission. Call `request_permission` ONCE for the whole batch, with `edits` set to how many edits you need beyond the 20 free ones (creating a task counts as an edit), `ai_runs` set to how many runs you will start or stop, and a short `message` saying what you will do and why. Do not ask per task. A call waits up to 45 seconds. While it returns `pending`, call it again with the same arguments to keep waiting on the same request, up to 10 minutes in total; the person is asked only once. If it returns `timeout` or `rejected`, finish the rest of the work without those actions and ask in your final handoff.",
     ""
   ].join("\n");
 

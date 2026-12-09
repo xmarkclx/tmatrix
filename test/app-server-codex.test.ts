@@ -339,7 +339,7 @@ describe("AppServerCodex", () => {
       expect(raw).toMatchObject({ mcp_servers: {
         tmatrix_tasks: { url: expect.any(String), http_headers: { Authorization: authorization }, enabled: true },
         tmatrix_permission: {
-          url: expect.any(String), http_headers: { Authorization: authorization }, enabled: true, tool_timeout_sec: 660
+          url: expect.any(String), http_headers: { Authorization: authorization }, enabled: true, tool_timeout_sec: 120
         }
       } });
       const endpointSchema = z.object({ url: z.string(), http_headers: z.object({ Authorization: z.string() }) });

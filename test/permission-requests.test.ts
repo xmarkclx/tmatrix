@@ -8,7 +8,6 @@ import { deferred, makeTicket } from "./helpers.js";
 type Ask = NonNullable<TicketApi["requestPermission"]>;
 type Status = NonNullable<TicketApi["permissionStatus"]>;
 const ticket = makeTicket({ input_revision: 3 });
-const timeoutMessage = "No answer within 10 minutes. Finish the rest of the work without it and ask in your final handoff.";
 const httpError = (status: number) => new WorkerError({
   message: `API returned HTTP ${status} for permission_status`, code: "HTTP_STATUS_ERROR", stage: "http.permission_status", details: { status }
 });
@@ -57,15 +56,41 @@ describe("PermissionRequester", () => {
     expect(sleeps).toEqual([]);
   });
 
-  it("gives up after 10 minutes of pending answers", async () => {
+  it("answers pending after 45 seconds and keeps the same request across calls until 10 minutes have passed", async () => {
     const { clock, sleeps } = fakeClock();
+    const requestPermission = vi.fn<Ask>().mockResolvedValue({ request_id: "request-7", status: "pending" });
     const permissionStatus = vi.fn<Status>().mockResolvedValue("pending");
-    const permissions = requester({
-      requestPermission: async () => ({ request_id: "request-7", status: "pending" }), permissionStatus
-    }, clock);
-    expect(await permissions.request({ message: "Stop 2 runs.", ai_runs: 2 })).toEqual({ status: "timeout", message: timeoutMessage });
+    const permissions = requester({ requestPermission, permissionStatus }, clock);
+
+    const first = await permissions.request({ message: "Stop 2 runs.", ai_runs: 2 });
+    expect(first).toEqual({
+      status: "pending",
+      message: "No answer yet. Call request_permission again with the same arguments to keep waiting, up to 10 minutes in total. The person is asked only once."
+    });
+    expect(sleeps.reduce((total, wait) => total + wait, 0)).toBe(45_000);
+
+    const statuses = [first.status];
+    while (statuses.at(-1) === "pending") statuses.push((await permissions.request({ message: "Stop 2 runs.", ai_runs: 2 })).status);
+    expect(statuses).toEqual([...Array.from({ length: 13 }, () => "pending"), "timeout"]);
+    expect(requestPermission).toHaveBeenCalledTimes(1);
     expect(permissionStatus).toHaveBeenCalledTimes(120);
     expect(sleeps.reduce((total, wait) => total + wait, 0)).toBe(600_000);
+
+    // The wait is over, so a new call asks the person again.
+    await permissions.request({ message: "Stop 2 runs.", ai_runs: 2 });
+    expect(requestPermission).toHaveBeenCalledTimes(2);
+  });
+
+  it("returns the decision on a later call for the same request", async () => {
+    const { clock } = fakeClock();
+    const requestPermission = vi.fn<Ask>().mockResolvedValue({ request_id: "request-7", status: "pending" });
+    const permissionStatus = vi.fn<Status>().mockResolvedValue("pending");
+    const permissions = requester({ requestPermission, permissionStatus }, clock);
+    expect((await permissions.request({ message: "Edit 40 tasks.", edits: 20 })).status).toBe("pending");
+    permissionStatus.mockResolvedValue("approved");
+    expect(await permissions.request({ message: "Edit 40 tasks.", edits: 20 })).toEqual({ status: "approved" });
+    expect(requestPermission).toHaveBeenCalledTimes(1);
+    expect(permissionStatus.mock.calls.at(-1)?.[1]).toBe("request-7");
   });
 
   it("treats an expired request as unanswered", async () => {
