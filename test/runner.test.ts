@@ -2,6 +2,7 @@ import { access, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Input } from "@openai/codex-sdk";
+import sharp from "sharp";
 import { describe, expect, it, vi } from "vitest";
 import { ApiClient, type TicketApi } from "../src/api-client.js";
 import { ConversationStore } from "../src/conversation-store.js";
@@ -519,6 +520,7 @@ describe("TicketRunner", () => {
     const imageUrl =
       "/api/uploads/images/markdown-images/54/11111111-1111-4111-8111-111111111111.png";
     let attachedPath: string | undefined;
+    const pngData = await sharp({ create: { width: 4, height: 4, channels: 3, background: "#336699" } }).png().toBuffer();
     const codex: CodexLike = {
       startThread() {
         return {
@@ -532,7 +534,7 @@ describe("TicketRunner", () => {
               throw new Error("Expected a local image input.");
             }
             attachedPath = input[1].path;
-            await expect(readFile(attachedPath, "utf8")).resolves.toBe("png-data");
+            await expect(readFile(attachedPath)).resolves.toEqual(pngData);
             return {
               events: (async function* (): AsyncGenerator<WorkerThreadEvent> {
                 yield {
@@ -552,9 +554,9 @@ describe("TicketRunner", () => {
     };
     const fetch = vi.fn(async (input: string | URL | Request) => {
       expect(String(input)).toBe(`https://tasks.example.test${imageUrl}`);
-      return new Response("png-data", {
+      return new Response(new Uint8Array(pngData), {
         headers: {
-          "content-length": "8",
+          "content-length": String(pngData.length),
           "content-type": "image/png"
         }
       });
@@ -938,14 +940,15 @@ describe("TicketRunner", () => {
         };
       }
     };
+    const webpData = await sharp({ create: { width: 4, height: 4, channels: 3, background: "#336699" } }).webp().toBuffer();
     const runner = new TicketRunner({
       codexFactory: () => codex,
       api,
       logger: nullLogger(),
       metrics: new Metrics(),
-      fetch: vi.fn(async () => new Response("webp-data", {
+      fetch: vi.fn(async () => new Response(new Uint8Array(webpData), {
         headers: {
-          "content-length": "9",
+          "content-length": String(webpData.length),
           "content-type": "image/webp"
         }
       })) as typeof globalThis.fetch

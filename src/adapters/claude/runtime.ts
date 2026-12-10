@@ -323,6 +323,7 @@ async function encodeInput(input: Input, signal?: AbortSignal): Promise<string> 
 
   const content: unknown[] = [];
   let bytesRemaining = MAX_IMAGE_TOTAL_BYTES;
+  let skipped = 0;
   for (const entry of input) {
     if (entry.type === "text") {
       content.push(entry);
@@ -332,13 +333,19 @@ async function encodeInput(input: Input, signal?: AbortSignal): Promise<string> 
     const bytes = mediaType ? await readFile(entry.path, { signal }).catch(() => undefined) : undefined;
     signal?.throwIfAborted();
     if (!mediaType || !bytes?.length || bytes.length > Math.min(MAX_IMAGE_BYTES, bytesRemaining)) {
-      throw new WorkerError({
-        code: "CLAUDE_ATTACHMENT_INVALID", stage: "claude.input",
-        message: "Claude Code could not read an attached image or its image size limit was exceeded. Use smaller PNG, JPEG, GIF or WebP images and retry."
-      });
+      // One bad attachment must not cost the person their whole request.
+      skipped += 1;
+      continue;
     }
     bytesRemaining -= bytes.length;
     content.push({ type: "image", source: { type: "base64", media_type: mediaType, data: bytes.toString("base64") } });
+  }
+  if (skipped > 0) {
+    content.push({
+      type: "text",
+      text: `${skipped} attached ${skipped === 1 ? "image was" : "images were"} not included because ` +
+        "Claude Code could not read it or the image size limit was exceeded. Every image remains linked in the text above."
+    });
   }
   return message(content);
 }

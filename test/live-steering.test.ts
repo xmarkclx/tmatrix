@@ -18,7 +18,7 @@ describe("live steering delivery failures", () => {
     const prepare = vi.spyOn(preparation, "prepareCodexInput").mockImplementation(async (text, options) => {
       if (!text.includes("LOCAL_GUIDANCE")) return originalPrepare(text, options);
       if (stage === "preparation") throw fixtureError;
-      return { input: text, attachedImages: 0, skippedImages: 0, cleanup };
+      return { input: text, attachedImages: 0, skippedImages: 0, resizedImages: 0, cleanup };
     });
     const steer = vi.fn(async () => {
       if (stage === "steer") throw fixtureError;

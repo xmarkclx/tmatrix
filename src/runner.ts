@@ -798,7 +798,8 @@ export class TicketRunner {
     log.info({
       event: "codex.images_prepared",
       attached_images: prepared.attachedImages,
-      skipped_images: prepared.skippedImages
+      skipped_images: prepared.skippedImages,
+      resized_images: prepared.resizedImages
     }, "Prepared Markdown image inputs for the runtime");
 
     let fallback: Awaited<ReturnType<typeof prepareCodexInput>> | undefined;
