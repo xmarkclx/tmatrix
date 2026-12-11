@@ -217,6 +217,7 @@ describe("TicketRunner", () => {
 
     expect(outcome.status).toBe("completed");
     expect(String(capture.prompts?.[0]).includes("## Status updates")).toBe(enabled);
+    expect(String(capture.prompts?.[0])).toContain("only a returned handoff can ask");
     expect(String(capture.prompts?.[0]).includes("Your working commentary also appears in the task thread.")).toBe(enabled);
     expect(capture.threadOptions).toEqual(enabled
       ? expect.objectContaining({ postStatusUpdate: expect.any(Function) })
@@ -1019,6 +1020,220 @@ describe("TicketRunner", () => {
   });
 });
 
+describe("Tzu Do task updates during a run", () => {
+  const comment = (revision: number, text: string) => ({
+    worker_id: "w-1001", input_revision: revision, trigger_comment_id: 11870 + revision,
+    kind: "comment_added", comment_content: text, content: `# Current task\n\n${text}`
+  });
+
+  async function runWithUpdates(
+    accept: boolean | ((mailbox: SteeringMailbox) => boolean),
+    enqueue: (mailbox: SteeringMailbox) => void,
+    { liveCount = 1, ticket = makeTicket(), replyBeforeSteering = false } = {}
+  ) {
+    const mailbox = new SteeringMailbox();
+    const ready = deferred();
+    const finish = deferred();
+    const api = apiMock();
+    const observations: import("../src/local-worker-state.js").WorkerObservation[] = [];
+    let turn = 0;
+    const runStreamed = vi.fn(async (_input: Input) => {
+      turn += 1;
+      const current = turn;
+      return { events: (async function* (): AsyncGenerator<WorkerThreadEvent> {
+        yield { type: "thread.started", thread_id: "existing-thread" };
+        yield { type: "turn.started" };
+        const reply: WorkerThreadEvent = { type: "item.completed", item: { id: `final-${current}`, type: "agent_message", text: handoffText("AI_DONE", "Completed", `Reply ${current}`) } };
+        if (current === 1) {
+          if (replyBeforeSteering) yield reply;
+          ready.resolve(undefined);
+          await finish.promise;
+        }
+        if (current !== 1 || !replyBeforeSteering) yield reply;
+        yield { type: "turn.completed", usage };
+      })() };
+    });
+    const steer = vi.fn(async (_input: Input) => typeof accept === "function" ? accept(mailbox) : accept);
+    const runner = new TicketRunner({
+      runtimeFactory: () => ({ startThread: () => ({ runStreamed, steer }) }),
+      api, logger: nullLogger(), metrics: new Metrics()
+    });
+    const running = runner.run({ ...ticket, input_revision: 4 }, {
+      runId: "update-test", recovered: false, steering: mailbox, observe: (event) => { observations.push(event); }
+    });
+    await ready.promise;
+    enqueue(mailbox);
+    await vi.waitFor(() => expect(steer).toHaveBeenCalledTimes(liveCount));
+    finish.resolve(undefined);
+    await expect(running).resolves.toMatchObject({ status: "completed" });
+    return { api, steer, runStreamed, observations };
+  }
+
+  it("sends a legacy event without a kind as a snapshot in the running turn", async () => {
+    const { api, steer, runStreamed, observations } = await runWithUpdates(true, mailbox => {
+      mailbox.enqueue({ worker_id: "w-1001", input_revision: 5, trigger_comment_id: "11875", content: "Human instruction #11875: work on multiple parts." });
+    });
+    expect(steer).toHaveBeenCalledTimes(1);
+    expect(steer.mock.calls[0]?.[0]).toContain("# Updated human input (revision 5)");
+    expect(steer.mock.calls[0]?.[0]).toContain("work on multiple parts");
+    expect(runStreamed).toHaveBeenCalledTimes(1);
+    expect(observations.map(event => event.kind)).toContain("revision.delivered");
+    expect(api.reportProgress.mock.calls.filter(([, event]) => event.kind === "steering.applied").map(([, event]) => event.summary))
+      .toEqual([{ input_revision: 5, trigger_comment_id: "11875" }]);
+    expect(api.reportResult.mock.calls[0]?.[1]).toMatchObject({ status: "completed", input_revision: 5, user_message: "Reply 1" });
+  });
+
+  it("applies a new comment without its text as a snapshot instead of dropping it", async () => {
+    const { steer, observations } = await runWithUpdates(true, mailbox => {
+      expect(mailbox.enqueue({ worker_id: "w-1001", input_revision: 5, kind: "comment_added", content: "# Current task\n\nSNAPSHOT_TEXT" })).toBe(true);
+    });
+    expect(steer.mock.calls[0]?.[0]).toContain("# Updated human input (revision 5)");
+    expect(steer.mock.calls[0]?.[0]).toContain("SNAPSHOT_TEXT");
+    expect(observations.map(event => event.kind)).toContain("revision.delivered");
+  });
+
+  it("steers the active turn with only the new comment and applies its revision once", async () => {
+    const { api, steer, runStreamed, observations } = await runWithUpdates(true, mailbox => {
+      mailbox.enqueue(comment(5, "Work on multiple parts."));
+    }, { ticket: makeStatusTicket() });
+    const prompt = steer.mock.calls[0]?.[0];
+    expect(prompt).toContain("Human instruction #11875");
+    expect(prompt).toContain("`post_status_update`");
+    expect(prompt).toContain("Return the required structured handoff.");
+    expect(prompt).toContain("Work on multiple parts.");
+    expect(prompt).not.toContain("# Current task");
+    expect(runStreamed).toHaveBeenCalledTimes(1);
+    expect(observations.filter(event => event.kind === "comment.delivered")).toEqual([
+      expect.objectContaining({ input_revision: 5 })
+    ]);
+    expect(api.reportProgress.mock.calls.filter(([, event]) => event.kind === "steering.applied").map(([, event]) => event.summary))
+      .toEqual([{ input_revision: 5, trigger_comment_id: 11875 }]);
+    expect(api.reportResult.mock.calls[0]?.[1]).toMatchObject({ input_revision: 5, user_message: "Reply 1" });
+  });
+
+  it("delivers both quick comments in revision order during one turn and ignores a duplicate", async () => {
+    const { api, steer, runStreamed } = await runWithUpdates(true, mailbox => {
+      mailbox.enqueue(comment(6, "Second new instruction."));
+      mailbox.enqueue(comment(5, "First new instruction."));
+      expect(mailbox.enqueue(comment(5, "Duplicate instruction."))).toBe(false);
+    }, { liveCount: 2 });
+    expect(steer.mock.calls.map(([input]) => input)).toEqual([
+      expect.stringContaining("First new instruction."),
+      expect.stringContaining("Second new instruction.")
+    ]);
+    expect(runStreamed).toHaveBeenCalledTimes(1);
+    expect(api.reportProgress.mock.calls.filter(([, event]) => event.kind === "steering.applied").map(([, event]) => event.summary))
+      .toEqual([{ input_revision: 5, trigger_comment_id: 11875 }, { input_revision: 6, trigger_comment_id: 11876 }]);
+  });
+
+  it.each(["task_edited", "comment_edited", "unknown_kind"])("lets a %s snapshot replace an older comment and keeps newer comments", async kind => {
+    const { api, steer, runStreamed } = await runWithUpdates(true, mailbox => {
+      mailbox.enqueue(comment(5, "Covered by the snapshot."));
+      mailbox.enqueue(comment(7, "New instruction after the edit."));
+      mailbox.enqueue({ worker_id: "w-1001", input_revision: 6, kind, content: "# Current task\n\nEdited snapshot." });
+    }, { liveCount: 2 });
+    expect(steer.mock.calls.map(([input]) => input)).toEqual([
+      expect.stringContaining("# Current task\n\nEdited snapshot."),
+      expect.stringContaining("New instruction after the edit.")
+    ]);
+    expect(runStreamed).toHaveBeenCalledTimes(1);
+    expect(api.reportProgress.mock.calls.filter(([, event]) => event.kind === "steering.applied").map(([, event]) => event.summary))
+      .toEqual([{ input_revision: 6 }, { input_revision: 7, trigger_comment_id: 11877 }]);
+  });
+
+  it("sends only the newest of several quick edits", async () => {
+    const { steer, runStreamed } = await runWithUpdates(true, mailbox => {
+      mailbox.enqueue({ worker_id: "w-1001", input_revision: 5, content: "OLD_EDIT" });
+      mailbox.enqueue({ worker_id: "w-1001", input_revision: 6, content: "NEW_EDIT" });
+    });
+    expect(steer).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(steer.mock.calls[0])).toContain("NEW_EDIT");
+    expect(JSON.stringify(steer.mock.calls[0])).not.toContain("OLD_EDIT");
+    expect(runStreamed).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to a new turn after the current one when the runtime rejects the update", async () => {
+    const { api, steer, runStreamed, observations } = await runWithUpdates(false, mailbox => {
+      mailbox.enqueue({ worker_id: "w-1001", input_revision: 5, content: "FALLBACK_EDIT" });
+    });
+    expect(steer).toHaveBeenCalledTimes(1);
+    expect(runStreamed).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(runStreamed.mock.calls[1])).toContain("FALLBACK_EDIT");
+    expect(observations.map(event => event.kind)).toEqual(expect.arrayContaining(["revision.deferred", "revision.delivering"]));
+    expect(api.reportResult.mock.calls[0]?.[1]).toMatchObject({ status: "completed", input_revision: 5, user_message: "Reply 2" });
+  });
+
+  it.each([false, true])("reports an ambiguous direct comment as failed without replay (reply before steering: %s)", async replyBeforeSteering => {
+    const { api, steer, runStreamed, observations } = await runWithUpdates(() => {
+      throw new Error("Fixture transport failure");
+    }, mailbox => {
+      mailbox.enqueue(comment(5, "Check focus."));
+    }, { replyBeforeSteering });
+    expect(steer).toHaveBeenCalledTimes(1);
+    expect(runStreamed).toHaveBeenCalledTimes(1);
+    expect(observations.filter(event => event.kind.startsWith("comment.")).map(event => [event.kind, event.input_revision]))
+      .toEqual([["comment.failed", 5]]);
+    expect(api.reportProgress.mock.calls.filter(([, event]) => event.kind === "steering.applied")).toEqual([]);
+    expect(api.reportResult.mock.calls[0]?.[1]).toMatchObject({ input_revision: 4 });
+  });
+
+  it("uses the same compact comment prompt in the next turn after rejection", async () => {
+    const { api, steer, runStreamed, observations } = await runWithUpdates(false, mailbox => {
+      mailbox.enqueue(comment(5, "Follow up on this comment."));
+      mailbox.enqueue(comment(6, "Also follow up on this second comment."));
+    });
+    expect(runStreamed).toHaveBeenCalledTimes(3);
+    const fallback = runStreamed.mock.calls[1]?.[0];
+    expect(fallback).toEqual(steer.mock.calls[0]?.[0]);
+    expect(fallback).toContain("Follow up on this comment.");
+    expect(fallback).not.toContain("`post_status_update`");
+    expect(fallback).not.toContain("# Current task");
+    expect(runStreamed.mock.calls[2]?.[0]).toContain("Also follow up on this second comment.");
+    expect(runStreamed.mock.calls[2]?.[0]).not.toContain("# Current task");
+    expect(observations.filter(event => event.kind === "comment.deferred")).toEqual([
+      expect.objectContaining({ input_revision: 5 }), expect.objectContaining({ input_revision: 6 })
+    ]);
+    expect(observations.filter(event => event.kind === "comment.delivered").map(event => event.input_revision)).toEqual([5, 6]);
+    expect(api.reportProgress.mock.calls.filter(([, event]) => event.kind === "steering.applied").map(([, event]) => event.summary))
+      .toEqual([{ input_revision: 5, trigger_comment_id: 11875 }, { input_revision: 6, trigger_comment_id: 11876 }]);
+    expect(api.reportResult.mock.calls[0]?.[1]).toMatchObject({ input_revision: 6, user_message: "Reply 3" });
+  });
+
+  it.each(["comment", "snapshot"])("uses a newer pending snapshot if the in-flight %s is rejected", async update => {
+    const inFlight = update === "comment"
+      ? comment(5, "Follow up on this comment.")
+      : { worker_id: "w-1001", input_revision: 5, content: "Follow up on this comment." };
+    const { api, steer, runStreamed, observations } = await runWithUpdates(mailbox => {
+      expect(mailbox.enqueue(comment(5, "Repeated in-flight comment."))).toBe(false);
+      mailbox.enqueue({ worker_id: "w-1001", input_revision: 6, kind: "task_edited", content: "# Current task\n\nFollow up on this comment and edit." });
+      return false;
+    }, mailbox => { mailbox.enqueue(inFlight); });
+    expect(observations).toContainEqual({
+      kind: update === "comment" ? "comment.deferred" : "revision.deferred",
+      text: "Included in the newer task update (revision 6)",
+      input_revision: 5
+    });
+    expect(steer.mock.calls[0]?.[0]).toContain("Follow up on this comment.");
+    expect(runStreamed).toHaveBeenCalledTimes(2);
+    expect(runStreamed.mock.calls[1]?.[0]).toContain("# Current task\n\nFollow up on this comment and edit.");
+    expect(api.reportProgress.mock.calls.filter(([, event]) => event.kind === "steering.applied").map(([, event]) => event.summary))
+      .toEqual([{ input_revision: 6 }]);
+  });
+
+  it("runs a follow-up when a direct comment is accepted after the final message", async () => {
+    const { api, steer, runStreamed, observations } = await runWithUpdates(true, mailbox => {
+      mailbox.enqueue(comment(5, "Check contrast."));
+    }, { replyBeforeSteering: true });
+
+    expect(steer).toHaveBeenCalledTimes(1);
+    expect(runStreamed).toHaveBeenCalledTimes(2);
+    expect(runStreamed.mock.calls[1]?.[0]).toBe(steer.mock.calls[0]?.[0]);
+    expect(observations.filter(event => event.kind.startsWith("comment.")).map(event => [event.kind, event.input_revision]))
+      .toEqual([["comment.deferred", 5], ["comment.delivered", 5]]);
+    expect(api.reportResult.mock.calls[0]?.[1]).toMatchObject({ input_revision: 5, user_message: "Reply 2" });
+  });
+});
+
 describe("Tzu Do remote steering", () => {
   it.each([true, false])("runs a follow-up when steering is accepted after the final message (recheck: %s)", async (supportsRecheck) => {
     const mailbox = new SteeringMailbox();
@@ -1110,7 +1325,7 @@ describe("Tzu Do remote steering", () => {
     finish.resolve(undefined);
     await expect(running).resolves.toMatchObject({ status: "completed" });
 
-    const fallback = mode === "rejected" || mode === "ambiguous" || mode === "unsupported";
+    const fallback = mode === "rejected" || mode === "unsupported";
     expect(runStreamed).toHaveBeenCalledTimes(fallback ? 2 : 1);
     expect(steer).toHaveBeenCalledTimes(mode === "unsupported" ? 0 : superseded ? 2 : 1);
     const instruction = superseded ? "Check spacing." : "Check contrast.";
@@ -1125,6 +1340,13 @@ describe("Tzu Do remote steering", () => {
     }
     if (superseded) expect(JSON.stringify(liveInputs)).not.toContain("Check contrast.");
     const progress = api.reportProgress.mock.calls.map(([, event]) => event);
+    if (mode === "ambiguous") {
+      expect(progress.filter(event => event.kind === "steering.applied")).toEqual([]);
+      expect(observe.mock.calls.map(([event]) => event).filter(event => event.kind.startsWith("revision.")))
+        .toEqual([expect.objectContaining({ kind: "revision.failed", input_revision: 5 })]);
+      expect(api.reportResult.mock.calls[0]?.[1]).toMatchObject({ input_revision: 4 });
+      return;
+    }
     expect(progress.filter((event) => event.kind === "steering.applied")).toEqual([
       expect.objectContaining({ input_revision: revision, summary: { input_revision: revision, trigger_comment_id: `10${revision}` } })
     ]);
@@ -1177,6 +1399,7 @@ describe("TMatrix local steering", () => {
     expect(sent[1]).toContain("LOCAL_GUIDANCE_TWO");
     expect(sent[1]).toContain("A local check-in must never replace the complete final task handoff");
     expect(sent.map(prompt => prompt.includes("post_status_update"))).toEqual([statusUpdates, statusUpdates]);
+    expect(sent.map(prompt => prompt.includes("return AI_NEEDS_FEEDBACK right away"))).toEqual([true, true]);
     finish.resolve(undefined);
     await expect(running).resolves.toMatchObject({ status: "completed", threadId: "existing-thread" });
     expect(runStreamed).toHaveBeenCalledTimes(1);

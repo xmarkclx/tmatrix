@@ -34,7 +34,7 @@ import { TaskEditor } from "./task-edits.js";
 import { PermissionRequester } from "./permission-requests.js";
 import { deliverResult } from "./result-delivery.js";
 import { withImageLinkNote } from "./helpers/image-links.js";
-import { conversationReferenceSchema } from "./types.js";
+import { conversationReferenceSchema, isSteeringComment, steeringCommentContent, steeringCommentLabel } from "./types.js";
 import { isProvider, providers, type Provider } from "./runtime-routing.js";
 import type {
   ExecutionProfile,
@@ -57,6 +57,8 @@ const CLOSE_TASK_INSTRUCTION =
   "Set close_task to true only with AI_DONE and an explicit request in the latest human instructions to close or complete the task.";
 const RECHECK_INSTRUCTION =
   'Never ask the human to reply "continue", to wait, or to come back later. For short waits of about 10 minutes or less, stay in this session and poll every 1 to 2 minutes, sleeping between checks. For longer waits on external work, return AI_RECHECK with recheck_after_minutes set to an integer from 5 to 1440, close_task false, and a short user_message saying what you are waiting for. Set recheck_after_minutes to null for other outcomes. Provider usage limits are not a reason to use AI_RECHECK.';
+const ASK_IN_HANDOFF_INSTRUCTION =
+  "Worker commentary and status updates are one-way. A new Tzu Do comment may reach this active turn, but only a returned handoff can ask the person for an answer. If a human answer blocks progress, stop starting new work, let any background job you started finish or stop it, and return AI_NEEDS_FEEDBACK right away with the questions at the bottom of user_message. For questions that do not block the work, continue on stated assumptions and list them in the handoff.";
 const HANDOFF_OUTPUT_SCHEMA = {
   type: "object",
   additionalProperties: false,
@@ -140,7 +142,8 @@ export interface RunOutcome {
 
 /** Keeps only the newest edit for one active worker while its current turn runs. */
 export class SteeringMailbox {
-  private latest?: SteeringEvent;
+  private readonly pending: SteeringEvent[] = [];
+  constructor(private dispatchedRevision = -1) {}
   private readonly local: { id: string; message: string }[] = [];
   private localClosed = false;
   private readonly listeners = new Set<() => void>();
@@ -177,24 +180,38 @@ export class SteeringMailbox {
   }
 
   enqueue(event: SteeringEvent): boolean {
-    if (event.input_revision <= (this.latest?.input_revision ?? -1)) return false;
-    this.latest = event;
+    if (event.input_revision <= this.dispatchedRevision) return false;
+    const comment = isSteeringComment(event);
+    const first = this.pending[0];
+    if (first && !isSteeringComment(first) && first.input_revision >= event.input_revision) return false;
+    const index = this.pending.findIndex(pending => pending.input_revision >= event.input_revision);
+    if (this.pending[index]?.input_revision === event.input_revision) return false;
+    const position = index < 0 ? this.pending.length : index;
+    if (comment) this.pending.splice(position, 0, event);
+    else this.pending.splice(0, position, event);
     this.notify();
     return true;
   }
 
   latestAfter(inputRevision: number): SteeringEvent | undefined {
-    return this.latest && this.latest.input_revision > inputRevision ? this.latest : undefined;
+    return this.pending.find(event => event.input_revision > inputRevision);
+  }
+
+  discard(event: SteeringEvent): void {
+    const index = this.pending.findIndex(item => item.input_revision === event.input_revision);
+    if (index >= 0) this.pending.splice(index, 1);
+    this.dispatchedRevision = Math.max(this.dispatchedRevision, event.input_revision);
   }
 
   takeLatestAfter(inputRevision: number): SteeringEvent | undefined {
-    const latest = this.latestAfter(inputRevision);
-    delete this.latest;
-    return latest;
+    while (this.pending[0] && this.pending[0].input_revision <= inputRevision) this.pending.shift();
+    const event = this.pending.shift();
+    if (event) this.dispatchedRevision = Math.max(this.dispatchedRevision, event.input_revision);
+    return event;
   }
 
   get latestRevision(): number | undefined {
-    return this.latest?.input_revision;
+    return this.pending.at(-1)?.input_revision;
   }
 }
 
@@ -335,6 +352,7 @@ export class TicketRunner {
     let releaseConversation: ConversationLease | undefined;
     let conversationStore = this.conversationStore;
     let lastCompletedRoute: { store: ConversationStore | undefined; threadId: string | undefined } | undefined;
+    let pendingComment: SteeringEvent | undefined;
     let pendingLocal: ReturnType<SteeringMailbox["takeLocal"]>;
 
     const completedResult = (response: Handoff, contextNote?: string): TicketResult => ({
@@ -516,6 +534,10 @@ export class TicketRunner {
                 }
                 if (selected) await releaseConversation?.rememberRuntime?.(selected.id, selected.conversationStore.reference(openedThread));
               }
+              if (event.kind === "turn.started" && pendingComment) {
+                options.observe?.({ kind: "comment.delivered", text: `${steeringCommentLabel(pendingComment)} sent in the next runtime turn`, input_revision: pendingComment.input_revision });
+                pendingComment = undefined;
+              }
               if (event.kind === "turn.started" && rebuiltCodexThread) {
                 await sessionStore?.remember(ticket, rebuiltCodexThread, resumeId);
                 threadId = rebuiltCodexThread;
@@ -583,8 +605,9 @@ export class TicketRunner {
             event: "worker.steering_applied",
             input_revision: processedInputRevision
           }, "Queued steering input will continue in the current runtime conversation");
-          options.observe?.({ kind: "revision.delivering", text: "Task update queued for the next runtime turn", input_revision: processedInputRevision });
-          turnInput = buildSteeringPrompt(nextSteering, supportsRecheck);
+          if (isSteeringComment(nextSteering)) pendingComment = nextSteering;
+          else options.observe?.({ kind: "revision.delivering", text: "Task update queued for the next runtime turn", input_revision: processedInputRevision });
+          turnInput = steeringPrompt(nextSteering, supportsRecheck, !!statusUpdates);
         }
 
         if (!handoff) {
@@ -831,13 +854,13 @@ export class TicketRunner {
     let threadId: string | undefined;
     let usage: UsageSummary | undefined;
     let turnCompleted = false;
-    let acceptedRemote: { event: SteeringEvent; sawWork: boolean } | undefined;
+    const attemptedRemote: SteeringEvent[] = [];
+    const acceptedRemote: { event: SteeringEvent; sawWork: boolean }[] = [];
     const steer = thread.steer?.bind(thread);
     let live: LiveSteering | undefined;
     if (steer && steering && ticket) {
       const deliver = async (text: string, remote?: SteeringEvent) => {
         const origin = new URL(ticket.endpoints.history.replace(/^GET\s+/i, "")).origin;
-        if (remote && steering.mailbox.latestRevision !== remote.input_revision) return;
         const restoreInput = warning?.submitInput(text);
         let accepted: boolean;
         try {
@@ -848,7 +871,7 @@ export class TicketRunner {
         }
         if (!accepted) restoreInput?.();
         if (accepted && remote) {
-          acceptedRemote = { event: remote, sawWork: false };
+          acceptedRemote.push({ event: remote, sawWork: false });
         }
         return accepted;
       };
@@ -858,7 +881,30 @@ export class TicketRunner {
         deliver: async (message) => (await deliver(localSteeringPrompt(message, !!statusUpdates, supportsRecheck))) === true,
         remote: {
           next: steering.nextRemote,
-          deliver: (event) => deliver(liveRemoteSteeringPrompt(event, !!statusUpdates, supportsRecheck), event)
+          deliver: async (event) => {
+            const comment = isSteeringComment(event);
+            const prompt = comment
+              ? steeringPrompt(event, supportsRecheck, !!statusUpdates)
+              : liveRemoteSteeringPrompt(event, !!statusUpdates, supportsRecheck);
+            let accepted: boolean;
+            try {
+              accepted = await deliver(prompt, event);
+            } catch (cause) {
+              if (!(cause instanceof NotSentError)) {
+                steering.mailbox.discard(event);
+                const label = comment ? steeringCommentLabel(event) : "task update";
+                await observe?.({
+                  kind: comment ? "comment.failed" : "revision.failed",
+                  text: `Could not confirm ${label} delivery. It will not be resent automatically because the runtime may have received it.`,
+                  input_revision: event.input_revision
+                });
+                return false;
+              }
+              accepted = false;
+            }
+            attemptedRemote.push(event);
+            return accepted;
+          }
         }
       });
     }
@@ -870,8 +916,8 @@ export class TicketRunner {
       });
 
       for await (const event of streamed.events) {
-        if (acceptedRemote && (event.type === "item.started" || event.type === "item.completed")) {
-          acceptedRemote.sawWork = true;
+        if (event.type === "item.started" || event.type === "item.completed") {
+          for (const accepted of acceptedRemote) accepted.sawWork = true;
         }
         log.debug({
           event: "codex.event_received",
@@ -938,9 +984,30 @@ export class TicketRunner {
       });
     }
 
-    if (steering && acceptedRemote?.sawWork) {
-      steering.applyRemote(acceptedRemote.event);
-      await observe?.({ kind: "revision.delivering", text: "Runtime accepted the task update in the active turn", input_revision: acceptedRemote.event.input_revision });
+    if (steering) {
+      for (const event of attemptedRemote) {
+        const comment = isSteeringComment(event);
+        if (acceptedRemote.some(accepted => accepted.event === event && accepted.sawWork)) {
+          steering.applyRemote(event);
+          steering.mailbox.discard(event);
+          await observe?.({
+            kind: comment ? "comment.delivered" : "revision.delivered",
+            text: "Runtime produced work after the active-turn task update",
+            input_revision: event.input_revision
+          });
+          if (!comment) await observe?.({ kind: "revision.delivering", text: "Runtime accepted the task update in the active turn", input_revision: event.input_revision });
+        } else {
+          const next = steering.mailbox.latestAfter(event.input_revision - 1);
+          const covered = next && next.input_revision > event.input_revision && !isSteeringComment(next);
+          await observe?.({
+            kind: comment ? "comment.deferred" : "revision.deferred",
+            text: covered
+              ? `Included in the newer task update (revision ${next.input_revision})`
+              : "Task update queued for the next runtime turn",
+            input_revision: event.input_revision
+          });
+        }
+      }
     }
 
     return {
@@ -1068,6 +1135,7 @@ function buildPrompt(ticket: Ticket, history: unknown, toolPrompt: readonly stri
     "",
     ...toolPrompt,
     "Return the required structured handoff. Use outcome AI_DONE when the work is ready for user review, or AI_NEEDS_FEEDBACK when a specific human answer is required. Any inherited_context in durable history is branch-specific prior-session evidence; the current ticket and latest human revision override it, and important claims should be verified against the workspace. context_summary is private rolling operational memory attached to the same comment as user_message: record completed work, artifacts, decisions, verification, blockers, and next steps for a fresh worker; keep it as short as useful and normally under 8000 characters, and never include secrets or hidden chain-of-thought. Keep user_message concise and human-facing, and do not duplicate the context summary in it.",
+    ASK_IN_HANDOFF_INSTRUCTION,
     CLOSE_TASK_INSTRUCTION,
     ...(ticket.supports_recheck === true ? [RECHECK_INSTRUCTION] : []),
     USER_MESSAGE_FORMAT_INSTRUCTION
@@ -1122,6 +1190,7 @@ export function resumedCommentPrompt(
     ...(statusUpdates ? STATUS_UPDATE_PROMPT : []),
     ...(imageUploads ? IMAGE_UPLOAD_PROMPT : []),
     ...taskToolPrompt,
+    ASK_IN_HANDOFF_INSTRUCTION,
     "Return the required structured handoff for this comment.",
     CLOSE_TASK_INSTRUCTION,
     ...(supportsRecheck ? [RECHECK_INSTRUCTION] : []),
@@ -1137,6 +1206,7 @@ function scheduledRecheckPrompt(recheck: NonNullable<Ticket["recheck"]>, updates
     "",
     ...(updates ? [updates.trimEnd(), ""] : []),
     ...toolPrompt,
+    ASK_IN_HANDOFF_INSTRUCTION,
     CLOSE_TASK_INSTRUCTION,
     RECHECK_INSTRUCTION,
     "",
@@ -1164,9 +1234,32 @@ function buildSteeringPrompt(event: SteeringEvent, supportsRecheck: boolean): st
     "",
     event.content,
     "",
+    ASK_IN_HANDOFF_INSTRUCTION,
     "Return a fresh structured handoff for this latest revision. Carry forward all still-valid completed work, PR and commit links, screenshots, and questions from the earlier task handoff into one complete final user_message.",
     ...(supportsRecheck ? [RECHECK_INSTRUCTION] : []),
     "",
+    USER_MESSAGE_FORMAT_INSTRUCTION
+  ].join("\n");
+}
+
+function steeringPrompt(event: SteeringEvent, supportsRecheck: boolean, statusUpdates: boolean): string {
+  const comment = steeringCommentContent(event);
+  if (comment === undefined) return buildSteeringPrompt(event, supportsRecheck);
+  const id = event.trigger_comment_id == null ? "" : ` #${event.trigger_comment_id}`;
+  return [
+    `# Human instruction${id} (revision ${event.input_revision})`,
+    "",
+    "This comment arrived while you were working. Continue the same conversation and apply it before finalizing.",
+    ...(statusUpdates ? [event.trigger_comment_id == null
+      ? "Use `post_status_update` for meaningful progress."
+      : `If you can answer the comment now, use \`post_status_update\` with \`reply_to_comment_id\` set to ${event.trigger_comment_id}, then keep working.`] : []),
+    "",
+    comment,
+    "",
+    ASK_IN_HANDOFF_INSTRUCTION,
+    CLOSE_TASK_INSTRUCTION,
+    "Return the required structured handoff.",
+    ...(supportsRecheck ? [RECHECK_INSTRUCTION] : []),
     USER_MESSAGE_FORMAT_INSTRUCTION
   ].join("\n");
 }
@@ -1333,7 +1426,7 @@ function observeRuntimeEvent(event: WorkerThreadEvent, supportsRecheck: boolean)
 function localSteeringPrompt(message: string, statusUpdates: boolean, supportsRecheck: boolean): string {
   const statusHint = statusUpdates ? " You can use `post_status_update` to send a short answer mid-work." : "";
   const recheckHint = supportsRecheck ? ` ${RECHECK_INSTRUCTION}` : "";
-  return `The user sent this local TMatrix message. Continue the same conversation and preserve the current task revision.${statusHint} A local check-in must never replace the complete final task handoff. Return the required structured handoff.${recheckHint}\n\n${message}`;
+  return `The user sent this local TMatrix message. Continue the same conversation and preserve the current task revision.${statusHint} ${ASK_IN_HANDOFF_INSTRUCTION} A local check-in must never replace the complete final task handoff. Return the required structured handoff.${recheckHint}\n\n${message}`;
 }
 
 function localFollowUpPrompt(
@@ -1346,6 +1439,7 @@ function localFollowUpPrompt(
     "Set preserve_previous_handoff to false only when performing extra task work or changing the Tzu Do reply. Return a complete replacement handoff that carries forward all still-valid results, PR and commit links, screenshots, and questions from the earlier task handoff.",
     ...(statusUpdates ? ["While doing extra task work, you can use `post_status_update` for meaningful progress."] : []),
     ...(toolPrompt.length ? ["", ...toolPrompt] : []),
+    ASK_IN_HANDOFF_INSTRUCTION,
     ...(supportsRecheck ? [RECHECK_INSTRUCTION] : []),
     "",
     message
@@ -1358,5 +1452,5 @@ function liveRemoteSteeringPrompt(event: SteeringEvent, statusUpdates: boolean, 
     ? ` If a reply would be useful now, use \`post_status_update\` with \`reply_to_comment_id\` set to ${event.trigger_comment_id}.`
     : "";
   const recheckHint = supportsRecheck ? ` ${RECHECK_INSTRUCTION}` : "";
-  return `# ${instruction} (revision ${event.input_revision})\n\nThis new human instruction arrived while you were working. Apply it now and preserve completed work that remains valid.${statusHint} Keep working toward the one final structured handoff.${recheckHint}\n\n${event.content}`;
+  return `# Updated human input (revision ${event.input_revision})\n\n${instruction} arrived while you were working. Apply this snapshot now and preserve completed work that remains valid.${statusHint} Keep working toward the one final structured handoff. ${ASK_IN_HANDOFF_INSTRUCTION}${recheckHint}\n\n${event.content}`;
 }

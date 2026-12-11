@@ -88,6 +88,7 @@ Create HelloWorld.md with Hello World.
 {"summary":"Earlier context."}
 
 ${statusUpdates ? legacyStatusPrompt : ""}Return the required structured handoff. Use outcome AI_DONE when the work is ready for user review, or AI_NEEDS_FEEDBACK when a specific human answer is required. Any inherited_context in durable history is branch-specific prior-session evidence; the current ticket and latest human revision override it, and important claims should be verified against the workspace. context_summary is private rolling operational memory attached to the same comment as user_message: record completed work, artifacts, decisions, verification, blockers, and next steps for a fresh worker; keep it as short as useful and normally under 8000 characters, and never include secrets or hidden chain-of-thought. Keep user_message concise and human-facing, and do not duplicate the context summary in it.
+Worker commentary and status updates are one-way. A new Tzu Do comment may reach this active turn, but only a returned handoff can ask the person for an answer. If a human answer blocks progress, stop starting new work, let any background job you started finish or stop it, and return AI_NEEDS_FEEDBACK right away with the questions at the bottom of user_message. For questions that do not block the work, continue on stated assumptions and list them in the handoff.
 Set close_task to true only with AI_DONE and an explicit request in the latest human instructions to close or complete the task.
 ${legacyMessageRule}`,
     schema: JSON.stringify({
