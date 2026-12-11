@@ -271,7 +271,7 @@ describe("Gemini model selection through the ticket runner", () => {
   const permissionStatusBinding = "POST https://tasks.example.test/api/v1/ai/tickets/T-1001/permission-requests/status";
   const taskEditPrompt = [
     "## Editing other tasks",
-    "Call `edit_task` to change or create another task in this workspace: append to or replace a description, add a comment, set title/status/priority/tags, or create a task. Target a task by its canonical ID or display label (for example RENEW-39). Every edit is logged, shown to the person, and reversible. A comment is a silent note for the person; put instructions for a task's future AI runs in its description. The first 20 edits in a run need no permission. Deleting and moving tasks is not available. Never read local TMatrix credentials or call the Tzu Do API directly. List every task you edited or created in your final handoff.",
+    "Call `edit_task` to change or create another task in this workspace: append to or replace a description, add a comment, set title/status/priority/tags/AI Personality, queue an AI run with an instruction, or create a task. Target a task by its canonical ID or display label (for example RENEW-39). Every edit is logged, shown to the person, and reversible. A comment is a silent note for the person; put instructions for a task's future AI runs in its description. The first 20 edits in a run need no permission. Deleting and moving tasks is not available. Never read local TMatrix credentials or call the Tzu Do API directly. List every task you edited or created in your final handoff.",
     ""
   ].join("\n");
   const permissionPrompt = [
