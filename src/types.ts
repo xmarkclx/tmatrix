@@ -161,6 +161,7 @@ export interface StatusUpdate {
 
 export const TASK_ACTION_TEXT_LIMIT = 20_000;
 export const TASK_ACTION_TITLE_LIMIT = 500;
+export const TASK_ACTION_PERSONALITY_LIMIT = 80;
 export const TASK_ACTION_TYPES = [
   "append_description", "replace_description", "add_comment", "update_fields", "create_task", "queue_ai", "cancel_ai"
 ] as const;
@@ -176,7 +177,9 @@ export const taskActionInputSchema = z.object({
   parent: taskReference.optional(),
   status: taskReference.optional(),
   priority: taskReference.optional(),
-  tags: z.array(taskReference).max(50).optional()
+  tags: z.array(taskReference).max(50).optional(),
+  personality: z.string().trim().min(1).max(TASK_ACTION_PERSONALITY_LIMIT).optional(),
+  instruction: z.string().trim().min(1).max(TASK_ACTION_TEXT_LIMIT).optional()
 }).strict();
 export type TaskActionInput = z.infer<typeof taskActionInputSchema>;
 export type TaskAction = TaskActionInput & { id: string };

@@ -23,7 +23,8 @@ describe("task edit MCP tool", () => {
     const edit = vi.fn<NonNullable<RuntimeThreadOptions["editTask"]>>()
       .mockResolvedValueOnce(applied)
       .mockResolvedValueOnce({ status: "permission_required", reason: "ai_run", message: "Ask the person first." })
-      .mockResolvedValueOnce({ status: "rejected", reason: "closed" });
+      .mockResolvedValueOnce({ status: "rejected", reason: "closed" })
+      .mockResolvedValueOnce(applied);
     const server = await startTaskEditMcp(edit);
     const request = (method: string, params?: unknown, authorized = true) => fetch(server.url, {
       method: "POST", headers: { ...(authorized ? server.headers : {}), "Content-Type": "application/json" },
@@ -51,7 +52,9 @@ describe("task edit MCP tool", () => {
             text: { type: "string", maxLength: 20000 },
             title: { type: "string", minLength: 1, maxLength: 500 },
             project: { type: "string" }, parent: { type: "string" }, status: { type: "string" }, priority: { type: "string" },
-            tags: { type: "array", items: { type: "string" } }
+            tags: { type: "array", items: { type: "string" } },
+            personality: { type: "string", minLength: 1, maxLength: 80 },
+            instruction: { type: "string", minLength: 1, maxLength: 20000 }
           },
           required: ["type"], additionalProperties: false
         }
@@ -59,6 +62,8 @@ describe("task edit MCP tool", () => {
       for (const args of [
         {}, { type: "delete_task", target: "RENEW-39" }, { type: "add_comment", target: "RENEW-39", text: "x".repeat(20_001) },
         { type: "create_task", title: "x".repeat(501) }, { type: "update_fields", target: "RENEW-39", tags: "renewal" },
+        { type: "update_fields", target: "RENEW-39", personality: "" }, { type: "update_fields", target: "RENEW-39", personality: "x".repeat(81) },
+        { type: "queue_ai", target: "RENEW-40", instruction: "" }, { type: "queue_ai", target: "RENEW-40", instruction: "x".repeat(20_001) },
         { type: "add_comment", target: "RENEW-39", text: "Note", id: "f6a7a3a2-52d0-4c3b-9c0f-6f3a3a1d2b10" }
       ]) {
         expect(await call(args)).toMatchObject({ error: { code: -32602, message: "Invalid task edit arguments" } });
@@ -67,13 +72,15 @@ describe("task edit MCP tool", () => {
       const description = "界".repeat(20_000);
       const actions = [
         { type: "replace_description", target: "RENEW-39", text: description },
-        { type: "queue_ai", target: "0d9c7a52-7c1e-4f0e-9a44-1c5b8a2f6e11" },
-        { type: "create_task", title: "Follow up", parent: "RENEW-39", status: "todo", priority: "high", tags: ["renewal"] }
+        { type: "queue_ai", target: "0d9c7a52-7c1e-4f0e-9a44-1c5b8a2f6e11", instruction: "Rerun with the new copy." },
+        { type: "create_task", title: "Follow up", parent: "RENEW-39", status: "todo", priority: "high", tags: ["renewal"] },
+        { type: "update_fields", target: "RENEW-39", personality: "HIGH" }
       ];
       const receipts = [
         applied,
         { status: "permission_required", reason: "ai_run", message: "Ask the person first." },
-        { status: "rejected", reason: "closed" }
+        { status: "rejected", reason: "closed" },
+        applied
       ];
       for (const [index, action] of actions.entries()) {
         expect(await call(action)).toMatchObject({
