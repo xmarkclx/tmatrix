@@ -477,10 +477,16 @@ export class ApiClient implements TicketApi {
     const formData = options.body instanceof FormData ? options.body : undefined;
     // The upload endpoint can save an image before a request times out.
     const maxAttempts = options.optional || formData ? 1 : this.config.max_request_attempts;
+    const isPoll = options.operation === "poll";
     const isStatusUpdate = options.operation === "status_update";
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(new Error("Request timed out")), this.config.request_timeout_ms);
+      const timeout = setTimeout(() => controller.abort(isPoll ? new WorkerError({
+        message: `Poll request timed out after ${this.config.request_timeout_ms} ms`,
+        code: "HTTP_REQUEST_TIMEOUT",
+        stage: "http.poll",
+        retryable: true
+      }) : new Error("Request timed out")), this.config.request_timeout_ms);
       const abortFromCaller = () => controller.abort(options.signal?.reason);
       if (options.signal?.aborted) abortFromCaller();
       else options.signal?.addEventListener("abort", abortFromCaller, { once: true });
@@ -497,7 +503,7 @@ export class ApiClient implements TicketApi {
           attempt
         }, "Outbound API request started");
 
-        const response = await this.fetch(options.url, {
+        const pendingResponse = this.fetch(options.url, {
           method: options.method,
           headers: {
             ...IDENTITY_CONTRACT_HEADERS,
@@ -512,12 +518,20 @@ export class ApiClient implements TicketApi {
           signal: controller.signal,
           ...(options.optional || isStatusUpdate || formData ? { redirect: "error" } : {})
         });
+        // Polls must release the source even when the transport ignores abort.
+        const pollAborted = isPoll ? new Promise<never>((_, reject) => {
+          const rejectOnAbort = () => reject(controller.signal.reason);
+          if (controller.signal.aborted) rejectOnAbort();
+          else controller.signal.addEventListener("abort", rejectOnAbort, { once: true });
+        }) : undefined;
+        const response = await (pollAborted ? Promise.race([pendingResponse, pollAborted]) : pendingResponse);
         if (options.optional && response.status === 404) {
           await response.body?.cancel().catch(() => undefined);
           return optionalEndpointMissing;
         }
 
-        const responseText = await response.text();
+        const pendingText = response.text();
+        const responseText = await (pollAborted ? Promise.race([pendingText, pollAborted]) : pendingText);
         if (options.checkUsageCompatibility && response.status === 400 &&
           response.headers.get("content-type")?.includes("application/json")) {
           const unsupported = options.checkUsageCompatibility(responseText);
@@ -596,7 +610,7 @@ export class ApiClient implements TicketApi {
         if (!willRetry) break;
         this.metrics.increment("http_retries");
         try {
-          await this.sleep(this.retryDelay(attempt, lastError), isStatusUpdate ? options.signal : undefined);
+          await this.sleep(this.retryDelay(attempt, lastError), isPoll || isStatusUpdate ? options.signal : undefined);
         } catch (cause) {
           lastError = this.normalizeRequestError(cause, options, operationId);
           break;
