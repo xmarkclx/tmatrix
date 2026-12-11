@@ -1,6 +1,9 @@
 import { z } from "zod";
 
 const recordSchema = z.record(z.string(), z.unknown());
+const personalJournalHeading = "\n\n## Contextually Relevant Personal Journal\n\n";
+const projectJournalHeading = "\n\n### Contextually Relevant Journal Entries\n\n";
+const taskJournalHeading = "\n\n## Contextually Relevant Journal Entries\n\n";
 const sectionNames = [
   "Global Context", "Project Context", "Project Path", "Task", "Ancestor Tasks",
   "AI Work Item", "Complete Comment History", "Required Result"
@@ -29,19 +32,27 @@ export function serializePromptHistory(instructions: string, history: unknown): 
       typeof task.id === "string" && typeof task.projectId === "string" &&
       (task.hiddenContext == null || typeof task.hiddenContext === "string")) {
     const hidden = typeof task.hiddenContext === "string" ? task.hiddenContext : "";
-    const body = `${task.description}${hidden ? `\n\n# Hidden Context\n\n${hidden}` : ""}`;
-    const suffix = `${body}\n\nCanonical task ID: ${task.id}\nCanonical project ID: ${task.projectId}\nDisplay labels are not action identifiers or route aliases.`;
-    if (taskSection.endsWith(`\n\n${suffix}`)) {
-      task.description = reference(task.description, "# Task description");
-      if (typeof task.hiddenContext === "string") {
-        task.hiddenContext = reference(task.hiddenContext, "# Hidden Context in # Task");
+    const suffix = `${hidden ? `\n\n# Hidden Context\n\n${hidden}` : ""}\n\nCanonical task ID: ${task.id}\nCanonical project ID: ${task.projectId}\nDisplay labels are not action identifiers or route aliases.`;
+    if (taskSection.endsWith(suffix)) {
+      const body = taskSection.slice(0, -suffix.length);
+      const description = `\n\n${task.description}`;
+      const firstJournalHeading = body.indexOf(taskJournalHeading);
+      const trailingDescription = body.endsWith(description) &&
+        (firstJournalHeading < 0 || body.length - description.length <= firstJournalHeading);
+      const descriptionWithJournal = body.indexOf(description + taskJournalHeading);
+      if (trailingDescription || (descriptionWithJournal >= 0 && descriptionWithJournal <= firstJournalHeading)) {
+        task.description = reference(task.description, "# Task description");
+        if (typeof task.hiddenContext === "string") {
+          task.hiddenContext = reference(task.hiddenContext, "# Hidden Context in # Task");
+        }
+        source.task = task;
       }
-      source.task = task;
     }
   }
 
+  const globalSection = sections.get("Global Context");
   if (typeof source.global_context === "string" &&
-      sections.get("Global Context") === source.global_context) {
+      (globalSection === source.global_context || globalSection?.startsWith(source.global_context + personalJournalHeading))) {
     source.global_context = reference(source.global_context, "# Global Context");
   }
 
@@ -101,7 +112,7 @@ function instructionSections(instructions: string): Map<string, string> | undefi
 function projectContext(value: unknown, section: string): unknown {
   const project = historyRecord(value);
   if (!project || typeof project.context !== "string") return value;
-  let covered = section === project.context;
+  let covered = section === project.context || section.startsWith(project.context + projectJournalHeading);
   if (!covered && typeof project.name === "string" && typeof project.id === "string") {
     const header = `## Project: ${project.name.replace(/[\r\n]+/g, " ")} (#${project.id})`;
     const block = `${header}\n\n${project.context}`;
@@ -109,7 +120,7 @@ function projectContext(value: unknown, section: string): unknown {
     const end = start + block.length;
     covered = start >= 0 && section.indexOf(header) === section.lastIndexOf(header) &&
       (start === 0 || section.slice(start - 2, start) === "\n\n") &&
-      (end === section.length || section.slice(end).startsWith("\n\n## Project: "));
+      (end === section.length || section.startsWith("\n\n## Project: ", end) || section.startsWith(projectJournalHeading, end));
   }
   if (covered && typeof project.context === "string") {
     project.context = reference(project.context, "# Project Context");

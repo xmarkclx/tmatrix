@@ -1,4 +1,4 @@
-import { accessSync, constants, statSync } from "node:fs";
+import { accessSync, constants, existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { WorkerError } from "../../errors.js";
@@ -43,9 +43,11 @@ export default {
       // agy has no config-dir variable, so HOME moves (and agy keeps credential state under
       // XDG config, which must stay per account). Keep git and gh pointed at the user's real config.
       const home = base.HOME || homedir();
-      const environment: Record<string, string> = { GIT_CONFIG_GLOBAL: resolve(home, ".gitconfig"),
-        GH_CONFIG_DIR: resolve(base.XDG_CONFIG_HOME || resolve(home, ".config"), "gh"),
-        ...base, HOME: directory, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
+      const legacyGitConfig = resolve(home, ".gitconfig");
+      const gitConfigGlobal = base.GIT_CONFIG_GLOBAL ?? (existsSync(legacyGitConfig) ? legacyGitConfig
+        : resolve(base.XDG_CONFIG_HOME || resolve(home, ".config"), "git", "config"));
+      const environment: Record<string, string> = { ...base, HOME: directory, GIT_CONFIG_GLOBAL: gitConfigGlobal,
+        GH_CONFIG_DIR: resolve(base.XDG_CONFIG_HOME || resolve(home, ".config"), "gh"), AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
         ...(process.platform === "win32" ? { USERPROFILE: directory } : {}),
         ...(executable ? { TMATRIX_AGY_PATH: executable } : {}) };
       for (const key of ["GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_LLM_GATEWAY_API_KEY", "AGY_ADC_AUTH",
@@ -65,7 +67,7 @@ export default {
         if (accountEnvironment && !await loggedIn(accountEnvironment)) return { plan: "unavailable", authenticated: false };
         const environment = accountEnvironment ?? context.environment;
         const executable = geminiExecutable(environment);
-        return executable ? readGeminiQuota(executable, environment, signal) : { plan: "unknown" };
+        return executable ? readGeminiQuota(executable, environment, signal, { logger: context.logger }) : { plan: "unknown" };
       }
     };
   }

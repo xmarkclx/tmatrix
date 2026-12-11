@@ -23,6 +23,7 @@ import { probeAccount, scanAccounts, type RuntimeAccount } from "./runtime-accou
 import type { RuntimeAdapter } from "./runtime-adapter.js";
 
 async function main(): Promise<void> {
+  const startedAt = Date.now();
   const config = await loadEngineConfig();
   const { logger, close } = createLogger(config);
   const sourceMetrics: { metrics: Metrics; logger: typeof logger }[] = [];
@@ -81,13 +82,20 @@ async function main(): Promise<void> {
   const usageProbe = (provider: Provider) => async (signal: AbortSignal) => {
     const engine = await engineFor(provider);
     const accounts = await scanAccounts(configDirectory, engine.adapter, runtimeEnvironment);
-    return Promise.all(accounts.map(account => probeAccount(account, engine.readQuota, { signal, timeoutMs: 25_000 })));
+    return Promise.all(accounts.map(async account => {
+      const reading = await probeAccount(account, engine.readQuota, { signal, timeoutMs: provider === "gemini" ? 42_000 : 25_000 });
+      if (!engine.readQuota && engine.adapter.accounts?.loggedIn &&
+          !await engine.adapter.accounts.loggedIn(account.environment)) {
+        return { account: account.label, quota: { plan: "unavailable" as const, authenticated: false as const } };
+      }
+      return reading;
+    }));
   };
   const usageReporter = new WorkerUsageReporter({
     ...(multiProvider ? { codex: usageProbe("codex") } : {}),
     ...(adapter.id === "claude" || claudeEngine ? { claude: usageProbe("claude") } : {}),
     ...(dedicatedGemini || multiProvider ? { gemini: usageProbe("gemini") } : {})
-  }, logger, process.env.TMATRIX_USAGE_SOURCE_ID);
+  }, logger, process.env.TMATRIX_USAGE_SOURCE_ID, { startedAt });
   const conversationDirectory = config.conversation_state_dir
     ? resolve(config.conversation_state_dir)
     : resolve(process.env.XDG_STATE_HOME || resolve(homedir(), ".local", "state"), "aiworker", "conversations");
@@ -127,6 +135,7 @@ async function main(): Promise<void> {
         const selected = await selectAccountRuntime({
           provider, model, cwd, signal, accounts, cursors: accountCursors, context,
           runtimeFactory: engine.runtimeFactory, readQuota: engine.readQuota,
+          ...(engine.adapter.accounts?.loggedIn ? { loggedIn: engine.adapter.accounts.loggedIn } : {}),
           storeFor(account) {
             if (account.directory) return storeFor(engine.adapter, account);
             const store = defaultStores.get(provider) ?? storeFor(engine.adapter);
@@ -147,6 +156,7 @@ async function main(): Promise<void> {
         onCancellation: request => { child.handleCancellation(request, "push"); } });
       child = new Supervisor({ config: sourceConfig, poller: api, runner, cancellationApi: api,
         control, logger: sourceLogger, metrics, sharedCapacity,
+        onUsageSyncRequested: requestedAt => usageReporter.requestRefresh(source.metadata.id, requestedAt),
         ...(process.env.TMATRIX_CONTROL_FILE ? { localState: new LocalWorkerState(adapter.id, adapter.id === "claude" ? claudeModel : dedicatedGemini ? geminiModel : undefined) } : {}) });
       return child;
     }

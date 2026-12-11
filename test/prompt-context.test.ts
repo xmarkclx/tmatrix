@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { ConversationStore } from "../src/conversation-store.js";
+import { conversationContext } from "../src/helpers/conversation-context.js";
 import { nullLogger } from "../src/logger.js";
 import type { TicketHistoryReader } from "../src/helpers/ticket-history.js";
 import { Metrics } from "../src/metrics.js";
@@ -38,7 +39,7 @@ async function preparedPrompt(ticket: Ticket, history: unknown, options: {
     ...(options.prepareHistory ? { prepareTicketHistory: options.prepareHistory } : {})
   };
   const runner = new TicketRunner({
-    api: { markTaken: async () => undefined, getHistory: async () => history, reportProgress: async () => undefined, reportResult: async () => undefined },
+    api: { markTaken: async () => undefined, getHistory: async () => history, reportProgress: async () => undefined, reportStatusUpdate: async () => undefined, reportResult: async () => undefined },
     codexFactory: () => runtime, logger: nullLogger(), metrics: new Metrics(),
     ...(options.store ? { conversationStore: options.store } : {})
   });
@@ -98,6 +99,14 @@ describe("model-facing durable context", () => {
     });
   });
 
+  it("keeps a changed description when a journal entry quotes it", async () => {
+    const { ticket, history } = promptFixture(0);
+    const description = "The latest task description from durable history. ".repeat(4);
+    const instructions = ticket.instructions.replace("\n\n# Hidden Context", `\n\n## Contextually Relevant Journal Entries\n\nQuoted draft:\n\n${description}\n\n# Hidden Context`);
+    const prompt = await preparedPrompt({ ...ticket, instructions }, { ...history, task: { ...history.task, description } });
+    expect(residualHistory(prompt)).toMatchObject({ task: { description } });
+  });
+
   it("preserves unknown JSON keys when copying records for projection", async () => {
     const { ticket, history } = promptFixture(12);
     const extension: unknown = JSON.parse('{"__proto__":{"instruction":"UNIQUE_EXTENSION_REQUIREMENT"}}');
@@ -134,6 +143,35 @@ describe("model-facing durable context", () => {
     expect(await preparedPrompt(ticket, "LEGACY_TEXT\n  preserve indentation\n")).toContain("LEGACY_TEXT\n  preserve indentation\n");
   });
 
+  it("sends only the renamed parent's title with a new comment on a saved conversation", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "tmatrix-prompt-ancestor-"));
+    try {
+      const { ticket, history } = promptFixture(12);
+      const store = new ConversationStore({ directory, namespace: "https://example.test" });
+      const projectId = history.task.projectId;
+      const root = { id: "root", parentId: null, projectId, title: "Root title", description: "Root requirements." };
+      const parent = { id: "parent", parentId: root.id, projectId, title: "Original parent title", description: "Parent requirements." };
+      const threadId = "saved-thread";
+      await store.remember(ticket, threadId);
+      await store.rememberContext(ticket, threadId, conversationContext({ ...history, ancestor_tasks: [root, parent] }));
+      const trigger = { id: "reply", content: "Continue with the new parent title." };
+      const prompt = await preparedPrompt({ ...ticket, trigger_comment_id: trigger.id }, {
+        ...history,
+        conversation: store.reference(threadId),
+        trigger_comment: trigger,
+        ancestor_tasks: [root, { ...parent, title: "Renamed parent" }]
+      }, { store });
+
+      const updates = prompt.split("# Updated task context\n")[1]?.split("\n\n")[0];
+      if (updates === undefined) throw new Error("Missing ancestor update from resumed prompt");
+      expect(JSON.parse(updates)).toEqual({ "ancestor_tasks.parent.title": { ancestorTaskId: "parent", title: "Renamed parent" } });
+      expect(prompt).toContain(trigger.content);
+      expect(prompt).not.toContain("COMMENT_11:");
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("uses compact complete recovery input when a resumed conversation is missing", async () => {
     const directory = await mkdtemp(join(tmpdir(), "tmatrix-prompt-recovery-"));
     try {
@@ -156,6 +194,48 @@ describe("model-facing durable context", () => {
 });
 
 describe("ticket history lookup", () => {
+  it.each([false, true])("deduplicates context with journal sections and defers comments (hidden context: %s)", async hasHidden => {
+    const { ticket, history } = promptFixture(12);
+    const [ancestorProject] = history.ancestor_projects;
+    if (!ancestorProject) throw new Error("Expected an ancestor project");
+    const hidden = "PRIVATE_TASK_REQUIREMENT: " + "Keep the private task requirements. ".repeat(4);
+    const description = hasHidden
+      ? `${history.task.description}\n\n## Contextually Relevant Journal Entries\n\nInstructions for readers of the project journal.`
+      : history.task.description;
+    const journal = { id: "note", content: "A marked task journal entry.", createdAt: "2026-10-13T00:00:00Z", updatedAt: "2026-10-13T00:00:00Z" };
+    const taskJournal = `\n\n## Contextually Relevant Journal Entries\n\n${journal.content}`;
+    const originalHidden = `\n\n# Hidden Context\n\n${history.task.hiddenContext}`;
+    const instructions = ticket.instructions
+      .replace(history.global_context, `${history.global_context}\n\n## Contextually Relevant Personal Journal\n\nA marked personal journal entry.`)
+      .replace(ancestorProject.context, "$&\n\n### Contextually Relevant Journal Entries\n\nA marked ancestor project journal entry.")
+      .replace(history.context_project.context, "$&\n\n### Contextually Relevant Journal Entries\n\nA marked context project journal entry.")
+      .replace(history.task.description, description)
+      .replace(originalHidden, taskJournal + (hasHidden ? `\n\n# Hidden Context\n\n${hidden}` : ""));
+    const updated = { ...history, task: { ...history.task, description, hiddenContext: hasHidden ? hidden : null }, task_context_journal_entries: [journal] };
+
+    const prompt = await preparedPrompt({ ...ticket, instructions }, updated, {
+      prepareHistory: async read => {
+        expect(read({ comment_id: "12" })).toMatchObject({ comment: { id: "12", content: expect.stringContaining("COMMENT_11:") } });
+        return true;
+      }
+    });
+
+    expect(residualHistory(prompt)).toMatchObject({
+      global_context: "[Same text as # Global Context in ticket instructions.]",
+      task_project: { context: "[Same text as # Project Context in ticket instructions.]" },
+      context_project: { context: "[Same text as # Project Context in ticket instructions.]" },
+      ancestor_projects: [{ context: "[Same text as # Project Context in ticket instructions.]" }],
+      task: {
+        description: "[Same text as # Task description in ticket instructions.]",
+        hiddenContext: hasHidden ? "[Same text as # Hidden Context in # Task in ticket instructions.]" : null
+      },
+      task_context_journal_entries: [journal]
+    });
+    expect(prompt).toContain("A marked personal journal entry.");
+    expect(prompt).toContain("read_ticket_history");
+    expect(prompt).not.toContain("COMMENT_11:");
+  });
+
   it("keeps the current task and request in a fresh prompt and retrieves only the requested history", async () => {
     const { ticket, history } = promptFixture(25);
     const currentRequest = "Please check the existing branch and use the new colors.";

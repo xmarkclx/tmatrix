@@ -107,7 +107,7 @@ func (p *matrixPlayback) ingest(w backend.Worker, width int, now time.Time) {
 		if initial {
 			p.seen[key] = true
 		} else {
-			add(key, steeringLabel(s.Status))
+			add(key, steeringLabel(s.Status, w.WorkerType))
 		}
 	}
 	// Smooth arrival volume in screen rows/sec. Initial replay isn't live traffic.

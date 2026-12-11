@@ -136,9 +136,18 @@ tag at HEAD. Building a source binary alone never publishes or installs a releas
 
 `tmatrix update`, the release installer, `tmatrix setup`, and service installation
 refuse upgrades while
-workers are active. A deferred attempt leaves the existing CLI, engine settings,
-service, and intake unchanged. There is no automatic retry that pauses the queue.
-Run the update again when the daemon is idle.
+workers are active. Use `tmatrix update --when-idle` to install now if the engine
+is idle or schedule the update if workers are active. The daemon checks the
+saved request every 20 seconds while intake continues. The request survives
+daemon restarts and reboots. If a worker starts during preparation, the daemon
+retries on the next check. Installer failures retry after 30 minutes. For logs,
+run `journalctl --user -t tmatrix-pending-update` on systemd or check
+`pending-update.log` in the TMatrix configuration directory for a standalone
+daemon or LaunchAgent.
+
+Run `tmatrix status` to see a pending update. Use
+`tmatrix update --cancel-when-idle` to remove the request. An installer that
+already started can finish.
 
 The installer verifies and prepares the release, then asks the old engine to
 stop only if it is still idle. A worker admitted after preflight defers the

@@ -30,7 +30,19 @@ for tool in curl tar install; do
 done
 temp=$(mktemp -d)
 lock=
-cleanup() { rm -rf "$temp"; if [ -n "$lock" ]; then rmdir "$lock"; fi; }
+reserved=
+busy=
+cleanup() {
+  status=$?
+  rm -rf "$temp"
+  if [ -n "$lock" ]; then rmdir "$lock"; fi
+  if [ "$status" -ne 0 ]; then
+    # Reserve 75 and 76 for outcomes the deferred updater understands.
+    if [ -n "$busy" ]; then exit 75; fi
+    if [ -n "$reserved" ]; then exit 76; fi
+    case "$status" in 75|76) exit 1 ;; esac
+  fi
+}
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' HUP TERM
@@ -104,8 +116,13 @@ if ! mkdir "$lock" 2>/dev/null; then
 fi
 # Reserve an idle engine before changing the CLI, settings, or OS service.
 # Busy workers leave intake running and can retry the installer after finishing.
-if ! "$temp/tmatrix" upgrade prepare; then
+if "$temp/tmatrix" upgrade prepare; then
+  reserved=1
+else
+  prepare_status=$?
   echo 'Upgrade deferred. The existing installation is unchanged; retry when workers are idle.' >&2
+  # Match the exit code from tmatrix upgrade prepare for a busy engine.
+  if [ "$prepare_status" -eq 75 ]; then busy=1; fi
   exit 1
 fi
 # Unique immutable bundles retain the previous installation for recovery.

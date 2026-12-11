@@ -4,11 +4,15 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 import { createClaudeRuntime } from "../src/adapters/claude/runtime.js";
 import { LEASE_ENV, processStart } from "../src/conversation-recovery.js";
+import { startImageUploadMcp } from "../src/image-upload-mcp.js";
+import type { ImageUploadResult } from "../src/image-uploads.js";
 import type { RuntimeThreadOptions, ThreadLike, WorkerThreadEvent } from "../src/runtime-adapter.js";
 
 vi.mock("node:child_process", { spy: true });
+vi.mock("../src/image-upload-mcp.js", { spy: true });
 
 const cli = String.raw`#!/usr/bin/env node
 import { appendFileSync, existsSync, writeFileSync } from "node:fs";
@@ -22,14 +26,21 @@ const session = flag(resume ? "--resume" : "--session-id");
 const output = (event) => console.log(JSON.stringify({ session_id: session, ...event }));
 const scenario = process.env.FIXTURE_SCENARIO;
 let turn = 0;
-// Like the real CLI, each stdin line is a user message and gets its own result while stdin stays open.
+// Like the real CLI, each stdin line is a user message. A message that arrives mid-turn may be
+// folded into the current reply ("fold") or answered as its own turn ("steer"). After stdin
+// closes, the CLI still answers what it already read, then exits.
 for await (const line of createInterface({ input: process.stdin })) {
 const input = JSON.parse(line);
 turn += 1;
-if (scenario === "steer" && turn === 1) {
+if ((scenario === "steer" || scenario === "fold") && turn === 1) {
   writeFileSync(session, "");
   output({ type: "system", subtype: "init" });
   output({ type: "assistant", message: { content: [{ type: "text", text: "Starting." }] } });
+  continue;
+}
+if (scenario === "fold") {
+  output({ type: "result", subtype: "success", is_error: false,
+    structured_output: { outcome: "AI_DONE", context_summary: "durable state", user_message: "Both: " + input.message.content } });
   continue;
 }
 if (scenario === "steer") {
@@ -40,12 +51,30 @@ if (scenario === "steer") {
   output(handoff("Steered: " + input.message.content));
   continue;
 }
+const servers = args.includes("--mcp-config") ? JSON.parse(flag("--mcp-config")).mcpServers : {};
+async function callTool(server, name, toolArguments) {
+  const response = await fetch(server.url, {
+    method: "POST",
+    headers: { ...server.headers, "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: turn, method: "tools/call",
+      params: { name, arguments: toolArguments } })
+  });
+  return { type: server.type, url: server.url, response: await response.json() };
+}
+const status = servers["tmatrix-status"];
+const upload = servers["tmatrix-upload"];
+const tasks = servers["tmatrix-tasks"];
+const permission = servers["tmatrix-permission"];
 appendFileSync("calls", JSON.stringify({
   session, resume, name: args.find(arg => arg.startsWith("--name=")),
   model: flag("--model"), effort: flag("--effort"),
   schema: JSON.parse(flag("--json-schema")),
   nested: process.env.CLAUDECODE ?? null, queueKey: process.env.API_KEY ?? null,
-  autoUpdater: process.env.DISABLE_AUTOUPDATER, content: input.message.content
+  autoUpdater: process.env.DISABLE_AUTOUPDATER, content: input.message.content,
+  ...(status ? { statusMcp: await callTool(status, "post_status_update", { text: input.message.content }) } : {}),
+  ...(upload ? { uploadMcp: await callTool(upload, "upload_image", { path: input.message.content }) } : {}),
+  ...(tasks ? { taskMcp: await callTool(tasks, "edit_task", { type: "add_comment", target: "RENEW-39", text: input.message.content }) } : {}),
+  ...(permission ? { permissionMcp: await callTool(permission, "request_permission", { message: input.message.content, edits: 30 }) } : {})
 }) + "\n");
 if (resume && !existsSync(session)) {
   output({ type: "result", subtype: "error_during_execution", is_error: true,
@@ -91,6 +120,25 @@ if (resume && !existsSync(session)) {
     } }),
     usage: { input_tokens: 10, cache_read_input_tokens: 20, cache_creation_input_tokens: 30, output_tokens: 5 }
   });
+  if (scenario === "stuck-background") {
+    // Like codex exec started without < /dev/null: blocked reading a stdin pipe nobody writes to.
+    // Claude Code waits for it and never exits.
+    const background = spawn(process.execPath, ["-e", "require('node:fs').readFileSync(0)"], { stdio: ["pipe", "ignore", "ignore"] });
+    writeFileSync("pids", JSON.stringify([process.pid, background.pid]));
+    setInterval(() => {}, 1000);
+  }
+  if (scenario === "lingering") {
+    // Claude Code prints a trailing non-turn event, then stays open with nothing left to run.
+    output({ type: "system", subtype: "status" });
+    writeFileSync("pids", JSON.stringify([process.pid]));
+    setInterval(() => {}, 1000);
+  }
+  if (scenario === "silent-background") {
+    // A long job that prints nothing while it waits, then finishes; Claude Code exits after it.
+    const background = spawn(process.execPath, ["-e",
+      "setTimeout(() => require('node:fs').writeFileSync('background.done', 'done'), 800)"], { stdio: "ignore" });
+    background.once("exit", () => process.exit(0));
+  }
 }
 }
 `;
@@ -103,7 +151,7 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
     await Promise.all(dirs.splice(0).map(dir => rm(dir, { recursive: true, force: true })));
   });
 
-  async function fixture(scenario = "normal", environment: Record<string, string> = {}) {
+  async function fixture(scenario = "normal", environment: Record<string, string> = {}, afterReplyCheckMs?: number) {
     const dir = await mkdtemp(join(tmpdir(), "tmatrix-claude-test-"));
     dirs.push(dir);
     const executable = join(dir, "fake-claude.mjs");
@@ -117,7 +165,7 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
         ...environment
       },
       logger: { warn() {}, error() {} }
-    }, executable);
+    }, executable, afterReplyCheckMs);
     const options: RuntimeThreadOptions = {
       model: "gpt-6-sol",
       modelReasoningEffort: "ultra",
@@ -164,7 +212,7 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
     }
   });
 
-  it("rejects the entire turn when the prepared attachments exceed the combined size limit", async () => {
+  it("leaves out an attachment over the combined size limit and still runs the turn", async () => {
     const { dir, runtime, options, calls } = await fixture();
     const first = join(dir, "first.png");
     const second = join(dir, "second.png");
@@ -176,8 +224,12 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
         { type: "local_image", path: first },
         { type: "local_image", path: second }
       ], { outputSchema });
-      await expect(collect(turn.events)).rejects.toMatchObject({ code: "CLAUDE_ATTACHMENT_INVALID" });
-      await expect(calls()).rejects.toMatchObject({ code: "ENOENT" });
+      expect((await collect(turn.events)).at(-1)).toMatchObject({ type: "turn.completed" });
+      const content = ((await calls())[0] as { content: Array<{ type: string; text?: string }> }).content;
+      expect(content.map(entry => entry.type)).toEqual(["text", "image", "text"]);
+      expect(content[2]!.text).toBe(
+        "1 attached image was not included because Claude Code could not read it or the image size limit was exceeded."
+      );
     } finally {
       await runtime.close();
     }
@@ -230,6 +282,88 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
     }
   });
 
+  it("passes working task edit and permission tools to Claude, reuses both servers across turns and closes them", async () => {
+    const { runtime, options, calls } = await fixture();
+    const applied = { status: "applied", task_id: "task-39", task_label: "RENEW-39", edits_used: 1, edits_free_limit: 20 } as const;
+    const editTask = vi.fn<NonNullable<RuntimeThreadOptions["editTask"]>>().mockResolvedValue(applied);
+    const requestPermission = vi.fn<NonNullable<RuntimeThreadOptions["requestPermission"]>>().mockResolvedValue({ status: "approved" });
+    const serverSchema = z.object({ url: z.url() });
+    let urls: { taskMcp: { url: string }; permissionMcp: { url: string } };
+    try {
+      const thread = runtime.startThread({ ...options, editTask, requestPermission });
+      await run(thread, "First note.");
+      await run(thread, "Second note.");
+      const invocations = await calls();
+      urls = z.object({ taskMcp: serverSchema, permissionMcp: serverSchema }).parse(invocations[0]);
+      const mcpReceipt = (url: string, result: unknown) => ({ type: "http", url, response: { jsonrpc: "2.0", id: 1,
+        result: { content: [{ type: "text", text: JSON.stringify(result) }], isError: false } } });
+      const taskMcp = mcpReceipt(urls.taskMcp.url, applied);
+      const permissionMcp = mcpReceipt(urls.permissionMcp.url, { status: "approved" });
+      expect(invocations).toMatchObject([{ resume: false, taskMcp, permissionMcp }, { resume: true, taskMcp, permissionMcp }]);
+      expect(invocations[0]).not.toHaveProperty("statusMcp");
+      expect(invocations[0]).not.toHaveProperty("uploadMcp");
+      expect(editTask.mock.calls).toEqual([
+        [{ type: "add_comment", target: "RENEW-39", text: "First note." }],
+        [{ type: "add_comment", target: "RENEW-39", text: "Second note." }]
+      ]);
+      expect(requestPermission.mock.calls).toEqual([[{ message: "First note.", edits: 30 }], [{ message: "Second note.", edits: 30 }]]);
+    } finally {
+      await runtime.close();
+    }
+    await expect(fetch(urls.taskMcp.url)).rejects.toThrow();
+    await expect(fetch(urls.permissionMcp.url)).rejects.toThrow();
+  });
+
+  it("passes working status and upload tools to Claude and reuses both servers across turns", async () => {
+    const { runtime, options, calls } = await fixture();
+    const postStatusUpdate = vi.fn<NonNullable<RuntimeThreadOptions["postStatusUpdate"]>>().mockResolvedValue({ status: "posted" });
+    const receipt: ImageUploadResult = {
+      status: "uploaded", url: "/api/uploads/images/markdown-images/task/98ec8de2-bd9e-4190-9dff-cdfb61c6ef44.png"
+    };
+    const uploadImage = vi.fn<NonNullable<RuntimeThreadOptions["uploadImage"]>>().mockResolvedValue(receipt);
+    const serverSchema = z.object({ url: z.url() });
+    let urls: { statusMcp: { url: string }; uploadMcp: { url: string } };
+    try {
+      const thread = runtime.startThread({ ...options, postStatusUpdate, uploadImage });
+      await run(thread, "/tmp/first.png");
+      await run(thread, "/tmp/second.png");
+      const invocations = await calls();
+      urls = z.object({ statusMcp: serverSchema, uploadMcp: serverSchema }).parse(invocations[0]);
+      const mcpReceipt = (url: string, result: unknown) => ({ type: "http", url, response: { jsonrpc: "2.0", id: 1,
+        result: { content: [{ type: "text", text: JSON.stringify(result) }], isError: false } } });
+      const statusMcp = mcpReceipt(urls.statusMcp.url, { status: "posted" });
+      const uploadMcp = mcpReceipt(urls.uploadMcp.url, receipt);
+      expect(invocations).toMatchObject([
+        { resume: false, statusMcp, uploadMcp },
+        { resume: true, statusMcp, uploadMcp }
+      ]);
+      expect(postStatusUpdate.mock.calls).toEqual([["/tmp/first.png"], ["/tmp/second.png"]]);
+      expect(uploadImage.mock.calls).toEqual([["/tmp/first.png"], ["/tmp/second.png"]]);
+    } finally {
+      await runtime.close();
+    }
+    await expect(fetch(urls.statusMcp.url)).rejects.toThrow();
+    await expect(fetch(urls.uploadMcp.url)).rejects.toThrow();
+  });
+
+  it("uses and closes the status server when upload server startup fails", async () => {
+    vi.mocked(startImageUploadMcp).mockRejectedValueOnce(new Error("Unable to listen"));
+    const { runtime, options, calls } = await fixture();
+    const postStatusUpdate = vi.fn<NonNullable<RuntimeThreadOptions["postStatusUpdate"]>>().mockResolvedValue({ status: "posted" });
+    const uploadImage = vi.fn<NonNullable<RuntimeThreadOptions["uploadImage"]>>();
+    let url: string;
+    try {
+      await run(runtime.startThread({ ...options, postStatusUpdate, uploadImage }), "Still working.");
+      const [call] = await calls();
+      url = z.object({ statusMcp: z.object({ url: z.url() }) }).parse(call).statusMcp.url;
+      expect(call).not.toHaveProperty("uploadMcp");
+      expect(postStatusUpdate).toHaveBeenCalledWith("Still working.");
+    } finally {
+      await runtime.close();
+    }
+    await expect(fetch(url)).rejects.toThrow();
+  });
+
   it("delivers a message sent mid-turn to the running conversation and returns its handoff", async () => {
     const { runtime, options } = await fixture("steer");
     try {
@@ -241,15 +375,36 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
         seen.push(event);
         if (event.type === "turn.started") expect(await thread.steer?.("Check the footer too.")).toBe(true);
       }
-      expect(seen.find(event => event.type === "item.completed")).toMatchObject({ item: {
-        type: "agent_message",
-        text: '{"outcome":"AI_DONE","context_summary":"durable state","user_message":"Steered: Check the footer too."}'
-      } });
+      // Each reply is reported as it arrives; the last one is the run's handoff.
+      expect(seen.filter(event => event.type === "item.completed")).toMatchObject([
+        { item: { type: "agent_message", text: '{"outcome":"AI_DONE","context_summary":"durable state","user_message":"First turn."}' } },
+        { item: { type: "agent_message", text: '{"outcome":"AI_DONE","context_summary":"durable state","user_message":"Steered: Check the footer too."}' } }
+      ]);
+      expect(seen.at(-1)?.type).toBe("turn.completed");
       expect(await thread.steer?.("Too late.")).toBe(false);
     } finally {
       await runtime.close();
     }
   });
+
+  it("finishes when Claude folds a mid-turn message into a single reply", async () => {
+    const { runtime, options } = await fixture("fold");
+    try {
+      const thread = runtime.startThread(options);
+      const seen: WorkerThreadEvent[] = [];
+      for await (const event of (await thread.runStreamed("Finish the ticket.", { outputSchema })).events) {
+        seen.push(event);
+        if (event.type === "turn.started") expect(await thread.steer?.("Are you still there?")).toBe(true);
+      }
+      expect(seen.filter(event => event.type === "item.completed")).toMatchObject([
+        { item: { type: "agent_message", text: '{"outcome":"AI_DONE","context_summary":"durable state","user_message":"Both: Are you still there?"}' } }
+      ]);
+      expect(seen.at(-1)?.type).toBe("turn.completed");
+      expect(await thread.steer?.("Too late.")).toBe(false);
+    } finally {
+      await runtime.close();
+    }
+  }, 10_000);
 
   it("rebuilds a rejected resume with durable input only after Claude confirms the session is missing", async () => {
     const { runtime, options, calls } = await fixture();
@@ -326,6 +481,35 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
       await runtime.close();
     }
   });
+
+  // Background processes can only be inspected on Linux; elsewhere the run waits for Claude Code to exit.
+  it.skipIf(process.platform !== "linux").each(["stuck-background", "lingering"])("ends the run and stops Claude after its handoff (%s)", async (scenario) => {
+    const { dir, runtime, options } = await fixture(scenario, {}, 100);
+    try {
+      const thread = runtime.startThread(options);
+      const events = await run(thread);
+      expect(events.filter(event => event.type === "item.completed" && event.item.type === "agent_message")).toMatchObject([
+        { item: { text: '{"outcome":"AI_DONE","context_summary":"durable state","user_message":"All set."}' } }
+      ]);
+      expect(events.at(-1)).toMatchObject({ type: "turn.completed" });
+      const pids: number[] = JSON.parse(await readFile(join(dir, "pids"), "utf8"));
+      for (const pid of pids) expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
+    } finally {
+      await runtime.close();
+    }
+  }, 10_000);
+
+  it("keeps a finished run open while a silent background job is still running", async () => {
+    const { dir, runtime, options } = await fixture("silent-background", {}, 100);
+    try {
+      const events = await run(runtime.startThread(options));
+      expect(events.at(-1)).toMatchObject({ type: "turn.completed" });
+      // The job outlasted several checks without output and finished on its own instead of being stopped.
+      expect(await readFile(join(dir, "background.done"), "utf8")).toBe("done");
+    } finally {
+      await runtime.close();
+    }
+  }, 10_000);
 
   it("stops the worker and its subprocess before resolving close", async () => {
     const { dir, runtime, options } = await fixture("cancel");

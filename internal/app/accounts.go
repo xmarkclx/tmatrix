@@ -121,8 +121,8 @@ func manageAccountDirectory(dir, provider, label string, create bool, input io.R
 	default:
 		return errors.New("account removal canceled")
 	}
-	if accountInUse(dir, provider, label) {
-		return fmt.Errorf("cannot remove %s while a worker is using it", fullPath)
+	if err := ensureAccountIdle(dir, provider, label); err != nil {
+		return fmt.Errorf("cannot remove %s: %w", fullPath, err)
 	}
 	current, err := root.Lstat(accountPath)
 	if err != nil {
@@ -134,22 +134,26 @@ func manageAccountDirectory(dir, provider, label string, create bool, input io.R
 	return root.RemoveAll(accountPath)
 }
 
-func accountInUse(dir, provider, label string) bool {
-	client, err := backend.NewHTTP(config.DiscoveryPath(dir))
+func ensureAccountIdle(dir, provider, label string) error {
+	discoveryPath := config.DiscoveryPath(dir)
+	client, err := backend.NewHTTP(discoveryPath)
 	if err != nil {
-		return false
+		if _, statErr := os.Lstat(discoveryPath); errors.Is(statErr, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("cannot verify worker account usage: %w", err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	snapshot, err := client.Snapshot(ctx)
 	if err != nil {
-		return false
+		return fmt.Errorf("cannot verify worker account usage: %w", err)
 	}
 	for _, worker := range snapshot.Workers {
 		if worker.WorkerType == provider && worker.Account == label &&
 			(worker.Status == "running" || worker.Status == "stopping" || worker.Status == "stop_unverified") {
-			return true
+			return errors.New("a worker is using it")
 		}
 	}
-	return false
+	return nil
 }

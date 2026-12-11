@@ -15,13 +15,26 @@ import (
 	"time"
 
 	"tmatrix/internal/app"
+	"tmatrix/internal/backend"
 	"tmatrix/internal/config"
 )
 
 const installerURL = "https://github.com/xmarkclx/tmatrix/releases/latest/download/install.sh"
 const maxInstallerSize = 1024 * 1024
 
+// BusyExitCode is passed from upgrade prepare through the release installer.
+const BusyExitCode = 75
+const installerCutoverFailed = 76
+
 func Run(prefix string, stdin io.Reader, stdout, stderr io.Writer) error {
+	return run(prefix, false, stdin, stdout, stderr)
+}
+
+func RunWhenIdle(prefix string, stdin io.Reader, stdout, stderr io.Writer) error {
+	return run(prefix, true, stdin, stdout, stderr)
+}
+
+func run(prefix string, whenIdle bool, stdin io.Reader, stdout, stderr io.Writer) error {
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		return errors.New("tmatrix update supports Linux and macOS; for live workers on Windows, run tmatrix update inside WSL")
 	}
@@ -47,11 +60,24 @@ func Run(prefix string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := app.CheckUpgradeIdle(ctx, dir); err != nil {
+	if whenIdle {
+		return runWhenIdle(dir, prefix, checkIdle, func(prefix string) error {
+			return installAndRecover(dir, prefix, stdin, stdout, stderr)
+		}, stdout)
+	}
+	if err := checkIdle(context.Background(), dir); err != nil {
 		return err
 	}
+	return installLatest(prefix, stdin, stdout, stderr)
+}
+
+func checkIdle(ctx context.Context, dir string) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return app.CheckUpgradeIdle(ctx, dir)
+}
+
+func installLatest(prefix string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if _, err := exec.LookPath("sh"); err != nil {
 		return errors.New("tmatrix update requires sh on PATH")
 	}
@@ -128,6 +154,10 @@ func runInstaller(script []byte, prefix string, stdin io.Reader, stdout, stderr 
 	command := exec.Command("sh", path, "--repo", "xmarkclx/tmatrix", "--version", "latest", "--prefix", prefix)
 	command.Stdin, command.Stdout, command.Stderr = stdin, stdout, stderr
 	if err := command.Run(); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == BusyExitCode {
+			return backend.ErrUpgradeBusy
+		}
 		return fmt.Errorf("update installer failed or was deferred; inspect tmatrix status before retrying: %w", err)
 	}
 	return nil

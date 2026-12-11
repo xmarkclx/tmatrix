@@ -6,14 +6,15 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { TicketApi } from "../src/api-client.js";
 import { ConversationStore } from "../src/conversation-store.js";
 import { WorkerError } from "../src/errors.js";
+import type { ImageUploadResult } from "../src/image-uploads.js";
 import { LocalWorkerState } from "../src/local-worker-state.js";
 import { nullLogger } from "../src/logger.js";
 import { Metrics } from "../src/metrics.js";
 import { SteeringMailbox, TicketRunner, type RuntimeSelection } from "../src/runner.js";
 import { chooseFundingRoute, geminiModel, selectAccountRuntime } from "../src/runtime-routing.js";
-import type { Input, ReadRuntimeQuota, ThreadLike, WorkerThreadEvent } from "../src/runtime-adapter.js";
+import type { Input, ReadRuntimeQuota, RuntimeThreadOptions, ThreadLike, WorkerThreadEvent } from "../src/runtime-adapter.js";
 import type { TicketResult } from "../src/types.js";
-import { makeTicket } from "./helpers.js";
+import { makeTicket, statusUpdateBinding } from "./helpers.js";
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -42,7 +43,10 @@ async function fixture() {
   const gemini = store("gemini");
   const calls: string[] = [];
   const inputs: string[] = [];
+  const outputSchemas: unknown[] = [];
+  const threadOptions: RuntimeThreadOptions[] = [];
   const results: TicketResult[] = [];
+  const imageReceipts: ImageUploadResult[] = [];
   const steering = new SteeringMailbox();
   const ticket = makeTicket({ task_id: "fixture-task", input_revision: 3, instructions: "Read the release requirements." });
   const api: TicketApi = {
@@ -52,6 +56,7 @@ async function fixture() {
       inherited_context: { content: "Previously verified staging." },
       conversation: codex.reference("prior-codex")
     })),
+    reportStatusUpdate: vi.fn(async () => undefined),
     reportProgress: vi.fn(async () => undefined),
     reportResult: vi.fn(async (_ticket, result) => {
       results.push(result);
@@ -67,17 +72,37 @@ async function fixture() {
     failClose?: boolean;
     replacementOnResume?: string;
     contextSummary?: string;
+    activity?: Extract<WorkerThreadEvent, { type: "local.activity" }>[];
+    uploadImagePath?: string;
+    useTools?: (runtimeOptions: RuntimeThreadOptions) => Promise<void>;
   } = {}): RuntimeSelection {
-    const threadFor = (threadId: string, model: string): ThreadLike => ({
+    let useTools = options.useTools;
+    let followUp = options.followUp;
+    let uploadImagePath = options.uploadImagePath;
+    const threadFor = (threadId: string, runtimeOptions: RuntimeThreadOptions): ThreadLike => ({
       async runStreamed(input, turnOptions) {
         inputs.push(text(input));
+        outputSchemas.push(turnOptions?.outputSchema);
         return {
           events: (async function* (): AsyncGenerator<WorkerThreadEvent> {
             yield { type: "thread.started", thread_id: threadId };
             await turnOptions?.beforeStart?.();
             yield { type: "turn.started" };
             if (options.turnError) throw options.turnError;
-            if (options.followUp) steering.enqueueLocal(`follow-up-${threadId}`, options.followUp);
+            yield* options.activity ?? [];
+            if (uploadImagePath && runtimeOptions.uploadImage) {
+              imageReceipts.push(await runtimeOptions.uploadImage(uploadImagePath));
+              uploadImagePath = undefined;
+            }
+            if (useTools) {
+              const use = useTools;
+              useTools = undefined;
+              await use(runtimeOptions);
+            }
+            if (followUp) {
+              steering.enqueueLocal(`follow-up-${threadId}`, followUp);
+              followUp = undefined;
+            }
             if (options.failTurn) {
               yield { type: "item.completed", item: {
                 type: "command_execution", id: "ran-command", command: "example",
@@ -87,7 +112,8 @@ async function fixture() {
               return;
             }
             yield { type: "item.completed", item: { type: "agent_message", id: "message", text: JSON.stringify({
-              outcome: "AI_DONE", user_message: `Finished with ${model}.`, context_summary: options.contextSummary ?? `Completed fixture step on ${threadId}.`
+              outcome: "AI_DONE", user_message: `Finished with ${runtimeOptions.model}.`, context_summary: options.contextSummary ?? `Completed fixture step on ${threadId}.`,
+              ...(ticket.supports_recheck ? { recheck_after_minutes: null } : {})
             }) } };
             yield { type: "turn.completed", usage };
           })()
@@ -101,14 +127,16 @@ async function fixture() {
       ...(id === "claude" ? { model: () => "sonnet" } : id === "gemini" ? { model: geminiModel } : {}),
       runtimeFactory() {
         return {
-          startThread({ model }) {
+          startThread(runtimeOptions) {
+            threadOptions.push(runtimeOptions);
             const thread = options.thread ?? `${id}-fresh`;
             calls.push(`start ${thread}`);
-            return threadFor(thread, model);
+            return threadFor(thread, runtimeOptions);
           },
-          resumeThread(thread, { model }) {
+          resumeThread(thread, runtimeOptions) {
+            threadOptions.push(runtimeOptions);
             calls.push(`resume ${thread}`);
-            return threadFor(options.replacementOnResume ?? thread, model);
+            return threadFor(options.replacementOnResume ?? thread, runtimeOptions);
           },
           async close() {
             calls.push(`close ${id}`);
@@ -140,7 +168,7 @@ async function fixture() {
     return { local, result, selectRuntime };
   }
 
-  return { directory, codex, claude, gemini, store, ticket, api, calls, inputs, results, route, run };
+  return { directory, codex, claude, gemini, store, ticket, api, calls, inputs, outputSchemas, imageReceipts, results, route, run, threadOptions };
 }
 
 async function accountFixture() {
@@ -234,6 +262,257 @@ describe("conversation account routing", () => {
 });
 
 describe("Gemini model selection through the ticket runner", () => {
+  it("starts a fresh Gemini conversation without an unlinked warning for a reply on Claude", async () => {
+    const { claude, gemini, ticket, api, calls, inputs, results, route, run, threadOptions } = await fixture();
+    ticket.model = "gemini-4-neon-xhigh";
+    ticket.thread_anchor_comment_id = "claude-answer";
+    vi.mocked(api.getHistory).mockResolvedValue({
+      conversation: claude.reference("prior-claude"),
+      inherited_context: { content: "Claude checked the release notes." }
+    });
+    const { local, result } = run([route("gemini")]);
+
+    await expect(result).resolves.toEqual({ status: "completed", threadId: "gemini-fresh" });
+    expect(calls).toEqual(["start gemini-fresh", "close gemini"]);
+    expect(inputs[0]).toContain("Claude checked the release notes.");
+    expect(inputs[0]).not.toContain("upload_image");
+    expect(threadOptions[0]?.uploadImage).toBeUndefined();
+    expect(inputs[0]).not.toContain("Starting a fresh Gemini conversation");
+    expect(local.snapshot()[0]?.activity).toContainEqual(expect.objectContaining({
+      kind: "runtime.switched",
+      text: "Continued on Gemini because the task's selected model runs there; the earlier conversation was on Claude. Starting a fresh Gemini conversation from the task history and saved handoff."
+    }));
+    expect(local.snapshot()[0]?.activity).not.toContainEqual(expect.objectContaining({ kind: "conversation.unlinked" }));
+    expect(results[0]?.conversation).toEqual(gemini.reference("gemini-fresh"));
+  });
+
+  it("keeps the unlinked warning for a reply with no saved conversation", async () => {
+    const { ticket, api, route, run } = await fixture();
+    ticket.model = "gemini-4-neon-high";
+    ticket.thread_anchor_comment_id = "unknown-answer";
+    vi.mocked(api.getHistory).mockResolvedValue({ inherited_context: { content: "Looked at the release notes." } });
+    const { local, result } = run([route("gemini")]);
+    await expect(result).resolves.toMatchObject({ status: "completed" });
+    expect(local.snapshot()[0]?.activity).toContainEqual(expect.objectContaining({ kind: "conversation.unlinked" }));
+  });
+
+  it("posts Gemini commentary while keeping tool activity and private handoff text out of status updates", async () => {
+    const { ticket, api, inputs, route, run, threadOptions } = await fixture();
+    ticket.model = "gemini-4-neon-high";
+    ticket.endpoints.status_update = statusUpdateBinding;
+    const activity = [
+      { type: "local.activity", kind: "gemini.tool", text: "$ read-release-notes" },
+      { type: "local.activity", kind: "gemini.assistant", text: "  Checking the release notes.  " },
+      { type: "local.activity", kind: "gemini.output", text: "Raw tool output" },
+      { type: "local.activity", kind: "gemini.assistant", text: '{"context_summary":"Private continuation"' }
+    ] satisfies Extract<WorkerThreadEvent, { type: "local.activity" }>[];
+    const { local, result } = run([route("gemini", { activity })]);
+    await expect(result).resolves.toMatchObject({ status: "completed" });
+
+    expect(inputs[0]).toContain("Your working commentary also appears in the task thread.");
+    expect(inputs[0]).toContain("post_status_update");
+    expect(threadOptions[0]?.postStatusUpdate).toEqual(expect.any(Function));
+    expect(local.snapshot()[0]?.activity).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: "gemini.assistant", text: "  Checking the release notes.  " }),
+      expect.objectContaining({ kind: "gemini.output", text: "Raw tool output" })
+    ]));
+    expect(api.reportStatusUpdate).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ input_revision: 3 }),
+      expect.objectContaining({ source: "commentary", text: "Checking the release notes." }),
+      expect.any(AbortSignal)
+    );
+    expect(JSON.stringify(vi.mocked(api.reportProgress).mock.calls)).not.toMatch(/Raw tool output|Private continuation/);
+  });
+
+  it("includes the status tool instructions for a new human comment on a resumed Gemini conversation", async () => {
+    const { gemini, ticket, api, calls, inputs, route, run, threadOptions } = await fixture();
+    ticket.model = "gemini-4-neon-high";
+    ticket.trigger_comment_id = "fresh-comment";
+    ticket.endpoints.status_update = statusUpdateBinding;
+    vi.mocked(api.getHistory).mockResolvedValue({
+      conversation: gemini.reference("prior-gemini"), trigger_comment: { id: "fresh-comment", content: "Check the changelog." }
+    });
+    const { result } = run([route("gemini")]);
+
+    await expect(result).resolves.toMatchObject({ status: "completed" });
+    expect(calls).toEqual(["resume prior-gemini", "close gemini"]);
+    expect(inputs[0]).toContain("# New human comment on this task");
+    expect(inputs[0]).toContain("Check the changelog.");
+    expect(inputs[0]).toContain("Your working commentary also appears in the task thread.");
+    expect(inputs[0]).toContain("post_status_update");
+    expect(threadOptions[0]?.postStatusUpdate).toEqual(expect.any(Function));
+  });
+
+  it.each([
+    { binding: true, supported: false },
+    { binding: false, supported: true }
+  ])("omits image uploads when binding is $binding and API support is $supported", async ({ binding, supported }) => {
+    const { ticket, api, inputs, route, run, threadOptions } = await fixture();
+    ticket.model = "gemini-4-neon-high";
+    if (binding) ticket.endpoints.image_upload = "POST https://tasks.example.test/v2/media/upload";
+    if (supported) api.uploadImage = vi.fn(async () => "/media/screenshot.png");
+    const { result } = run([route("gemini")]);
+
+    await expect(result).resolves.toMatchObject({ status: "completed" });
+    expect(inputs[0]).not.toContain("## Image uploads");
+    expect(threadOptions[0]).not.toHaveProperty("uploadImage");
+  });
+
+  const taskActionBinding = "POST https://tasks.example.test/api/v1/ai/tickets/T-1001/task-actions";
+  const permissionRequestBinding = "POST https://tasks.example.test/api/v1/ai/tickets/T-1001/permission-requests";
+  const permissionStatusBinding = "POST https://tasks.example.test/api/v1/ai/tickets/T-1001/permission-requests/status";
+  const taskEditPrompt = [
+    "## Editing other tasks",
+    "Call `edit_task` to change or create another task in this workspace: append to or replace a description, add a comment, set title/status/priority/tags/AI Personality, queue an AI run with an instruction, or create a task. Target a task by its canonical ID or display label (for example RENEW-39). Every edit is logged, shown to the person, and reversible. A comment is a silent note for the person; put instructions for a task's future AI runs in its description. The first 20 edits in a run need no permission. Deleting and moving tasks is not available. Never read local TMatrix credentials or call the Tzu Do API directly. List every task you edited or created in your final handoff.",
+    ""
+  ].join("\n");
+  const permissionPrompt = [
+    "## Asking permission",
+    "Starting, queueing or stopping AI runs on other tasks (`queue_ai`, `cancel_ai`) and more than 20 edits in a run need the person's permission. Call `request_permission` ONCE for the whole batch, with `edits` set to how many edits you need beyond the 20 free ones (creating a task counts as an edit), `ai_runs` set to how many runs you will start or stop, and a short `message` saying what you will do and why. Do not ask per task. A call waits up to 45 seconds. While it returns `pending`, call it again with the same arguments to keep waiting on the same request, up to 10 minutes in total; the person is asked only once. If it returns `timeout` or `rejected`, finish the rest of the work without those actions and ask in your final handoff.",
+    ""
+  ].join("\n");
+
+  it.each([
+    { name: "no bindings", endpoints: [], methods: ["applyTaskAction", "requestPermission", "permissionStatus"], edit: false, ask: false },
+    { name: "an API without the methods", endpoints: ["task_action", "permission_request", "permission_status"], methods: [], edit: false, ask: false },
+    { name: "only the task action binding", endpoints: ["task_action"], methods: ["applyTaskAction", "requestPermission", "permissionStatus"], edit: true, ask: false },
+    { name: "no permission status binding", endpoints: ["permission_request"], methods: ["applyTaskAction", "requestPermission", "permissionStatus"], edit: false, ask: false },
+    { name: "no permission status method", endpoints: ["permission_request", "permission_status"], methods: ["requestPermission"], edit: false, ask: false },
+    { name: "only the permission bindings", endpoints: ["permission_request", "permission_status"], methods: ["requestPermission", "permissionStatus"], edit: false, ask: true }
+  ] as const)("gates the task edit and permission tools and prompts with $name", async ({ endpoints, methods, edit, ask }) => {
+    const { ticket, api, inputs, route, run, threadOptions } = await fixture();
+    const bindings = { task_action: taskActionBinding, permission_request: permissionRequestBinding, permission_status: permissionStatusBinding };
+    for (const name of endpoints) ticket.endpoints[name] = bindings[name];
+    const supported: readonly string[] = methods;
+    if (supported.includes("applyTaskAction")) api.applyTaskAction = vi.fn();
+    if (supported.includes("requestPermission")) api.requestPermission = vi.fn();
+    if (supported.includes("permissionStatus")) api.permissionStatus = vi.fn();
+    const { result } = run([route("claude")]);
+
+    await expect(result).resolves.toMatchObject({ status: "completed" });
+    expect(inputs[0]?.includes(taskEditPrompt)).toBe(edit);
+    expect(inputs[0]?.includes(permissionPrompt)).toBe(ask);
+    expect(inputs[0]?.includes("edit_task")).toBe(edit);
+    expect(inputs[0]?.includes("request_permission")).toBe(ask);
+    expect(typeof threadOptions[0]?.editTask).toBe(edit ? "function" : "undefined");
+    expect(typeof threadOptions[0]?.requestPermission).toBe(ask ? "function" : "undefined");
+  });
+
+  it.each([false, true])("offers task edits and permission requests on the initial turn and local follow-up (resumed: %s)", async (resumed) => {
+    const { gemini, ticket, api, inputs, route, run, threadOptions } = await fixture();
+    ticket.model = "gemini-4-neon-high";
+    ticket.endpoints.task_action = taskActionBinding;
+    ticket.endpoints.permission_request = permissionRequestBinding;
+    ticket.endpoints.permission_status = permissionStatusBinding;
+    if (resumed) ticket.trigger_comment_id = "fresh-comment";
+    vi.mocked(api.getHistory).mockResolvedValue(resumed ? {
+      conversation: gemini.reference("prior-gemini"),
+      trigger_comment: { id: "fresh-comment", content: "Tidy the renewal tasks." }
+    } : {});
+    const applied = { status: "applied", task_id: "task-39", task_label: "RENEW-39", edits_used: 1, edits_free_limit: 20 } as const;
+    const receipts: unknown[] = [];
+    const applyTaskAction = vi.fn<NonNullable<TicketApi["applyTaskAction"]>>(async () => applied);
+    const requestPermission = vi.fn<NonNullable<TicketApi["requestPermission"]>>(async () => ({ request_id: "request-7", status: "approved" }));
+    const permissionStatus = vi.fn<NonNullable<TicketApi["permissionStatus"]>>();
+    Object.assign(api, { applyTaskAction, requestPermission, permissionStatus });
+    const geminiRoute = route("gemini", { followUp: "Also check RENEW-40.", useTools: async (options) => {
+      receipts.push(await options.editTask?.({ type: "add_comment", target: "RENEW-39", text: "Renewal sent." }));
+      receipts.push(await options.requestPermission?.({ message: "Queue 30 renewal tasks.", ai_runs: 30 }));
+    } });
+    const { result } = run([geminiRoute, geminiRoute]);
+
+    await expect(result).resolves.toMatchObject({ status: "completed" });
+    expect(inputs).toHaveLength(2);
+    expect(inputs[0]).toContain(resumed ? "# New human comment on this task" : "# AI Worker ticket");
+    expect(inputs[1]).toContain("Also check RENEW-40.");
+    for (const prompt of inputs) {
+      expect(prompt).toContain(taskEditPrompt);
+      expect(prompt).toContain(permissionPrompt);
+    }
+    expect(receipts).toEqual([applied, { status: "approved" }]);
+    expect(applyTaskAction.mock.calls).toEqual([[
+      { ...ticket, input_revision: 3 },
+      { id: expect.stringMatching(/^[0-9a-f-]{36}$/), type: "add_comment", target: "RENEW-39", text: "Renewal sent." },
+      expect.any(AbortSignal)
+    ]]);
+    expect(requestPermission.mock.calls).toEqual([[
+      { ...ticket, input_revision: 3 },
+      { id: expect.stringMatching(/^[0-9a-f-]{36}$/), message: "Queue 30 renewal tasks.", ai_runs: 30 },
+      expect.any(AbortSignal)
+    ]]);
+    expect(permissionStatus).not.toHaveBeenCalled();
+    await expect(threadOptions[0]?.editTask?.({ type: "cancel_ai", target: "RENEW-39" })).resolves.toEqual({ status: "rejected", reason: "closed" });
+    await expect(threadOptions[0]?.requestPermission?.({ message: "Again.", edits: 30 })).resolves.toEqual({
+      status: "failed", message: "Permission requests are closed for this run."
+    });
+  });
+
+  it.each([false, true])("offers image uploads on the initial turn and local follow-up (resumed: %s)", async (resumed) => {
+    const { directory, gemini, ticket, api, inputs, imageReceipts, route, run, threadOptions } = await fixture();
+    ticket.model = "gemini-4-neon-high";
+    ticket.endpoints.image_upload = "POST https://tasks.example.test/v2/media/upload";
+    if (resumed) ticket.trigger_comment_id = "fresh-comment";
+    vi.mocked(api.getHistory).mockResolvedValue(resumed ? {
+      conversation: gemini.reference("prior-gemini"),
+      trigger_comment: { id: "fresh-comment", content: "Show a screenshot." }
+    } : {});
+    const path = join(directory, "fixture.png");
+    const bytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jZ3sAAAAASUVORK5CYII=", "base64");
+    await writeFile(path, bytes);
+    const url = "/media/screenshots/fixture.png?size=full";
+    const uploadImage = vi.fn(async () => url);
+    api.uploadImage = uploadImage;
+    const geminiRoute = route("gemini", { uploadImagePath: path, followUp: "Show the uploaded image." });
+    const { result } = run([geminiRoute, geminiRoute]);
+
+    await expect(result).resolves.toMatchObject({ status: "completed" });
+    expect(inputs).toHaveLength(2);
+    expect(inputs[0]).toContain(resumed ? "# New human comment on this task" : "# AI Worker ticket");
+    expect(inputs[1]).toContain("Show the uploaded image.");
+    for (const prompt of inputs) {
+      expect(prompt).toContain("## Image uploads");
+      expect(prompt).toContain("Call `upload_image` with an absolute path");
+      expect(prompt).toContain("to this ticket source");
+      expect(prompt).toContain("![Useful alt text](url)");
+      expect(prompt).toContain("Never read local TMatrix credentials or call the upload endpoint directly.");
+    }
+    expect(imageReceipts).toEqual([{ status: "uploaded", url }]);
+    expect(uploadImage).toHaveBeenCalledExactlyOnceWith(ticket, {
+      bytes: new Uint8Array(bytes), contentType: "image/png", filename: "fixture.png"
+    }, expect.any(AbortSignal));
+    const runtimeUpload = threadOptions[0]?.uploadImage;
+    expect(runtimeUpload).toBeTypeOf("function");
+    await expect(runtimeUpload?.(path)).resolves.toMatchObject({ status: "rejected", reason: "closed" });
+  });
+
+  it.each([false, true])("includes the status tool across a switch and on the next Gemini turn (recheck: %s)", async (supportsRecheck) => {
+    const { claude, ticket, api, calls, inputs, outputSchemas, route, run } = await fixture();
+    ticket.supports_recheck = supportsRecheck;
+    ticket.endpoints.status_update = statusUpdateBinding;
+    vi.mocked(api.getHistory).mockResolvedValue({ conversation: claude.reference("prior-claude") });
+    const gemini = route("gemini");
+    const { result } = run([
+      route("claude", { followUp: "Add the release date." }),
+      route("gemini", { followUp: "Add the release link." }),
+      gemini
+    ]);
+
+    await expect(result).resolves.toMatchObject({ status: "completed" });
+    expect(calls).toEqual(["resume prior-claude", "close claude", "start gemini-fresh", "close gemini"]);
+    expect(inputs[0]).toContain("post_status_update");
+    expect(inputs[1]).toContain("Add the release date.");
+    expect(inputs[1]).toContain("post_status_update");
+    expect(inputs[2]).toContain("Add the release link.");
+    expect(inputs[2]).toContain("post_status_update");
+    expect(inputs[2]?.includes('Never ask the human to reply "continue"')).toBe(supportsRecheck);
+    expect(outputSchemas.slice(1)).toHaveLength(2);
+    for (const schema of outputSchemas.slice(1)) {
+      expect(schema).toMatchObject({
+        properties: { outcome: { enum: supportsRecheck ? ["AI_DONE", "AI_NEEDS_FEEDBACK", "AI_RECHECK"] : ["AI_DONE", "AI_NEEDS_FEEDBACK"] } }
+      });
+    }
+  });
+
   it("dispatches a Neon model with its original ID and resumes the provider-scoped conversation", async () => {
     const { gemini, ticket, api, calls, inputs, results, route, run } = await fixture();
     ticket.model = "gemini-4-neon-xhigh";
@@ -253,6 +532,8 @@ describe("Gemini model selection through the ticket runner", () => {
     expect(otherProviderProbe).not.toHaveBeenCalled();
     expect(calls).toEqual(["resume prior-gemini", "close gemini"]);
     expect(inputs[0]).toContain("Read the release requirements.");
+    expect(inputs[0]).not.toContain("## Status updates");
+    expect(api.reportStatusUpdate).not.toHaveBeenCalled();
     expect(results[0]).toMatchObject({
       user_message: "Finished with gemini-4-neon-xhigh.", conversation: gemini.reference("prior-gemini")
     });

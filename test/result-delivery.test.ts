@@ -14,7 +14,7 @@ describe("completed result delivery", () => {
   };
   const transient = () => new WorkerError({ message: "API timeout", code: "HTTP_NETWORK_ERROR", stage: "http.result", retryable: true });
   const makeApi = (reportResult: TicketApi["reportResult"]): TicketApi => ({
-    markTaken: async () => undefined, getHistory: async () => ({}), reportProgress: async () => undefined, reportResult
+    markTaken: async () => undefined, getHistory: async () => ({}), reportProgress: async () => undefined, reportStatusUpdate: async () => undefined, reportResult
   });
 
   it("retries the same completed result after request retries are exhausted", async () => {

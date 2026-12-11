@@ -1,12 +1,25 @@
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { setupAdapter } from "../src/adapter-loader.js";
 import adapter from "../src/adapters/gemini/index.js";
+import { readGeminiQuota } from "../src/adapters/gemini/quota.js";
 import type { ReadRuntimeQuota } from "../src/runtime-adapter.js";
 
-type Fixtures = Record<"usage" | "credits", { output?: unknown; code?: number; stall?: boolean; oversized?: boolean; signedOut?: boolean }>;
+type Command = "usage" | "credits";
+type Attempt = { output?: unknown; code?: number; stall?: boolean; oversized?: boolean; signedOut?: boolean; delayMs?: number };
+type Fixtures = Record<Command, Attempt | Attempt[]>;
+type Invocation = { pid: number; cwd: string; home: string; log: string; leaked: boolean; printTimeout: string };
+
+async function invocations(directory: string, command: Command): Promise<Invocation[]> {
+  const log = await readFile(join(directory, command + ".jsonl"), "utf8");
+  return log.trim().split("\n").map(line => JSON.parse(line));
+}
+
+const zeroCredits = { output: { status: "SUCCESS", response: "Remaining credits\t0" } };
+const zeroCreditDisplay = { kind: "amount", amount: "0", unit: "credits" };
 
 const usage = {
   status: "SUCCESS",
@@ -30,27 +43,31 @@ describe.skipIf(process.platform === "win32")("Gemini usage reporting", () => {
     await Promise.all(directories.splice(0).map(directory => rm(directory, { recursive: true, force: true })));
   });
 
-  async function fixture(commands?: Fixtures): Promise<{ read: ReadRuntimeQuota; directory: string }> {
+  async function fixture(commands?: Fixtures) {
     const directory = await mkdtemp(join(tmpdir(), "tmatrix-gemini-quota-test-"));
     directories.push(directory);
-    const executable = join(directory, "agy");
+    const executable = join(directory, "agy.cjs");
     if (commands) await writeFile(executable, `#!${process.execPath}
-const { writeFileSync } = require("node:fs");
+const { appendFileSync, existsSync, readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const args = process.argv.slice(2);
 const value = name => args[args.indexOf(name) + 1];
 const command = value("--print").slice(1);
 const configs = ${JSON.stringify(commands)};
 if (value("--output-format") !== "json" || !Object.hasOwn(configs, command)) process.exit(1);
-const config = configs[command];
-writeFileSync(join(__dirname, command + ".json"), JSON.stringify({
+const history = join(__dirname, command + ".jsonl");
+const attempt = existsSync(history) ? readFileSync(history, "utf8").trim().split("\\n").length : 0;
+const config = Array.isArray(configs[command]) ? configs[command][attempt] : configs[command];
+appendFileSync(history, JSON.stringify({
   pid: process.pid,
   cwd: process.cwd(),
   home: process.env.HOME,
   log: value("--log-file"),
+  printTimeout: value("--print-timeout"),
   leaked: ["API_KEY", "GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "TMATRIX_CONVERSATION_LEASE"]
     .some(key => process.env[key] !== undefined)
-}));
+}) + "\\n");
+if (!config) process.exit(1);
 if (config.signedOut) {
   process.stderr.write("Authentication required. Please visit the URL to log in:\\n");
   setInterval(() => {}, 1000);
@@ -58,26 +75,29 @@ if (config.signedOut) {
   process.stdout.write("é".repeat(100000));
   setInterval(() => {}, 1000);
 } else if (config.stall) setInterval(() => {}, 1000);
-else {
+else setTimeout(() => {
   console.log(JSON.stringify(config.output));
   process.exitCode = config.code ?? 0;
-}
+}, config.delayMs ?? 0);
 `, { mode: 0o700 });
 
+    const environment = {
+      HOME: directory,
+      TMATRIX_AGY_PATH: executable,
+      API_KEY: "synthetic",
+      GEMINI_API_KEY: "synthetic",
+      GOOGLE_APPLICATION_CREDENTIALS: "synthetic",
+      TMATRIX_CONVERSATION_LEASE: "synthetic"
+    };
+    const warn = vi.fn();
     const setup = await setupAdapter(adapter, {
-      environment: {
-        HOME: directory,
-        TMATRIX_AGY_PATH: executable,
-        API_KEY: "synthetic",
-        GEMINI_API_KEY: "synthetic",
-        GOOGLE_APPLICATION_CREDENTIALS: "synthetic",
-        TMATRIX_CONVERSATION_LEASE: "synthetic"
-      },
+      environment,
       updateDirectory: directory,
-      logger: { warn() {}, error() {} }
+      logger: { warn, error() {} }
     });
     if (!setup.readQuota) throw new Error("Gemini setup did not provide a quota reader");
-    return { read: setup.readQuota, directory };
+    const read: ReadRuntimeQuota = setup.readQuota;
+    return { read, directory, executable, environment, warn };
   }
 
   it("reports the smallest known Gemini window and exact credit balance in isolated processes", async () => {
@@ -93,19 +113,19 @@ else {
       plan: "unknown",
       display: { plan_remaining_percent: 25, plan_resets_at: null, credits: { kind: "amount", amount: "120.007500", unit: "credits" } }
     });
-    const readProcess = async (command: string) => JSON.parse(await readFile(join(directory, command + ".json"), "utf8"));
-    for (const child of await Promise.all([readProcess("usage"), readProcess("credits")])) {
+    for (const child of (await Promise.all([invocations(directory, "usage"), invocations(directory, "credits")])).flat()) {
       expect(child.home).toBe(directory);
       expect(child.leaked).toBe(false);
       expect(child.cwd).not.toBe(directory);
       expect(isAbsolute(child.cwd)).toBe(true);
       expect(child.log).toBe(join(child.cwd, "agy.log"));
+      expect(child.printTimeout).toBe("15s");
       await expect(stat(child.cwd)).rejects.toMatchObject({ code: "ENOENT" });
     }
   });
 
   it("preserves zero credits when usage fails authentication", async () => {
-    const { read } = await fixture({
+    const { read, warn } = await fixture({
       usage: { code: 1, output: { status: "ERROR", error: "Authentication required" } },
       credits: { output: { status: "SUCCESS", response: "Remaining credits\t0\nUpgrade\tignored" } }
     });
@@ -113,6 +133,89 @@ else {
       plan: "unknown",
       display: { plan_remaining_percent: null, plan_resets_at: null, credits: { kind: "amount", amount: "0", unit: "credits" } }
     });
+    expect(warn).toHaveBeenCalledExactlyOnceWith({
+      event: "gemini_quota.command_failed", command: "usage", reason: "nonzero_exit"
+    });
+  });
+
+  it("waits for a usage command that takes longer than the old deadline", { timeout: 15_000 }, async () => {
+    const { read, directory } = await fixture({
+      usage: { output: usage, delayMs: 8_200 },
+      credits: zeroCredits
+    });
+    await expect(read()).resolves.toEqual({ plan: "unknown", display: {
+      plan_remaining_percent: 25, plan_resets_at: null, credits: zeroCreditDisplay
+    } });
+    expect(await invocations(directory, "usage")).toHaveLength(1);
+    expect(await invocations(directory, "credits")).toHaveLength(1);
+  });
+
+  it("retries only usage after its first attempt times out", async () => {
+    const { executable, environment, directory } = await fixture({
+      usage: [{ stall: true }, { output: usage }],
+      credits: zeroCredits
+    });
+    await expect(readGeminiQuota(executable, environment, undefined, { timeoutMs: 750, retryDelayMs: 0 }))
+      .resolves.toEqual({ plan: "unknown", display: {
+        plan_remaining_percent: 25, plan_resets_at: null, credits: zeroCreditDisplay
+      } });
+    const children = await invocations(directory, "usage");
+    expect(children).toHaveLength(2);
+    expect(await invocations(directory, "credits")).toHaveLength(1);
+    for (const child of children) {
+      expect(() => process.kill(child.pid, 0)).toThrow(/ESRCH/);
+      await expect(stat(child.cwd)).rejects.toMatchObject({ code: "ENOENT" });
+    }
+  });
+
+  it("retries only credits when its first exit fails", async () => {
+    const { read, directory, warn } = await fixture({
+      usage: { output: usage },
+      credits: [{ code: 1 }, zeroCredits]
+    });
+    await expect(read()).resolves.toEqual({ plan: "unknown", display: {
+      plan_remaining_percent: 25, plan_resets_at: null, credits: zeroCreditDisplay
+    } });
+    expect(await invocations(directory, "usage")).toHaveLength(1);
+    expect(await invocations(directory, "credits")).toHaveLength(2);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("leaves a full failure for the reporter to retry", async () => {
+    const { read, directory } = await fixture({ usage: { code: 1 }, credits: { code: 1 } });
+    await expect(read()).resolves.toEqual({ plan: "unknown", display: {
+      plan_remaining_percent: null, plan_resets_at: null, credits: { kind: "unavailable" }
+    } });
+    expect(await invocations(directory, "usage")).toHaveLength(1);
+    expect(await invocations(directory, "credits")).toHaveLength(1);
+  });
+
+  it("cancels during the retry delay without starting another child", async () => {
+    const { executable, environment, directory } = await fixture({
+      usage: { code: 1 },
+      credits: zeroCredits
+    });
+    const controller = new AbortController();
+    const result = readGeminiQuota(executable, environment, controller.signal, { retryDelayMs: 10_000 });
+    const expectAbort = expect(result).rejects.toMatchObject({ name: "AbortError" });
+    try {
+      await vi.waitFor(async () => {
+        for (const command of ["usage", "credits"] as const) {
+          const children = await invocations(directory, command);
+          for (const child of children) await expect(stat(child.cwd)).rejects.toMatchObject({ code: "ENOENT" });
+        }
+      }, { timeout: 3_000 });
+      await delay(10);
+      controller.abort();
+      await expectAbort;
+      for (const command of ["usage", "credits"] as const) {
+        const children = await invocations(directory, command);
+        expect(children).toHaveLength(1);
+        for (const child of children) expect(() => process.kill(child.pid, 0)).toThrow(/ESRCH/);
+      }
+    } finally {
+      controller.abort();
+    }
   });
 
   it("reports native usage when credits are unavailable and ignores other groups", async () => {
@@ -131,6 +234,7 @@ else {
       plan: "unknown",
       display: {
         plan_remaining_percent: 25, plan_resets_at: "2030-01-01T00:00:00.000Z", credits: { kind: "unavailable" },
+        plan_windows: { five_hour: 25, weekly: 40 },
         reset_windows: { five_hour: "2030-01-01T00:00:00.000Z", weekly: "2030-01-02T00:00:00.000Z" }
       }
     });
@@ -162,6 +266,7 @@ else {
       });
       await expect(read()).resolves.toEqual({ plan: "unknown", display: {
         plan_remaining_percent: 25, plan_resets_at: expected, credits: { kind: "amount", amount: "5.001", unit: "credits" },
+        plan_windows: { five_hour: fiveHourRemaining === 0.25 ? 25 : 40, weekly: 25 },
         reset_windows: {
           weekly: "2030-01-01T00:00:00.000Z",
           ...(fiveHourReset === "2030-01-02T00:00:00Z" ? { five_hour: "2030-01-02T00:00:00.000Z" } : {})
@@ -169,7 +274,7 @@ else {
       } });
     });
 
-  it("omits unknown cadences and ambiguous account resets, keeping the limiting timestamp", async () => {
+  it("reports the lowest percentage for duplicate weekly buckets with different resets", async () => {
     const { read } = await fixture({
       usage: { output: { ...usage, command: { name: "usage", data: { groups: [
         { name: "Gemini Models", buckets: [
@@ -186,6 +291,7 @@ else {
     await expect(read()).resolves.toEqual({
       plan: "unknown", display: {
         plan_remaining_percent: 25, plan_resets_at: "2030-01-03T00:00:00.000Z",
+        plan_windows: { weekly: 40 },
         credits: { kind: "amount", amount: "0", unit: "credits" }
       }
     });
@@ -202,6 +308,7 @@ else {
     await expect(read()).resolves.toEqual({
       plan: "unknown", display: {
         plan_remaining_percent: 40, plan_resets_at: "2030-01-02T00:00:00.000Z",
+        plan_windows: { weekly: 40 },
         reset_windows: { five_hour: "2030-01-01T00:00:00.000Z", weekly: "2030-01-02T00:00:00.000Z" },
         credits: { kind: "amount", amount: "0", unit: "credits" }
       }
@@ -243,9 +350,12 @@ else {
       plan: "unknown",
       display: { plan_remaining_percent: null, plan_resets_at: null, credits: { kind: "amount", amount: "0", unit: "credits" } }
     });
-    const child = JSON.parse(await readFile(join(directory, "usage.json"), "utf8"));
-    expect(() => process.kill(child.pid, 0)).toThrow(/ESRCH/);
-    await expect(stat(child.cwd)).rejects.toMatchObject({ code: "ENOENT" });
+    const children = await invocations(directory, "usage");
+    expect(children).toHaveLength(1);
+    for (const child of children) {
+      expect(() => process.kill(child.pid, 0)).toThrow(/ESRCH/);
+      await expect(stat(child.cwd)).rejects.toMatchObject({ code: "ENOENT" });
+    }
   });
 
   it("omits a display when agy is missing", async () => {
@@ -259,8 +369,9 @@ else {
       plan: "unknown", authenticated: false,
       display: { plan_remaining_percent: null, plan_resets_at: null, credits: { kind: "unavailable" } }
     });
-    const child = JSON.parse(await readFile(join(directory, "usage.json"), "utf8"));
-    expect(() => process.kill(child.pid, 0)).toThrow(/ESRCH/);
+    const [child] = await invocations(directory, "usage");
+    expect(child).toBeDefined();
+    expect(() => process.kill(child!.pid, 0)).toThrow(/ESRCH/);
   });
 
   it("stops both live processes and removes their working directories on cancellation", async () => {
@@ -269,8 +380,8 @@ else {
     const result = read(controller.signal);
     const expectAbort = expect(result).rejects.toMatchObject({ name: "AbortError" });
     try {
-      const children = await vi.waitFor(async () => Promise.all(["usage", "credits"].map(async command =>
-        JSON.parse(await readFile(join(directory, command + ".json"), "utf8")))), { timeout: 3_000 });
+      const children = await vi.waitFor(async () =>
+        (await Promise.all([invocations(directory, "usage"), invocations(directory, "credits")])).flat(), { timeout: 3_000 });
       controller.abort();
       await expectAbort;
       for (const child of children) {

@@ -3,8 +3,10 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RuntimeAdapter, RuntimeQuota } from "../src/runtime-adapter.js";
+import type { ConversationStore } from "../src/conversation-store.js";
 import { probeAccount, scanAccounts, type AccountReading } from "../src/runtime-accounts.js";
-import { chooseFundingRoute, geminiModel, modelProvider } from "../src/runtime-routing.js";
+import { chooseFundingRoute, geminiModel, modelProvider, selectAccountRuntime } from "../src/runtime-routing.js";
+import type { Ticket } from "../src/types.js";
 
 const unexpectedProbe = async (): Promise<RuntimeQuota> => { throw new Error("Unexpected quota probe"); };
 
@@ -108,6 +110,29 @@ describe("account funding", () => {
       reading("signed-out", { plan: "unavailable", authenticated: false }), measured("work", 10)];
     await expect(chooseFundingRoute({ model: "sonnet", cursors: new Map(),
       accounts: async () => ({ readings, preferred: "default" }) })).resolves.toEqual({ provider: "claude", account: "work" });
+  });
+
+  it("uses the account login check when an adapter has no quota reader", async () => {
+    const store = {
+      hasHandoff: () => false,
+      recordedAccount: async () => undefined,
+      matches: () => false
+    } as unknown as ConversationStore;
+    const loggedIn = vi.fn(async (environment: Record<string, string>) => environment.LOGIN === "yes");
+    const options: Parameters<typeof selectAccountRuntime>[0] = {
+      provider: "claude", model: "sonnet", cwd: "/fixture", signal: undefined,
+      accounts: [{ label: "default", environment: { LOGIN: "no" } },
+        { label: "work", directory: "/fixture/work", environment: { LOGIN: "yes" } }],
+      cursors: new Map(), readQuota: undefined,
+      loggedIn,
+      runtimeFactory: () => ({ startThread() { throw new Error("Unexpected runtime start"); } }),
+      storeFor: () => store,
+      context: { ticket: {} as Ticket, history: {}, active: undefined, reference: undefined, recovering: false }
+    };
+    await expect(selectAccountRuntime(options)).resolves.toMatchObject({ account: "work" });
+    await expect(selectAccountRuntime({ ...options, accounts: options.accounts.slice(0, 1) }))
+      .resolves.not.toHaveProperty("account");
+    expect(loggedIn).toHaveBeenCalledTimes(2);
   });
 
   it("uses all Codex subscription plans before using any account's credits", async () => {

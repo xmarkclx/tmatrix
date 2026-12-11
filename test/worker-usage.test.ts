@@ -23,6 +23,8 @@ const codexWithWindows = { ...codexUsage, reset_windows: {
 const geminiWithWindows = { ...geminiUsage, reset_windows: {
   weekly: "2026-11-26T19:25:03.000Z"
 } } satisfies ProviderUsage;
+const codexWithPlanWindows = { ...codexWithWindows, plan_windows: { five_hour: 0, weekly: 35 } } satisfies ProviderUsage;
+const geminiWithPlanWindows = { ...geminiWithWindows, plan_windows: { weekly: 43 } } satisfies ProviderUsage;
 
 function clientAt(pollUrl: string, fetch: typeof globalThis.fetch) {
   return new ApiClient({
@@ -41,7 +43,7 @@ describe("worker usage reports", () => {
   it("posts only sanitized figures through the preview source key and tolerates an older API", async () => {
     const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response(null, { status: 404 }));
     const client = clientAt("https://pr-43.tzd.mc-lopez.com/api/v1/ai/poll", fetch);
-    await client.reportWorkerUsage([codexUsage, claudeUsage], new AbortController().signal);
+    await expect(client.reportWorkerUsage([codexUsage, claudeUsage], new AbortController().signal)).resolves.toEqual([]);
     expect(fetch.mock.calls).toHaveLength(1);
     const [url, init] = fetch.mock.calls[0]!;
     expect(url).toBe("https://pr-43.tzd.mc-lopez.com/api/v1/ai/worker-usage");
@@ -121,7 +123,8 @@ describe("worker usage reports", () => {
       .mockResolvedValueOnce(new Response(null, { status: 400 }))
       .mockResolvedValueOnce(new Response(null, { status: 204 }));
     const client = clientAt("https://tzudo.app/api/v1/ai/poll", fetch);
-    await client.reportWorkerUsage([codexUsage, claudeUsage, geminiUsage], new AbortController().signal);
+    await expect(client.reportWorkerUsage([codexUsage, claudeUsage, geminiUsage], new AbortController().signal))
+      .resolves.toEqual(["codex", "claude"]);
     expect(fetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
       { providers: [codexUsage, claudeUsage, geminiUsage] },
       { providers: [codexUsage, claudeUsage] }
@@ -154,16 +157,31 @@ describe("worker usage reports", () => {
     ]);
   });
 
-  it("drops both reset fields on a strict schema that supports neither", async () => {
+  it("drops only plan windows when the API supports both reset fields and Gemini", async () => {
     const fetch = vi.fn<typeof globalThis.fetch>()
       .mockResolvedValueOnce(Response.json(inputError([
-        resetIssue(0, ["reset_windows", "plan_resets_at"]), resetIssue(1), resetIssue(2, ["plan_resets_at", "reset_windows"])
+        resetIssue(0, ["plan_windows"]), resetIssue(2, ["plan_windows"])
       ]), { status: 400 }))
       .mockResolvedValueOnce(new Response(null, { status: 204 }));
     const client = clientAt("https://tzudo.app/api/v1/ai/poll", fetch);
-    await client.reportWorkerUsage([codexWithWindows, claudeUsage, geminiWithWindows], AbortSignal.timeout(1000));
+    await client.reportWorkerUsage([codexWithPlanWindows, claudeUsage, geminiWithPlanWindows], AbortSignal.timeout(1000));
     expect(fetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
-      { providers: [codexWithWindows, claudeUsage, geminiWithWindows] },
+      { providers: [codexWithPlanWindows, claudeUsage, geminiWithPlanWindows] },
+      { providers: [codexWithWindows, claudeUsage, geminiWithWindows] }
+    ]);
+  });
+
+  it("drops all three optional fields when the API rejects them and supports Gemini", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(Response.json(inputError([
+        resetIssue(0, ["reset_windows", "plan_resets_at", "plan_windows"]), resetIssue(1),
+        resetIssue(2, ["plan_windows", "plan_resets_at", "reset_windows"])
+      ]), { status: 400 }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    const client = clientAt("https://tzudo.app/api/v1/ai/poll", fetch);
+    await client.reportWorkerUsage([codexWithPlanWindows, claudeUsage, geminiWithPlanWindows], AbortSignal.timeout(1000));
+    expect(fetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
+      { providers: [codexWithPlanWindows, claudeUsage, geminiWithPlanWindows] },
       { providers: [codexUsage, claudeUsage, geminiUsage].map(({ plan_resets_at, ...usage }) => usage) }
     ]);
   });
@@ -171,14 +189,15 @@ describe("worker usage reports", () => {
   it.each([
     [resetIssue(0, ["reset_windows"]), resetIssue(1, ["reset_windows"])],
     [resetIssue(0, ["reset_windows", "reset_windows"])],
-    [resetIssue(0, ["reset_windows"]), { code: "invalid_format", path: ["providers", 0, "reset_windows", "five_hour"] }]
-  ].map(issues => ({ issues })))("rejects a named reset error that does not establish the legacy schema", async ({ issues }) => {
+    [resetIssue(0, ["reset_windows"]), { code: "invalid_format", path: ["providers", 0, "reset_windows", "five_hour"] }],
+    [resetIssue(0, ["plan_windows"]), { code: "invalid_type", path: ["providers", 0, "credits"] }]
+  ].map(issues => ({ issues })))("rejects validation errors that do not establish the legacy schema", async ({ issues }) => {
     const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(Response.json(inputError(issues), { status: 400 }));
     const client = clientAt("https://tzudo.app/api/v1/ai/poll", fetch);
-    await expect(client.reportWorkerUsage([codexWithWindows, claudeUsage], AbortSignal.timeout(1000)))
+    await expect(client.reportWorkerUsage([codexWithPlanWindows, claudeUsage], AbortSignal.timeout(1000)))
       .rejects.toMatchObject({ code: "HTTP_STATUS_ERROR", details: { status: 400 } });
     expect(fetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
-      { providers: [codexWithWindows, claudeUsage] }
+      { providers: [codexWithPlanWindows, claudeUsage] }
     ]);
   });
 
@@ -255,13 +274,19 @@ describe("worker usage reports", () => {
       await vi.advanceTimersByTimeAsync(600_000);
       expect(fetch.mock.calls.map(([url, init]) => [new URL(String(url)).pathname, JSON.parse(String(init?.body))])).toEqual([
         ["/api/v1/ai/worker-usage", { providers: [codexUsage] }],
-        ["/api/v1/ai/worker-account-usage", { accounts: [{ ...codexUsage, account: "default" }] }],
         ["/api/v1/ai/worker-usage", { providers: [codexUsage] }],
         ["/api/v1/ai/worker-account-usage", { accounts: [{ ...codexUsage, account: "default" }] }],
+        ["/api/v1/ai/worker-usage", { providers: [codexUsage] }],
         ["/api/v1/ai/worker-usage", { providers: [codexUsage] }]
       ]);
-      expect(info.mock.calls).toEqual([[{ event: "worker_usage.accounts_unsupported" },
-        "Tzu Do does not support account usage reporting"]]);
+      expect(info.mock.calls.filter(([fields]) => (fields as { event?: string }).event === "worker_usage.accounts_unsupported")).toEqual([
+        [{ event: "worker_usage.accounts_unsupported" }, "Tzu Do does not support account usage reporting"]
+      ]);
+      expect(info.mock.calls.filter(([fields]) => (fields as { event?: string }).event === "worker_usage.cycle_completed").map(([fields]) => fields)).toEqual([
+        { event: "worker_usage.cycle_completed", trigger: "startup", providers_reported: [], providers_failed: ["codex"] },
+        { event: "worker_usage.cycle_completed", trigger: "interval", providers_reported: [], providers_failed: ["codex"] },
+        { event: "worker_usage.cycle_completed", trigger: "interval", providers_reported: ["codex"], providers_failed: [] }
+      ]);
     } finally {
       await reporter.close();
       vi.useRealTimers();
@@ -292,6 +317,47 @@ describe("worker usage reports", () => {
     }
   });
 
+  it("does not publish an empty account snapshot after a provider scan fails", async () => {
+    vi.useFakeTimers();
+    const publishAccounts = vi.fn(async () => {});
+    const reporter = new WorkerUsageReporter({ codex: async () => { throw new Error("fixture scan failure"); } }, nullLogger());
+    reporter.addSource({ id: "production", pollUrl: "https://tzudo.app/api/v1/ai/poll",
+      async publish() {}, publishAccounts });
+    try {
+      reporter.start();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(publishAccounts).not.toHaveBeenCalled();
+    } finally {
+      await reporter.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it("retries unavailable account readings and reports the healthy retry", async () => {
+    vi.useFakeTimers();
+    const unavailable: AccountReading = { account: "work", quota: { plan: "unavailable" } };
+    let reads = 0;
+    const providers: ProviderUsage[][] = [];
+    const snapshots: AccountUsage[][] = [];
+    const reporter = new WorkerUsageReporter({ codex: async () => {
+      reads += 1;
+      return reads === 1 ? [unavailable] : [reading(codexUsage, "work")];
+    } }, nullLogger());
+    reporter.addSource({ id: "production", pollUrl: "https://tzudo.app/api/v1/ai/poll",
+      async publish(value) { providers.push([...value]); },
+      async publishAccounts(value) { snapshots.push([...value]); } });
+    try {
+      reporter.start();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(reads).toBe(2);
+      expect(providers).toEqual([[codexUsage]]);
+      expect(snapshots).toEqual([[{ ...codexUsage, account: "work" }]]);
+    } finally {
+      await reporter.close();
+      vi.useRealTimers();
+    }
+  });
+
   it("refreshes the sole production source while idle and aborts on close", async () => {
     vi.useFakeTimers();
     const first = deferred<void>();
@@ -307,13 +373,13 @@ describe("worker usage reports", () => {
           signal.addEventListener("abort", () => { aborted = true; last.resolve(); }, { once: true });
           await last.promise;
         }
-        return [reading(codexWithWindows)];
+        return [reading(codexWithPlanWindows)];
       },
       claude: async () => {
         claudeReads += 1;
         return [reading(claudeUsage)];
       },
-      gemini: async () => [reading(geminiWithWindows)]
+      gemini: async () => [reading(geminiWithPlanWindows)]
     }, nullLogger());
     reporter.addSource({ id: "production", pollUrl: "https://tzudo.app/api/v1/ai/poll",
       async publish(providers) { history.push({ source: "production", providers }); }, publishAccounts: skipAccountPublish });
@@ -324,7 +390,7 @@ describe("worker usage reports", () => {
       await vi.advanceTimersByTimeAsync(300_001);
       first.resolve();
       await vi.advanceTimersByTimeAsync(0);
-      expect(history).toEqual([{ source: "production", providers: [codexWithWindows, claudeUsage, geminiWithWindows] }]);
+      expect(history).toEqual([{ source: "production", providers: [codexWithPlanWindows, claudeUsage, geminiWithPlanWindows] }]);
       expect([codexReads, claudeReads]).toEqual([1, 1]);
       await vi.advanceTimersByTimeAsync(300_000);
       expect([codexReads, claudeReads]).toEqual([2, 2]);
@@ -381,6 +447,140 @@ describe("worker usage reports", () => {
       reporter.start();
       await vi.advanceTimersByTimeAsync(0);
       expect(reports).toEqual(expected);
+    } finally {
+      await reporter.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it("queues one manual report for the selected source and spaces manual starts by 30 seconds", async () => {
+    vi.useFakeTimers();
+    const start = Date.parse("2030-01-01T00:00:00.000Z");
+    vi.setSystemTime(start);
+    const startup = deferred<void>();
+    const firstManual = deferred<void>();
+    const reports: { milliseconds: number; providers: ProviderUsage[] }[] = [];
+    const info = vi.fn();
+    let reads = 0;
+    const display = { ...codexWithWindows, plan_windows: { five_hour: 0, weekly: 75 } };
+    const reporter = new WorkerUsageReporter({
+      codex: async () => {
+        reads += 1;
+        if (reads === 1) await startup.promise;
+        if (reads === 2) await firstManual.promise;
+        return { plan: "exhausted", display };
+      },
+      claude: async () => ({ plan: "available", display: claudeUsage })
+    }, undefined, { logger: { info } });
+    reporter.addSource({ id: "production", pollUrl: "https://tzudo.app/api/v1/ai/poll",
+      async publish(providers) {
+        reports.push({ milliseconds: Date.now() - start, providers });
+        return providers.map(usage => usage.provider);
+      } });
+    reporter.addSource({ id: "preview", pollUrl: "https://pr-43.tzd.mc-lopez.com/api/v1/ai/poll",
+      async publish() { throw new Error("Unexpected source"); } });
+    try {
+      reporter.start();
+      reporter.requestRefresh("production", "2029-12-31T23:59:59.999Z");
+      reporter.requestRefresh("preview", "2030-01-01T00:00:10.000Z");
+      await vi.advanceTimersByTimeAsync(10);
+      reporter.requestRefresh("production", "2030-01-01T00:00:00.010Z");
+      expect(reads).toBe(1);
+      startup.resolve();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(reads).toBe(2);
+      reporter.requestRefresh("production", "2030-01-01T00:00:00.011Z");
+      await vi.advanceTimersByTimeAsync(1);
+      reporter.requestRefresh("production", "2030-01-01T00:00:00.012Z");
+      firstManual.resolve();
+      await vi.advanceTimersByTimeAsync(29_997);
+      expect(reports).toEqual([
+        { milliseconds: 10, providers: [display, claudeUsage] },
+        { milliseconds: 12, providers: [display, claudeUsage] }
+      ]);
+      await vi.advanceTimersByTimeAsync(1);
+      reporter.requestRefresh("production", "2030-01-01T00:00:00.012Z");
+      reporter.requestRefresh("production", "2030-01-01T00:00:00.011Z");
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(reports.map(report => report.milliseconds)).toEqual([10, 12, 30_010]);
+      expect(info.mock.calls.map(([fields]) => fields)).toEqual(["startup", "manual", "manual"].map(trigger => ({
+        event: "worker_usage.cycle_completed", trigger, providers_reported: ["codex", "claude"], providers_failed: []
+      })));
+    } finally {
+      startup.resolve();
+      firstManual.resolve();
+      await reporter.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["network", "503", "503 twice", "401"])("handles a %s publish failure with one cycle log", async failure => {
+    vi.useFakeTimers();
+    const fetch = vi.fn<typeof globalThis.fetch>().mockImplementation(async () => new Response(null, { status: 204 }));
+    if (failure === "network") fetch.mockRejectedValueOnce(new TypeError("Synthetic network error"));
+    else fetch.mockResolvedValueOnce(new Response(null, { status: failure === "401" ? 401 : 503 }));
+    if (failure === "503 twice") fetch.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    const url = "https://tzudo.app/api/v1/ai/poll";
+    const client = clientAt(url, fetch);
+    const info = vi.fn();
+    const reporter = new WorkerUsageReporter({
+      codex: async () => ({ plan: "exhausted", display: codexUsage })
+    }, undefined, { logger: { info } });
+    reporter.addSource({ id: "production", pollUrl: url, publish: (providers, signal) => client.reportWorkerUsage(providers, signal) });
+    try {
+      reporter.start();
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(fetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([{ providers: [codexUsage] }]);
+      await vi.advanceTimersByTimeAsync(1);
+      const uploads = Array.from({ length: failure === "401" ? 1 : 2 }, () => ({ providers: [codexUsage] }));
+      expect(fetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual(uploads);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(fetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual(uploads);
+      const succeeded = failure === "network" || failure === "503";
+      expect(info.mock.calls.map(([fields]) => fields)).toEqual([{
+        event: "worker_usage.cycle_completed", trigger: "startup",
+        providers_reported: succeeded ? ["codex"] : [], providers_failed: succeeded ? [] : ["codex"]
+      }]);
+    } finally {
+      await reporter.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it("logs the accepted providers after an empty probe and a legacy fallback", async () => {
+    vi.useFakeTimers();
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(new Response(null, { status: 400 }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    const url = "https://tzudo.app/api/v1/ai/poll";
+    const client = clientAt(url, fetch);
+    const info = vi.fn();
+    const probeTimes: number[] = [];
+    const start = Date.now();
+    const planOnlyCodex = {
+      provider: "codex", plan_remaining_percent: null, plan_resets_at: null,
+      plan_windows: { five_hour: 0 }, credits: { kind: "unavailable" }
+    } satisfies ProviderUsage;
+    const reporter = new WorkerUsageReporter({
+      codex: async () => ({ plan: "exhausted", display: planOnlyCodex }),
+      claude: async () => {
+        probeTimes.push(Date.now() - start);
+        return { plan: "unknown", display: { plan_remaining_percent: null, plan_resets_at: null, credits: { kind: "unavailable" } } };
+      },
+      gemini: async () => ({ plan: "unknown", display: geminiUsage })
+    }, undefined, { logger: { info } });
+    reporter.addSource({ id: "production", pollUrl: url, publish: (providers, signal) => client.reportWorkerUsage(providers, signal) });
+    try {
+      reporter.start();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(probeTimes).toEqual([0, 2_000]);
+      expect(fetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
+        { providers: [planOnlyCodex, geminiUsage] }, { providers: [planOnlyCodex] }
+      ]);
+      expect(info.mock.calls.map(([fields]) => fields)).toEqual([{
+        event: "worker_usage.cycle_completed", trigger: "startup",
+        providers_reported: ["codex"], providers_failed: ["claude", "gemini"]
+      }]);
     } finally {
       await reporter.close();
       vi.useRealTimers();

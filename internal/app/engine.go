@@ -172,6 +172,16 @@ func RunDaemon(ctx context.Context, dir string, cfg config.Config) error {
 	return runEngine(ctx, dir, cfg)
 }
 
+func lockEngineStartup(dir string) (func(), error) {
+	path := filepath.Join(dir, "start.lock")
+	lock, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return nil, errors.New("engine startup already in progress (if a launch crashed, inspect and remove start.lock)")
+	}
+	lock.Close()
+	return sync.OnceFunc(func() { _ = os.Remove(path) }), nil
+}
+
 func runEngine(ctx context.Context, dir string, cfg config.Config) error {
 	ctx, cancelSignals := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer cancelSignals()
@@ -184,12 +194,10 @@ func runEngine(ctx context.Context, dir string, cfg config.Config) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return errors.New("cannot create TMatrix configuration directory")
 	}
-	lock, err := os.OpenFile(filepath.Join(dir, "start.lock"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	releaseLock, err := lockEngineStartup(dir)
 	if err != nil {
-		return errors.New("engine startup already in progress (if a launch crashed, inspect and remove start.lock)")
+		return err
 	}
-	lock.Close()
-	releaseLock := sync.OnceFunc(func() { _ = os.Remove(filepath.Join(dir, "start.lock")) })
 	defer releaseLock()
 	path := config.DiscoveryPath(dir)
 	if _, err := os.Lstat(path); err == nil {

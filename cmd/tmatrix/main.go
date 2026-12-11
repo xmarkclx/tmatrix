@@ -25,10 +25,14 @@ import (
 var version = "dev"
 var commit = "local"
 var commitCount = "unknown"
+var errInstallerBusy = fmt.Errorf("%w", backend.ErrUpgradeBusy)
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "TMatrix:", err)
+		if errors.Is(err, errInstallerBusy) {
+			os.Exit(update.BusyExitCode)
+		}
 		os.Exit(1)
 	}
 }
@@ -45,7 +49,7 @@ func run(args []string) error {
 	sourceID := flags.String("source", "", "source ID for offline conversation recovery")
 	showVersion := flags.Bool("version", false, "print version")
 	flags.Usage = func() {
-		fmt.Fprintln(flags.Output(), "TMatrix — workers, within reach.\n\nUsage: tmatrix [flags] [update [--prefix /absolute/path]|setup|engine start|engine stop|engine restart|daemon|conversation recover <task-id> [--confirm-runtime-stopped]|accounts list|accounts {add|login|remove} <provider> <label>|service install|service uninstall|status]\n\nNo arguments opens the terminal console. q detaches without stopping workers.\nAdd sources with c and manage them in Pollers. Saving the first source starts task intake. Space pauses or resumes intake across all sources. Subsequent launches restore the saved preference.")
+		fmt.Fprintln(flags.Output(), "TMatrix — workers, within reach.\n\nUsage: tmatrix [flags] [update [--when-idle | --cancel-when-idle] [--prefix /absolute/path]|setup|engine start|engine stop|engine restart|daemon|conversation recover <task-id> [--confirm-runtime-stopped]|accounts list|accounts {add|login|remove} <provider> <label>|service install|service uninstall|status]\n\nNo arguments opens the terminal console. q detaches without stopping workers.\nAdd sources with c and manage them in Pollers. Saving the first source starts task intake. Space pauses or resumes intake across all sources. Subsequent launches restore the saved preference.")
 		flags.PrintDefaults()
 	}
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
@@ -63,8 +67,10 @@ func run(args []string) error {
 		}
 		updateFlags := flag.NewFlagSet("tmatrix update", flag.ContinueOnError)
 		prefix := updateFlags.String("prefix", "", "installation prefix (default: TMATRIX_PREFIX, current release prefix, or ~/.local)")
+		whenIdle := updateFlags.Bool("when-idle", false, "schedule the update if workers are active")
+		cancelWhenIdle := updateFlags.Bool("cancel-when-idle", false, "cancel a scheduled update")
 		updateFlags.Usage = func() {
-			fmt.Fprintln(updateFlags.Output(), "Usage: tmatrix update [--prefix /absolute/path]\n\nInstall the latest official release using the checksum-verifying installer.\nUpdates are deferred while workers are active; retry after they finish.\nRequires sh, curl, tar, install, Node.js and npm (macOS can install missing runtimes).")
+			fmt.Fprintln(updateFlags.Output(), "Usage: tmatrix update [--prefix /absolute/path] [--when-idle]\n       tmatrix update --cancel-when-idle\n\nInstall the latest official release using the checksum-verifying installer.\nUse --when-idle to let the daemon retry when workers finish.\nRequires sh, curl, tar, install, Node.js and npm (macOS can install missing runtimes).")
 			updateFlags.PrintDefaults()
 		}
 		if err := updateFlags.Parse(command[1:]); errors.Is(err, flag.ErrHelp) {
@@ -74,6 +80,23 @@ func run(args []string) error {
 		}
 		if updateFlags.NArg() != 0 {
 			return errors.New("unexpected update arguments; see tmatrix update --help")
+		}
+		if *cancelWhenIdle {
+			if *whenIdle || *prefix != "" {
+				return errors.New("use --cancel-when-idle on its own")
+			}
+			dir, err := config.DefaultDir()
+			if err != nil {
+				return err
+			}
+			if err := update.CancelPending(dir); err != nil {
+				return err
+			}
+			fmt.Println("No TMatrix update is scheduled.")
+			return nil
+		}
+		if *whenIdle {
+			return update.RunWhenIdle(*prefix, os.Stdin, os.Stdout, os.Stderr)
 		}
 		return update.Run(*prefix, os.Stdin, os.Stdout, os.Stderr)
 	}
@@ -121,13 +144,24 @@ func run(args []string) error {
 			if *engineDir != "" {
 				cfg.EngineDir = *engineDir
 			}
-			return app.RunDaemon(context.Background(), dir, cfg)
+			ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer cancel()
+			if len(cfg.Sources) > 0 {
+				go update.WatchPending(ctx, dir, os.Stderr)
+			}
+			return app.RunDaemon(ctx, dir, cfg)
+		}
+		if len(command) == 2 && command[0] == "upgrade" && command[1] == "apply-pending" && *configDir == "" && *engineDir == "" {
+			return update.ApplyPending(dir, os.Stdout, os.Stderr)
 		}
 		// Guard upgrades before New can persist a replacement engine directory.
 		if (len(command) == 1 && command[0] == "setup") || (len(command) == 2 && ((command[0] == "upgrade" && command[1] == "prepare") || (command[0] == "service" && command[1] == "install"))) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			if err := app.PrepareUpgrade(ctx, dir); err != nil {
+				if command[0] == "upgrade" && errors.Is(err, backend.ErrUpgradeBusy) {
+					return errInstallerBusy
+				}
 				return err
 			}
 			if len(command) == 2 {
@@ -153,7 +187,13 @@ func run(args []string) error {
 					return err
 				}
 				// Deliberately exclude local transcript text and credentials from status.
-				return json.NewEncoder(os.Stdout).Encode(map[string]any{"workers": snapshot.RunningWorkers, "max_workers": snapshot.MaxWorkers, "intake_paused": snapshot.IntakePaused, "pollers": snapshot.Pollers})
+				status := map[string]any{"workers": snapshot.RunningWorkers, "max_workers": snapshot.MaxWorkers, "intake_paused": snapshot.IntakePaused, "pollers": snapshot.Pollers}
+				if pending, err := update.PendingStatus(dir); err != nil {
+					return err
+				} else if pending != "" {
+					status["update_pending"] = pending
+				}
+				return json.NewEncoder(os.Stdout).Encode(status)
 			case len(command) == 2 && command[0] == "engine" && command[1] == "start":
 				if err := live.Start(ctx); err != nil {
 					return err

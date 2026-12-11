@@ -92,6 +92,15 @@ func TestAccountsRemoveChecksActiveWorker(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "accounts", "claude", "work")); err != nil {
 		t.Fatal(err)
 	}
+
+	server.Close()
+	err = app.RunAccounts(dir, "", []string{"remove", "claude", "work"}, strings.NewReader("y\n"), io.Discard, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "cannot verify worker account usage") {
+		t.Fatalf("got %v for an unreachable engine", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "accounts", "claude", "work")); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestAccountsListRunsOfflineUtility(t *testing.T) {

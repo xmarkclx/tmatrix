@@ -74,6 +74,7 @@ export class Supervisor {
   private readonly runner: Pick<TicketRunner, "run">;
   private readonly cancellationApi: CancellationApi | undefined;
   private readonly control: ControlChannel | undefined;
+  private readonly onUsageSyncRequested: ((requestedAt: string) => void) | undefined;
   private readonly logger: Logger;
   private readonly metrics: Metrics;
   private readonly sleep: (milliseconds: number, signal?: AbortSignal) => Promise<void>;
@@ -107,6 +108,7 @@ export class Supervisor {
     runner: Pick<TicketRunner, "run">;
     cancellationApi?: CancellationApi;
     control?: ControlChannel;
+    onUsageSyncRequested?: (requestedAt: string) => void;
     logger: Logger;
     metrics: Metrics;
     sleep?: (milliseconds: number, signal?: AbortSignal) => Promise<void>;
@@ -124,6 +126,7 @@ export class Supervisor {
     this.runner = options.runner;
     this.cancellationApi = options.cancellationApi;
     this.control = options.control;
+    this.onUsageSyncRequested = options.onUsageSyncRequested;
     this.logger = options.logger.child({ component: "supervisor" });
     this.metrics = options.metrics;
     this.sleep = options.sleep ?? abortableDelay;
@@ -440,6 +443,10 @@ export class Supervisor {
 
     for (const steering of response.steering_events) {
       if (this.routeSteering(steering, pollId)) steeringEvents += 1;
+    }
+
+    if (!this.stopped && response.usage_sync_requested_at !== undefined) {
+      this.onUsageSyncRequested?.(response.usage_sync_requested_at);
     }
 
     if (

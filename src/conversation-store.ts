@@ -8,6 +8,7 @@ import { LEASE_ENV, legacyLockPredatesBoot, processStart, stopLeaseProcesses } f
 import { CGROUP_ENV, createLeaseCgroup, stopLeaseCgroup, validLeaseCgroup } from "./conversation-cgroup.js";
 import { WorkerError } from "./errors.js";
 import { accountLabelPattern, defaultAccount } from "./runtime-accounts.js";
+import { ancestorOrderKey, contextHashValue, isRemovableContextKey } from "./helpers/conversation-context.js";
 import { conversationReferenceSchema, type Ticket, type ConversationReference } from "./types.js";
 
 export function stripConversationReference(summary: string): string {
@@ -70,7 +71,7 @@ const emptyThreads = (): ThreadRecord => ({ tickets: {}, comments: {}, replaceme
 /** Private IDs link task and comment ancestry to a provider's local history. */
 export class ConversationStore {
   private readonly directory: string;
-  private readonly runtime: string;
+  readonly runtime: string;
   private readonly scope: string;
   private readonly account: string;
   private readonly lockDirectory: string;
@@ -204,13 +205,24 @@ export class ConversationStore {
   /** Compare only durable context fields, never comment history or delivery IDs. */
   async contextChanges(ticket: Ticket, conversationId: string, context: Record<string, unknown>): Promise<Record<string, unknown>> {
     const previous = (await this.read(ticket)).contextHashes[conversationId] ?? {};
-    return Object.fromEntries(Object.entries(context).filter(([key, value]) => previous[key] !== this.hash(JSON.stringify(value))));
+    const legacyNonEmptyAncestors = Object.hasOwn(previous, "ancestor_tasks") && previous.ancestor_tasks !== this.hash("[]");
+    const changes = Object.entries(context).filter(([key, value]) => {
+      if (key === ancestorOrderKey && Array.isArray(value) && value.length === 0 && !Object.hasOwn(previous, key) && !legacyNonEmptyAncestors) return false;
+      return previous[key] !== this.contextHash(key, value);
+    });
+    if (legacyNonEmptyAncestors) {
+      changes.push(["ancestor_tasks", { replaced: true }]);
+    }
+    for (const key of Object.keys(previous)) {
+      if (!Object.hasOwn(context, key) && isRemovableContextKey(key)) changes.push([key, { removed: true }]);
+    }
+    return Object.fromEntries(changes);
   }
 
   /** Commit the baseline only after a completed model turn; store hashes, not text. */
   async rememberContext(ticket: Ticket, conversationId: string, context: Record<string, unknown>): Promise<void> {
     await this.update(ticket, (record) => {
-      record.contextHashes[conversationId] = Object.fromEntries(Object.entries(context).map(([key, value]) => [key, this.hash(JSON.stringify(value))]));
+      record.contextHashes[conversationId] = Object.fromEntries(Object.entries(context).map(([key, value]) => [key, this.contextHash(key, value)]));
     });
   }
 
@@ -462,6 +474,7 @@ export class ConversationStore {
 
   private path(ticket: Ticket): string { return join(this.directory, `${this.hash(this.task(ticket))}.json`); }
   private hash(value: string): string { return createHash("sha256").update(value).digest("hex"); }
+  private contextHash(key: string, value: unknown): string { return this.hash(JSON.stringify(contextHashValue(key, value))); }
 
   private async read(ticket: Ticket): Promise<ThreadRecord> {
     const record = await this.readRecord(ticket);

@@ -12,6 +12,7 @@ const comment = z.strictObject({
   authorName: z.string(),
   content: z.string(),
   isAI: z.boolean(),
+  isContextuallyRelevant: z.boolean().optional(),
   apiKeyName: z.string().nullable().optional(),
   createdAt: z.string(),
   updatedAt: z.string()

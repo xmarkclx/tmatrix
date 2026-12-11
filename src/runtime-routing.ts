@@ -103,6 +103,7 @@ export async function selectAccountRuntime(options: {
   accounts: RuntimeAccount[];
   cursors: Map<string, string>;
   readQuota: ReadRuntimeQuota | undefined;
+  loggedIn?: (environment: Record<string, string>) => Promise<boolean>;
   runtimeFactory: RuntimeFactory;
   storeFor: (account: RuntimeAccount) => ConversationStore;
   context: RuntimeSelectionContext;
@@ -114,11 +115,16 @@ export async function selectAccountRuntime(options: {
   const preferred = active?.id === provider ? active.account ?? defaultAccount : reference ? matching?.account.label
     : candidates.find(({ store }) => store.hasHandoff(ticket, history))?.account.label
       ?? await candidates[0]?.store.recordedAccount(ticket);
+  const readQuota = accounts.length > 1 || provider === "codex" ? options.readQuota : undefined;
+  const checkLogin = accounts.length > 1 ? options.loggedIn : undefined;
   const route = await chooseFundingRoute({ model, provider, cursors: options.cursors, ...(signal ? { signal } : {}),
     accounts: async () => ({
-      readings: await Promise.all(accounts.map(account => probeAccount(account,
-        accounts.length > 1 || provider === "codex" ? options.readQuota : undefined,
-        { cwd, model, ...(signal ? { signal } : {}) }))),
+      readings: await Promise.all(accounts.map(account => {
+        const probe = readQuota ?? (checkLogin ? async (): Promise<RuntimeQuota> =>
+          await checkLogin(account.environment) ? { plan: "unknown" } : { plan: "unavailable", authenticated: false }
+        : undefined);
+        return probeAccount(account, probe, { cwd, model, ...(signal ? { signal } : {}) });
+      })),
       ...(preferred !== undefined ? { preferred } : {}),
       pinned: !active && recovering && matching !== undefined
     })

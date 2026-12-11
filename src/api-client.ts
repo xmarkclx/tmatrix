@@ -1,31 +1,50 @@
 import { workerUsageEndpoint, type AccountUsage, type ProviderUsage } from "./worker-usage.js";
 import type { SecurityAlert } from "./security-warning.js";
 import { randomUUID } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import { IDENTITY_CONTRACT_HEADERS, parseIdentityJson, stringifyIdentityJson } from "./identity-transport.js";
 import type { Logger } from "pino";
 import type { WorkerConfig } from "./config.js";
 import { errorContext, WorkerError } from "./errors.js";
+import type { UploadImagePayload } from "./helpers/read-upload-image.js";
 import type { Metrics } from "./metrics.js";
 import {
+  permissionRequestResponseSchema,
+  permissionStatusResponseSchema,
   pollResponseSchema,
+  taskActionResponseSchema,
   type CancellationRequest,
+  type PermissionRequest,
+  type PermissionRequestResponse,
+  type PermissionStatus,
   type PollRequest,
   type PollResponse,
   type ProgressEvent,
+  type StatusUpdate,
+  type TaskAction,
+  type TaskActionResponse,
   type Ticket,
   type TicketResult
 } from "./types.js";
 
 type Fetch = typeof globalThis.fetch;
-type Sleep = (milliseconds: number) => Promise<void>;
+type Sleep = (milliseconds: number, signal?: AbortSignal) => Promise<void>;
 type EndpointName =
   | "mark_taken"
   | "progress"
+  | "status_update"
+  | "image_upload"
+  | "task_action"
+  | "permission_request"
+  | "permission_status"
   | "history"
   | "result"
   | "cancellation_ack";
 type TicketEndpointName = Exclude<EndpointName, "cancellation_ack">;
+const postOnlyEndpoints: ReadonlySet<TicketEndpointName> = new Set([
+  "status_update", "image_upload", "task_action", "permission_request", "permission_status"
+]);
 
 interface BoundEndpoint {
   method: "GET" | "POST" | "PUT" | "PATCH";
@@ -45,13 +64,13 @@ interface RequestOptions {
   signal?: AbortSignal;
 }
 
-const usageResetField = z.enum(["plan_resets_at", "reset_windows"]);
-type UsageResetField = z.infer<typeof usageResetField>;
-type UsageWireRow = Omit<ProviderUsage, UsageResetField> & Partial<Pick<ProviderUsage, UsageResetField>>;
-const optionalEndpointNotFound = Symbol("optional endpoint not found");
+const usageCompatibilityField = z.enum(["plan_resets_at", "reset_windows", "plan_windows"]);
+type UsageCompatibilityField = z.infer<typeof usageCompatibilityField>;
+type UsageWireRow = Omit<ProviderUsage, UsageCompatibilityField> & Partial<Pick<ProviderUsage, UsageCompatibilityField>>;
+const optionalEndpointMissing = Symbol("optionalEndpointMissing");
 
 class UnsupportedUsageFields {
-  constructor(readonly fields: ReadonlySet<UsageResetField>) {}
+  constructor(readonly fields: ReadonlySet<UsageCompatibilityField>) {}
 }
 
 const legacyUsageRejectionSchema = z.object({
@@ -62,20 +81,20 @@ const legacyUsageRejectionSchema = z.object({
   data: z.object({
     issues: z.array(z.object({
       code: z.literal("unrecognized_keys"),
-      keys: z.array(usageResetField).min(1).max(usageResetField.options.length),
+      keys: z.array(usageCompatibilityField).min(1).max(usageCompatibilityField.options.length),
       path: z.tuple([z.literal("providers"), z.number().int().nonnegative()])
     }))
   })
 });
 
-function rejectedUsageResets(responseText: string, providers: UsageWireRow[]): UnsupportedUsageFields | undefined {
+function rejectedUsageFields(responseText: string, providers: UsageWireRow[]): UnsupportedUsageFields | undefined {
   try {
     const rejection = legacyUsageRejectionSchema.safeParse(parseIdentityJson(responseText));
     if (!rejection.success) return;
     const { issues } = rejection.data.data;
     const rejected = new Set(issues.flatMap(issue => issue.keys));
     if (!rejected.size) return;
-    const fieldsByProvider = new Map<number, Set<UsageResetField>>();
+    const fieldsByProvider = new Map<number, Set<UsageCompatibilityField>>();
     for (const { keys, path: [, index] } of issues) {
       const fields = new Set(keys);
       if (index >= providers.length || fieldsByProvider.has(index) || fields.size !== keys.length) return;
@@ -96,7 +115,12 @@ export interface TicketApi {
   markTaken(ticket: Ticket, signal?: AbortSignal): Promise<void>;
   getHistory(ticket: Ticket, signal?: AbortSignal): Promise<unknown>;
   reportProgress(ticket: Ticket, event: ProgressEvent, signal?: AbortSignal): Promise<void>;
+  reportStatusUpdate(ticket: Ticket, update: StatusUpdate, signal?: AbortSignal): Promise<void>;
   reportResult(ticket: Ticket, result: TicketResult, signal?: AbortSignal): Promise<unknown>;
+  uploadImage?(ticket: Ticket, image: UploadImagePayload, signal?: AbortSignal): Promise<string>;
+  applyTaskAction?(ticket: Ticket, action: TaskAction, signal?: AbortSignal): Promise<TaskActionResponse>;
+  requestPermission?(ticket: Ticket, request: PermissionRequest, signal?: AbortSignal): Promise<PermissionRequestResponse>;
+  permissionStatus?(ticket: Ticket, requestId: string, signal?: AbortSignal): Promise<PermissionStatus>;
 }
 
 export interface CancellationApi {
@@ -126,7 +150,7 @@ export class ApiClient implements TicketApi {
     this.logger = options.logger.child({ component: "api_client" });
     this.metrics = options.metrics;
     this.fetch = options.fetch ?? globalThis.fetch;
-    this.sleep = options.sleep ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)));
+    this.sleep = options.sleep ?? ((milliseconds, signal) => sleep(milliseconds, undefined, { signal }));
     this.random = options.random ?? Math.random;
   }
 
@@ -137,9 +161,9 @@ export class ApiClient implements TicketApi {
       path: url.pathname, body: alert, expectJson: true, ...(signal ? { signal } : {}) });
   }
 
-  async reportWorkerUsage(providers: ProviderUsage[], signal: AbortSignal): Promise<void> {
+  async reportWorkerUsage(providers: ProviderUsage[], signal: AbortSignal): Promise<ProviderUsage["provider"][]> {
     const url = workerUsageEndpoint(this.config.poll_url);
-    if (!url || !providers.length) return;
+    if (!url || !providers.length) return [];
     const request = { operation: "worker_usage", method: "POST", url: url.href, path: url.pathname,
       optional: true, signal } satisfies RequestOptions;
     let readings: UsageWireRow[] = providers;
@@ -147,8 +171,9 @@ export class ApiClient implements TicketApi {
       signal.throwIfAborted();
       try {
         const result = await this.request({ ...request, body: { providers: readings },
-          checkUsageCompatibility: responseText => rejectedUsageResets(responseText, readings) });
-        if (!(result instanceof UnsupportedUsageFields)) return;
+          checkUsageCompatibility: responseText => rejectedUsageFields(responseText, readings) });
+        if (result === optionalEndpointMissing) return [];
+        if (!(result instanceof UnsupportedUsageFields)) return readings.map(({ provider }) => provider);
         readings = readings.map(reading => {
           const supported = { ...reading };
           for (const field of result.fields) delete supported[field];
@@ -172,7 +197,7 @@ export class ApiClient implements TicketApi {
     url.pathname = "/api/v1/ai/worker-account-usage";
     const result = await this.request({ operation: "worker_account_usage", method: "POST", url: url.href,
       path: url.pathname, body: { accounts }, optional: true, signal });
-    if (result === optionalEndpointNotFound) return "unsupported";
+    if (result === optionalEndpointMissing) return "unsupported";
   }
 
   async poll(request: PollRequest, signal?: AbortSignal): Promise<PollResponse> {
@@ -238,6 +263,16 @@ export class ApiClient implements TicketApi {
     });
   }
 
+  async reportStatusUpdate(ticket: Ticket, update: StatusUpdate, signal?: AbortSignal): Promise<void> {
+    const endpoint = this.endpoint(ticket, "status_update");
+    await this.request({
+      operation: "status_update",
+      ...endpoint,
+      body: { ...this.ticketEnvelope(ticket), update },
+      ...(signal ? { signal } : {})
+    });
+  }
+
   async reportResult(ticket: Ticket, result: TicketResult, signal?: AbortSignal): Promise<unknown> {
     const endpoint = this.endpoint(ticket, "result");
     return this.request({
@@ -245,6 +280,83 @@ export class ApiClient implements TicketApi {
       ...endpoint,
       body: { ...this.ticketEnvelope(ticket, result.input_revision), ...result },
       ...(signal ? { signal } : {})
+    });
+  }
+
+  async uploadImage(ticket: Ticket, image: UploadImagePayload, signal?: AbortSignal): Promise<string> {
+    const endpoint = this.endpoint(ticket, "image_upload");
+    const body = new FormData();
+    body.set("image", new Blob([image.bytes], { type: image.contentType }), image.filename);
+    const invalid = () => new WorkerError({
+      message: "The upload did not return a trusted image URL.",
+      code: "IMAGE_UPLOAD_INVALID",
+      stage: "image.upload"
+    });
+    const response = await this.request({
+      operation: "image_upload",
+      ...endpoint,
+      body,
+      expectJson: true,
+      ...(signal ? { signal } : {})
+    }).catch((cause: unknown) => {
+      if (cause instanceof WorkerError && cause.code === "HTTP_RESPONSE_JSON_INVALID") throw invalid();
+      throw cause;
+    });
+    const parsed = z.object({ url: z.string().min(1) }).safeParse(response);
+    if (!parsed.success) throw invalid();
+    const raw = parsed.data.url;
+    if (/[\s\x00-\x1f\x7f\\]/.test(raw)) throw invalid();
+
+    const relative = raw.startsWith("/") && !raw.startsWith("//");
+    if (!relative && !/^https:\/\//i.test(raw)) throw invalid();
+    const base = relative ? this.config.poll_origin : undefined;
+    if (!URL.canParse(raw, base)) throw invalid();
+    const url = new URL(raw, base);
+    if (url.protocol !== "https:" || url.username || url.password || url.href.includes("#")) throw invalid();
+    if (relative) {
+      if (url.origin !== this.config.poll_origin || url.pathname.startsWith("//")) throw invalid();
+      return `${url.pathname}${url.search}`;
+    }
+    return url.href;
+  }
+
+  /** Applies one logged edit to another task. `action.id` makes retries idempotent. */
+  async applyTaskAction(ticket: Ticket, action: TaskAction, signal?: AbortSignal): Promise<TaskActionResponse> {
+    return this.postJson(ticket, "task_action", { action }, taskActionResponseSchema, signal);
+  }
+
+  /** Asks the person for one batch permission. Poll `permissionStatus` for the decision. */
+  async requestPermission(ticket: Ticket, request: PermissionRequest, signal?: AbortSignal): Promise<PermissionRequestResponse> {
+    return this.postJson(ticket, "permission_request", { request }, permissionRequestResponseSchema, signal);
+  }
+
+  /** Reads the person's current decision on a permission request. */
+  async permissionStatus(ticket: Ticket, requestId: string, signal?: AbortSignal): Promise<PermissionStatus> {
+    const response = await this.postJson(ticket, "permission_status", { request_id: requestId }, permissionStatusResponseSchema, signal);
+    return response.status;
+  }
+
+  private async postJson<Response>(
+    ticket: Ticket,
+    name: "task_action" | "permission_request" | "permission_status",
+    body: Record<string, unknown>,
+    schema: z.ZodType<Response>,
+    signal?: AbortSignal
+  ): Promise<Response> {
+    const endpoint = this.endpoint(ticket, name);
+    const response = await this.request({
+      operation: name,
+      ...endpoint,
+      body: { ...this.ticketEnvelope(ticket), ...body },
+      expectJson: true,
+      ...(signal ? { signal } : {})
+    });
+    const parsed = schema.safeParse(response);
+    if (parsed.success) return parsed.data;
+    throw new WorkerError({
+      message: `API returned an unexpected response for ${name}`,
+      code: "HTTP_RESPONSE_INVALID",
+      stage: `http.${name}.parse`
     });
   }
 
@@ -292,19 +404,20 @@ export class ApiClient implements TicketApi {
       binding,
       name,
       ticketId: ticket.ticket_id,
-      ...(name === "history" ? { requiredMethod: "GET" as const } : {})
+      ...(name === "history" ? { requiredMethod: "GET" as const }
+        : postOnlyEndpoints.has(name) ? { requiredMethod: "POST" as const } : {})
     });
   }
 
   /** Validates an API-provided action binding before attaching the worker key. */
   private boundEndpoint(options: {
-    binding: string;
+    binding: string | undefined;
     name: EndpointName;
     ticketId: string;
     requiredMethod?: BoundEndpoint["method"];
   }): BoundEndpoint {
     const { binding, name, ticketId, requiredMethod } = options;
-    const match = /^(GET|POST|PUT|PATCH)\s+(.+)$/i.exec(binding.trim());
+    const match = binding && /^(GET|POST|PUT|PATCH)\s+(.+)$/i.exec(binding.trim());
     if (!match?.[1] || !match[2]) {
       throw new WorkerError({
         message: `Invalid ${name} endpoint binding; expected \"METHOD https://...\"`,
@@ -361,7 +474,10 @@ export class ApiClient implements TicketApi {
     const startedAt = Date.now();
     let lastError: unknown;
 
-    const maxAttempts = options.optional ? 1 : this.config.max_request_attempts;
+    const formData = options.body instanceof FormData ? options.body : undefined;
+    // The upload endpoint can save an image before a request times out.
+    const maxAttempts = options.optional || formData ? 1 : this.config.max_request_attempts;
+    const isStatusUpdate = options.operation === "status_update";
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(new Error("Request timed out")), this.config.request_timeout_ms);
@@ -371,6 +487,7 @@ export class ApiClient implements TicketApi {
       const attemptStartedAt = Date.now();
 
       try {
+        options.signal?.throwIfAborted();
         this.logger.debug({
           event: "http.request_started",
           operation: options.operation,
@@ -386,18 +503,18 @@ export class ApiClient implements TicketApi {
             ...IDENTITY_CONTRACT_HEADERS,
             authorization: `Bearer ${this.config.api_key}`,
             accept: "application/json",
-            "content-type": "application/json",
+            ...(formData ? {} : { "content-type": "application/json" }),
             "user-agent": "aiworker/0.1.0",
             "x-aiworker-instance": this.config.instance_id,
             "x-request-id": operationId
           },
-          ...(options.body !== undefined && options.method !== "GET" ? { body: stringifyIdentityJson(options.body) } : {}),
+          ...(options.body !== undefined && options.method !== "GET" ? { body: formData ?? stringifyIdentityJson(options.body) } : {}),
           signal: controller.signal,
-          ...(options.optional ? { redirect: "error" } : {})
+          ...(options.optional || isStatusUpdate || formData ? { redirect: "error" } : {})
         });
         if (options.optional && response.status === 404) {
           await response.body?.cancel().catch(() => undefined);
-          return optionalEndpointNotFound;
+          return optionalEndpointMissing;
         }
 
         const responseText = await response.text();
@@ -407,7 +524,8 @@ export class ApiClient implements TicketApi {
           if (unsupported) return unsupported;
         }
         if (!response.ok) {
-          const retryable = response.status === 408 || response.status === 429 || response.status >= 500;
+          const retryable = !formData && (response.status === 408 || response.status >= 500 ||
+            (response.status === 429 && !isStatusUpdate));
           throw new WorkerError({
             message: `API returned HTTP ${response.status} for ${options.operation}`,
             code: "HTTP_STATUS_ERROR",
@@ -418,7 +536,7 @@ export class ApiClient implements TicketApi {
               operation_id: operationId,
               status: response.status,
               response_bytes: Buffer.byteLength(responseText),
-              retry_after: response.headers.get("retry-after") ?? undefined
+              retry_after: isStatusUpdate || formData ? undefined : response.headers.get("retry-after") ?? undefined
             }
           });
         }
@@ -477,7 +595,12 @@ export class ApiClient implements TicketApi {
 
         if (!willRetry) break;
         this.metrics.increment("http_retries");
-        await this.sleep(this.retryDelay(attempt, lastError));
+        try {
+          await this.sleep(this.retryDelay(attempt, lastError), isStatusUpdate ? options.signal : undefined);
+        } catch (cause) {
+          lastError = this.normalizeRequestError(cause, options, operationId);
+          break;
+        }
       } finally {
         clearTimeout(timeout);
         options.signal?.removeEventListener("abort", abortFromCaller);

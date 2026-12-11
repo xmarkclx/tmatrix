@@ -4,6 +4,7 @@ import { conversationContext } from "./helpers/conversation-context.js";
 import { buildCommentPrompt } from "./helpers/build-comment-prompt.js";
 import { prepareTicketHistory } from "./helpers/ticket-history.js";
 import { serializePromptHistory } from "./helpers/serialize-prompt-history.js";
+import { handoffShaped } from "./helpers/handoff-shaped.js";
 import { workerTitle } from "./helpers/worker-title.js";
 import { boundContext, stripConversationReference, type ConversationLease, type ConversationStore } from "./conversation-store.js";
 import type { WorkerObservation } from "./local-worker-state.js";
@@ -27,8 +28,12 @@ import {
 } from "./errors.js";
 import type { Metrics } from "./metrics.js";
 import { ProgressReporter } from "./progress.js";
+import { StatusUpdateReporter } from "./status-updates.js";
+import { ImageUploader } from "./image-uploads.js";
+import { TaskEditor } from "./task-edits.js";
+import { PermissionRequester } from "./permission-requests.js";
 import { deliverResult } from "./result-delivery.js";
-import { prepareCodexInput } from "./adapters/codex/prepare-input.js";
+import { withImageLinkNote } from "./helpers/image-links.js";
 import { conversationReferenceSchema } from "./types.js";
 import { isProvider, providers, type Provider } from "./runtime-routing.js";
 import type {
@@ -49,10 +54,14 @@ const RESULT_ERROR_ID_LIMIT = 120;
 const DEFAULT_WORKING_DIRECTORY = "/tmp";
 const USER_MESSAGE_FORMAT_INSTRUCTION =
   "Keep user_message concise: explain what changed and why, and link the PR and preview when available. Rely on linked PR/CI evidence instead of repeating verification results, diffs, file inventories, or logs. Mention remaining limitations or failures that affect review. For work without a PR, include only the brief evidence needed to assess the result. Technical details are optional; do not add a mandatory accordion or a no-changes statement for routine read-only or follow-up work. Do not copy context_summary, secrets, or hidden reasoning into the visible message.";
+const CLOSE_TASK_INSTRUCTION =
+  "Set close_task to true only with AI_DONE and an explicit request in the latest human instructions to close or complete the task.";
+const RECHECK_INSTRUCTION =
+  'Never ask the human to reply "continue", to wait, or to come back later. For short waits of about 10 minutes or less, stay in this session and poll every 1 to 2 minutes, sleeping between checks. For longer waits on external work, return AI_RECHECK with recheck_after_minutes set to an integer from 5 to 1440, close_task false, and a short user_message saying what you are waiting for. Set recheck_after_minutes to null for other outcomes. Provider usage limits are not a reason to use AI_RECHECK.';
 const HANDOFF_OUTPUT_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["outcome", "context_summary", "user_message"],
+  required: ["outcome", "context_summary", "user_message", "close_task"],
   properties: {
     outcome: { type: "string", enum: ["AI_DONE", "AI_NEEDS_FEEDBACK"] },
     context_summary: {
@@ -66,17 +75,64 @@ const HANDOFF_OUTPUT_SCHEMA = {
       minLength: 1,
       maxLength: HANDOFF_TEXT_LIMIT,
       description: `Concise human-visible result or question. Do not repeat the continuation context. ${USER_MESSAGE_FORMAT_INSTRUCTION}`
+    },
+    close_task: {
+      type: "boolean",
+      description: "true only when the human's latest instructions explicitly ask you to close, complete or mark the task done, and outcome is AI_DONE; otherwise false."
     }
   }
 } as const;
 
+const RECHECK_HANDOFF_OUTPUT_SCHEMA = {
+  ...HANDOFF_OUTPUT_SCHEMA,
+  required: [...HANDOFF_OUTPUT_SCHEMA.required, "recheck_after_minutes"],
+  properties: {
+    ...HANDOFF_OUTPUT_SCHEMA.properties,
+    outcome: {
+      ...HANDOFF_OUTPUT_SCHEMA.properties.outcome,
+      enum: [...HANDOFF_OUTPUT_SCHEMA.properties.outcome.enum, "AI_RECHECK"]
+    },
+    recheck_after_minutes: {
+      type: ["integer", "null"],
+      description: "Minutes until the next automatic recheck, from 5 to 1440 for AI_RECHECK. Null for other outcomes."
+    }
+  }
+} as const;
+
+function handoffOutputSchema(supportsRecheck: boolean, localFollowUp: boolean) {
+  const schema = supportsRecheck ? RECHECK_HANDOFF_OUTPUT_SCHEMA : HANDOFF_OUTPUT_SCHEMA;
+  if (!localFollowUp) return schema;
+  return {
+    ...schema,
+    required: [...schema.required, "preserve_previous_handoff"],
+    properties: {
+      ...schema.properties,
+      preserve_previous_handoff: { type: "boolean" }
+    }
+  };
+}
+
 const handoffSchema = z.object({
   outcome: z.enum(["AI_DONE", "AI_NEEDS_FEEDBACK"]),
   context_summary: z.string().min(1).max(HANDOFF_TEXT_LIMIT),
-  user_message: z.string().min(1).max(HANDOFF_TEXT_LIMIT)
+  user_message: z.string().min(1).max(HANDOFF_TEXT_LIMIT),
+  close_task: z.boolean().default(false),
+  preserve_previous_handoff: z.boolean().optional()
 }).strict();
 
-type Handoff = z.infer<typeof handoffSchema>;
+const recheckHandoffSchema = z.discriminatedUnion("outcome", [
+  handoffSchema.extend({ recheck_after_minutes: z.null().optional() }),
+  handoffSchema.extend({
+    outcome: z.literal("AI_RECHECK"),
+    recheck_after_minutes: z.number().refine(Number.isInteger, "Expected an integer")
+      .transform(minutes => Math.min(1440, Math.max(5, minutes))),
+    close_task: handoffSchema.shape.close_task.transform(() => false as const)
+  })
+]);
+
+type ParsedHandoff = z.infer<typeof handoffSchema> | z.infer<typeof recheckHandoffSchema>;
+type Handoff = Omit<z.infer<typeof handoffSchema>, "preserve_previous_handoff"> |
+  Omit<Extract<ParsedHandoff, { outcome: "AI_RECHECK" }>, "preserve_previous_handoff">;
 
 export interface RunOutcome {
   status: "completed" | "failed" | "cancelled";
@@ -88,13 +144,13 @@ export class SteeringMailbox {
   private latest?: SteeringEvent;
   private readonly local: { id: string; message: string }[] = [];
   private localClosed = false;
-  private readonly localListeners = new Set<() => void>();
+  private readonly listeners = new Set<() => void>();
 
   enqueueLocal(id: string, message: string): boolean {
     if (this.localClosed || this.local.length >= 16) return false;
     this.local.push({ id, message });
     // Let the supervisor record the queued receipt before delivery can start.
-    queueMicrotask(() => { for (const listener of this.localListeners) listener(); });
+    this.notify();
     return true;
   }
 
@@ -108,9 +164,13 @@ export class SteeringMailbox {
 
   hasLocal(): boolean { return this.local.length > 0; }
 
-  subscribeLocal(listener: () => void): () => void {
-    this.localListeners.add(listener);
-    return () => { this.localListeners.delete(listener); };
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
+
+  private notify(): void {
+    queueMicrotask(() => { for (const listener of this.listeners) listener(); });
   }
 
   closeLocal(): void {
@@ -120,14 +180,18 @@ export class SteeringMailbox {
   enqueue(event: SteeringEvent): boolean {
     if (event.input_revision <= (this.latest?.input_revision ?? -1)) return false;
     this.latest = event;
+    this.notify();
     return true;
   }
 
+  latestAfter(inputRevision: number): SteeringEvent | undefined {
+    return this.latest && this.latest.input_revision > inputRevision ? this.latest : undefined;
+  }
+
   takeLatestAfter(inputRevision: number): SteeringEvent | undefined {
-    const latest = this.latest;
-    if (!latest) return undefined;
+    const latest = this.latestAfter(inputRevision);
     delete this.latest;
-    return latest.input_revision > inputRevision ? latest : undefined;
+    return latest;
   }
 
   get latestRevision(): number | undefined {
@@ -156,11 +220,18 @@ export interface RuntimeSelectionContext {
 /** Selects the runtime for the ticket's exact model. */
 type SelectRuntime = (signal: AbortSignal | undefined, workingDirectory: string, model: string,
   context: RuntimeSelectionContext) => Promise<RuntimeSelection | undefined>;
+type TurnProvider = "codex" | "gemini" | "other";
 
 interface TurnOutcome {
   finalResponse: string;
   threadId?: string;
   usage?: UsageSummary;
+}
+
+interface TurnSteering {
+  mailbox: SteeringMailbox;
+  nextRemote(attemptedRevision: number): SteeringEvent | undefined;
+  applyRemote(event: SteeringEvent): void;
 }
 
 export class TicketRunner {
@@ -171,7 +242,6 @@ export class TicketRunner {
   private readonly logger: Logger;
   private readonly metrics: Metrics;
   private readonly fallbackWorkingDirectory: string;
-  private readonly fetch: typeof globalThis.fetch;
   private readonly conversationStore: ConversationStore | undefined;
 
   constructor(options: {
@@ -184,7 +254,6 @@ export class TicketRunner {
     logger: Logger;
     metrics: Metrics;
     workingDirectory?: string;
-    fetch?: typeof globalThis.fetch;
     conversationStore?: ConversationStore;
   }) {
     const factory = options.runtimeFactory ?? options.codexFactory;
@@ -197,7 +266,6 @@ export class TicketRunner {
     this.logger = options.logger.child({ component: "ticket_runner" });
     this.metrics = options.metrics;
     this.fallbackWorkingDirectory = options.workingDirectory ?? DEFAULT_WORKING_DIRECTORY;
-    this.fetch = options.fetch ?? globalThis.fetch;
     this.conversationStore = options.conversationStore;
   }
 
@@ -209,6 +277,7 @@ export class TicketRunner {
     signal?: AbortSignal;
   }): Promise<RunOutcome> {
     const profile = executionProfile(ticket);
+    const supportsRecheck = ticket.supports_recheck === true;
     const startedAtMs = Date.now();
     const startedAt = new Date(startedAtMs).toISOString();
     const steering = options.steering ?? new SteeringMailbox();
@@ -227,14 +296,46 @@ export class TicketRunner {
       ticket, alert: this.alertSecurityWarning, logger: log,
       ...(options.signal ? { signal: options.signal } : {})
     }) : undefined;
-    const reporter = new ProgressReporter({
+    const reporterOptions = {
       api: this.api,
       ticket,
       logger: log,
       metrics: this.metrics,
       inputRevision: processedInputRevision,
       ...(options.signal ? { signal: options.signal } : {})
-    });
+    };
+    const reporter = new ProgressReporter(reporterOptions);
+    const statusUpdates = ticket.endpoints.status_update === undefined ? undefined : new StatusUpdateReporter(reporterOptions);
+    const imageUploads = ticket.endpoints.image_upload !== undefined && typeof this.api.uploadImage === "function"
+      ? new ImageUploader({ api: this.api, ticket, logger: log, ...(options.signal ? { signal: options.signal } : {}) })
+      : undefined;
+    const taskEdits = ticket.endpoints.task_action !== undefined && typeof this.api.applyTaskAction === "function"
+      ? new TaskEditor(reporterOptions)
+      : undefined;
+    const permissions = ticket.endpoints.permission_request !== undefined && ticket.endpoints.permission_status !== undefined &&
+      typeof this.api.requestPermission === "function" && typeof this.api.permissionStatus === "function"
+      ? new PermissionRequester(reporterOptions)
+      : undefined;
+    const taskToolPrompt = [
+      ...(taskEdits ? TASK_EDIT_PROMPT : []),
+      ...(permissions ? PERMISSION_PROMPT : [])
+    ];
+    const flushReports = () => Promise.all([statusUpdates?.close(), reporter.flush()]);
+    const turnSteering: TurnSteering = {
+      mailbox: steering,
+      nextRemote: (attemptedRevision) => steering.latestAfter(Math.max(processedInputRevision, attemptedRevision)),
+      applyRemote: (event) => {
+        processedInputRevision = event.input_revision;
+        reporter.setInputRevision(processedInputRevision);
+        statusUpdates?.setInputRevision(processedInputRevision);
+        taskEdits?.setInputRevision(processedInputRevision);
+        permissions?.setInputRevision(processedInputRevision);
+        reporter.enqueue("steering.applied", {
+          input_revision: processedInputRevision,
+          ...(event.trigger_comment_id !== undefined ? { trigger_comment_id: event.trigger_comment_id } : {})
+        });
+      }
+    };
 
     let threadId: string | undefined;
     let usage: UsageSummary | undefined;
@@ -246,12 +347,14 @@ export class TicketRunner {
     let releaseConversation: ConversationLease | undefined;
     let conversationStore = this.conversationStore;
     let lastCompletedRoute: { store: ConversationStore | undefined; threadId: string | undefined } | undefined;
-    let pendingLocalMessage: string | undefined;
+    let pendingLocal: ReturnType<SteeringMailbox["takeLocal"]>;
 
     const completedResult = (response: Handoff, contextNote?: string): TicketResult => ({
       status: "completed",
       input_revision: processedInputRevision,
-      outcome: response.outcome,
+      ...(response.outcome === "AI_RECHECK"
+        ? { outcome: response.outcome, close_task: response.close_task, recheck_after_minutes: response.recheck_after_minutes }
+        : { outcome: response.outcome, ...(response.outcome === "AI_DONE" && response.close_task ? { close_task: true } : {}) }),
       context_summary: conversationStore && threadId
         ? conversationStore.attachContext(ticket, threadId, response.context_summary, contextNote)
         : boundContext(response.context_summary, contextNote),
@@ -294,7 +397,7 @@ export class TicketRunner {
         const recoveredReference = options.recovered ? savedConversation(ticket, history) : undefined;
         const recoveredRuntime = recoveredAttempt?.runtime ?? recoveredReference?.runtime;
         let activeSelection: RuntimeSelection | undefined;
-        let activeThread: { thread: ThreadLike; observe: (event: WorkerObservation) => Promise<void> } | undefined;
+        let activeThread: { thread: ThreadLike; provider: TurnProvider; observe: (event: WorkerObservation) => Promise<void> } | undefined;
         let turnInput = "";
         let missingConversationText: string | undefined;
         let localSteeringId: string | undefined;
@@ -311,8 +414,12 @@ export class TicketRunner {
           const switching = !!activeThread && selected !== undefined &&
             (activeSelection ? selected.id !== activeSelection.id || selected.account !== activeSelection.account
               : selected.conversationStore !== conversationStore);
+          const selectedId = selected?.id;
+          const isGemini = (selectedId ?? activeThread?.provider) === "gemini";
           const model = selected?.model?.(profile.model) ?? profile.model;
-          let runtimeInput = turnInput;
+          let runtimeInput = pendingLocal === undefined
+            ? turnInput
+            : localFollowUpPrompt(pendingLocal.message, !!statusUpdates, supportsRecheck, !!imageUploads, taskToolPrompt);
           if (!activeThread || switching) {
             if (switching) {
               await closeRuntime();
@@ -348,7 +455,8 @@ export class TicketRunner {
             options.signal?.throwIfAborted();
             if (selected?.rebuild) {
               options.observe?.({ kind: "conversation.unlinked", text: "Starting a fresh conversation on another account from the task history and saved handoff." });
-            } else if (conversationStore && !switching && !resumeId && hasReplyAncestry(ticket, history)) {
+            } else if (conversationStore && !switching && !resumeId && hasReplyAncestry(ticket, history) &&
+                !(savedRuntime && selected && savedRuntime !== selected.id && isProvider(savedRuntime) && isProvider(selected.id))) {
               options.observe?.({ kind: "conversation.unlinked", text: "Earlier conversation has no saved link on this engine. Starting a fresh conversation from the task history and saved handoff." });
             }
             const runtimeProfile = model === profile.model ? profile : Object.freeze({ ...profile, model });
@@ -360,22 +468,36 @@ export class TicketRunner {
             const ticketHistory = runtime.prepareTicketHistory ? prepareTicketHistory(ticket, history) : undefined;
             const deferred = ticketHistory && await runtime.prepareTicketHistory?.(ticketHistory.read)
               ? ticketHistory.deferred : undefined;
-            const fullPrompt = buildPrompt(ticket, deferred?.history ?? history, deferred?.instructions);
-            const commentPrompt = resumeId && runtime.resumeThread ? buildCommentPrompt(ticket, history) : undefined;
-            const changes = commentPrompt !== undefined && resumeId
-              ? await conversationStore?.contextChanges(ticket, resumeId, context) ?? {}
+            const toolPrompt = [
+              ...(statusUpdates ? STATUS_UPDATE_PROMPT : []),
+              ...(imageUploads ? IMAGE_UPLOAD_PROMPT : []),
+              ...taskToolPrompt
+            ];
+            const fullPrompt = buildPrompt(ticket, deferred?.history ?? history, toolPrompt, deferred?.instructions);
+            const requestedResumeId = runtime.resumeThread ? resumeId : undefined;
+            const resumedRecheck = requestedResumeId && supportsRecheck ? ticket.recheck : undefined;
+            const commentPrompt = requestedResumeId && !resumedRecheck ? buildCommentPrompt(ticket, history) : undefined;
+            const changes = requestedResumeId && (resumedRecheck || commentPrompt !== undefined)
+              ? await conversationStore?.contextChanges(ticket, requestedResumeId, context) ?? {}
               : {};
             const updates = Object.keys(changes).length ? `# Updated task context\n${JSON.stringify(changes, null, 2)}\n\n` : "";
-            runtimeInput = switching && handoff ? continueOnNewRuntime(fullPrompt, handoff, turnInput)
-              : previousAttempt ? recoverInterruptedRuntime(fullPrompt)
-                : commentPrompt === undefined ? fullPrompt : resumedCommentPrompt(updates, commentPrompt);
-            // Tell the runtime, and through its reply the person, why the task moved providers.
+            const recheckPrompt = resumedRecheck ? scheduledRecheckPrompt(resumedRecheck, updates, toolPrompt) : undefined;
             const previousRuntime = switching ? activeSelection?.id : savedRuntime;
-            if (selected && previousRuntime && previousRuntime !== selected.id && isProvider(previousRuntime) && isProvider(selected.id)) {
-              runtimeInput = `${providerChangeNote(previousRuntime, selected.id, selected.label)}\n\n${runtimeInput}`;
-              options.observe?.({ kind: "runtime.switched", text: providerChangeSummary(previousRuntime, selected.id) });
+            const providerChanged = selectedId !== undefined && previousRuntime !== undefined && previousRuntime !== selectedId &&
+              isProvider(previousRuntime) && isProvider(selectedId);
+            runtimeInput = switching && handoff ? continueOnNewRuntime(fullPrompt, handoff, runtimeInput)
+              : previousAttempt ? recoverInterruptedRuntime(recheckPrompt ? `${fullPrompt}\n\n${recheckPrompt}` : fullPrompt)
+                : recheckPrompt ?? (commentPrompt === undefined
+                  ? fullPrompt : resumedCommentPrompt(updates, commentPrompt, !!statusUpdates, supportsRecheck, !!imageUploads, taskToolPrompt));
+            // Tell the runtime, and through its reply the person, why the task moved providers.
+            if (providerChanged) {
+              runtimeInput = `${providerChangeNote(previousRuntime, selectedId, selected?.label)}\n\n${runtimeInput}`;
+              options.observe?.({
+                kind: "runtime.switched",
+                text: `${providerChangeSummary(previousRuntime, selectedId)} Starting a fresh ${providers[selectedId].label} conversation from the task history and saved handoff.`
+              });
             }
-            missingConversationText = previousAttempt || commentPrompt === undefined ? undefined : fullPrompt;
+            missingConversationText = !previousAttempt && (resumedRecheck || commentPrompt !== undefined) ? fullPrompt : undefined;
 
             log.info({
               event: resumeId ? "codex.thread_resuming" : "codex.thread_starting",
@@ -389,18 +511,23 @@ export class TicketRunner {
 
             const threadOptions = runtimeThreadOptions(runtimeProfile, workingDirectory, workerTitle(ticket));
             if (warning) threadOptions.reportSecurityWarning = warning.report;
+            if (statusUpdates) threadOptions.postStatusUpdate = (text, replyTo) => statusUpdates.post(text, "tool", replyTo);
+            if (imageUploads) threadOptions.uploadImage = (path) => imageUploads.upload(path);
+            if (taskEdits) threadOptions.editTask = (action) => taskEdits.edit(action);
+            if (permissions) threadOptions.requestPermission = (request) => permissions.request(request);
             if (!switching && !previousAttempt && releaseConversation?.recovered) threadOptions.rebuildOnResumeRejection = true;
             if (previousAttempt && !runtime.resumeThread) throw unverifiedRuntimeRecovery();
-            if (resumeId && !runtime.resumeThread) {
+            if (resumeId && !runtime.resumeThread && !providerChanged) {
               options.observe?.({ kind: "conversation.unlinked", text: "This runtime cannot resume conversations. Starting a fresh conversation from the task history and saved handoff." });
             }
-            const requestedResumeId = runtime.resumeThread ? resumeId : undefined;
             const thread = resumeId && runtime.resumeThread
               ? runtime.resumeThread(resumeId, threadOptions)
               : runtime.startThread(threadOptions);
             const sessionStore = conversationStore;
+            const isCodex = (selected?.id ?? sessionStore?.runtime ?? "codex") === "codex";
+            const provider = isGemini ? "gemini" : isCodex ? "codex" : "other";
             let rebuiltCodexThread: string | undefined;
-            activeThread = { thread, observe: async event => {
+            activeThread = { thread, provider, observe: async event => {
               if (event.thread_id) {
                 if (priorConversation && priorConversation.thread_id !== event.thread_id) throw unverifiedRuntimeRecovery();
                 const openedThread = event.thread_id;
@@ -436,58 +563,53 @@ export class TicketRunner {
             options.observe?.({ kind: "prompt.prepared", text: runtimeInput, input_revision: processedInputRevision });
           }
           reporter.setInputRevision(processedInputRevision);
+          const turnInputRevision = processedInputRevision;
           const turn = await this.runPreparedTurn(
               activeThread.thread,
               runtimeInput,
               ticket,
               log,
               reporter,
+              activeThread.provider,
               options.signal,
               activeThread.observe,
-              localSteeringId,
+              pendingLocal?.id,
               missingConversationText,
-              steering,
-              warning
+              turnSteering,
+              warning,
+              statusUpdates
             );
           missingConversationText = undefined;
           threadId = turn.threadId ?? threadId;
           usage = mergeUsage(usage, turn.usage);
-          handoff = parseHandoff(turn.finalResponse);
+          const { preserve_previous_handoff: preservePreviousHandoff, ...response } = parseHandoff(turn.finalResponse, supportsRecheck);
+          if (!(pendingLocal && handoff && preservePreviousHandoff === true && processedInputRevision === turnInputRevision)) {
+            handoff = response;
+          }
           lastCompletedRoute = { store: conversationStore, threadId };
-          pendingLocalMessage = undefined;
           if (threadId) await conversationStore?.rememberContext(ticket, threadId, context);
 
-          if (localSteeringId) options.observe?.({ kind: "steering.response_observed", text: "A response was observed after the local message", steering_id: localSteeringId });
-          localSteeringId = undefined;
+          if (pendingLocal) options.observe?.({ kind: "steering.response_observed", text: "A response was observed after the local message", steering_id: pendingLocal.id });
+          pendingLocal = undefined;
           const nextSteering = steering.takeLatestAfter(processedInputRevision);
           if (!nextSteering) {
-            const local = steering.takeLocal();
-            if (!local) {
+            pendingLocal = steering.takeLocal();
+            if (!pendingLocal) {
               // Close synchronously before final delivery so no accepted message
               // can disappear in the gap between the last turn and teardown.
               steering.closeLocal();
               break;
             }
-            localSteeringId = local.id;
-            pendingLocalMessage = local.message;
-            turnInput = localSteeringPrompt(local.message);
             continue;
           }
 
-          processedInputRevision = nextSteering.input_revision;
-          reporter.setInputRevision(processedInputRevision);
-          reporter.enqueue("steering.applied", {
-            input_revision: processedInputRevision,
-            ...(nextSteering.trigger_comment_id !== undefined
-              ? { trigger_comment_id: nextSteering.trigger_comment_id }
-              : {})
-          });
+          turnSteering.applyRemote(nextSteering);
           log.info({
             event: "worker.steering_applied",
             input_revision: processedInputRevision
           }, "Queued steering input will continue in the current runtime conversation");
           options.observe?.({ kind: "revision.delivering", text: "Task update queued for the next runtime turn", input_revision: processedInputRevision });
-          turnInput = buildSteeringPrompt(nextSteering);
+          turnInput = buildSteeringPrompt(nextSteering, supportsRecheck);
         }
 
         if (!handoff) {
@@ -498,10 +620,10 @@ export class TicketRunner {
           });
         }
 
-        await reporter.flush();
+        await flushReports();
         result = completedResult(handoff);
       } catch (cause) {
-        await reporter.flush();
+        await flushReports();
         cancelled = cancellationReason(options.signal);
         if (cancelled) {
           log.info({
@@ -515,9 +637,10 @@ export class TicketRunner {
           conversationStore = lastCompletedRoute.store;
           threadId = lastCompletedRoute.threadId;
           const note = `TMatrix saved the completed work. The queued follow-up did not start. ${cause.message}`;
-          const pending = pendingLocalMessage === undefined ? "" : `\nQueued local message: ${pendingLocalMessage}`;
+          const pending = pendingLocal === undefined ? "" : `\nQueued local message: ${pendingLocal.message}`;
           result = completedResult({
             outcome: "AI_NEEDS_FEEDBACK",
+            close_task: false,
             context_summary: handoff.context_summary,
             user_message: boundContext(handoff.user_message, note)
           }, `Input revision ${processedInputRevision} is pending. ${cause.message}${pending}`);
@@ -662,6 +785,10 @@ export class TicketRunner {
 
       return { status: result.status, ...(threadId ? { threadId } : {}) };
     } finally {
+      imageUploads?.close();
+      taskEdits?.close();
+      permissions?.close();
+      await statusUpdates?.close();
       // Keep the local lease if teardown is unverified: another ticket must
       // not append turns while the prior runtime may still be executing.
       if (runtimeCloseFailure === undefined) await releaseConversation?.();
@@ -675,53 +802,37 @@ export class TicketRunner {
     ticket: Ticket,
     log: Logger,
     reporter: ProgressReporter,
+    provider: TurnProvider,
     signal?: AbortSignal,
     observe?: (event: WorkerObservation) => void | Promise<void>,
     localSteeringId?: string,
     missingConversationText?: string,
-    steering?: SteeringMailbox,
-    warning?: ReturnType<typeof createSecurityWarningReporter>
+    steering?: TurnSteering,
+    warning?: ReturnType<typeof createSecurityWarningReporter>,
+    statusUpdates?: StatusUpdateReporter
   ): Promise<TurnOutcome> {
-    const endpoint = ticket.endpoints.history.replace(/^GET\s+/i, "");
-    const prepared = await prepareCodexInput(text, {
-      origin: new URL(endpoint).origin,
-      fetch: this.fetch,
-      ...(signal ? { signal } : {})
-    });
-    log.info({
-      event: "codex.images_prepared",
-      attached_images: prepared.attachedImages,
-      skipped_images: prepared.skippedImages
-    }, "Prepared Markdown image inputs for the runtime");
-
-    let fallback: Awaited<ReturnType<typeof prepareCodexInput>> | undefined;
+    const origin = new URL(ticket.endpoints.history.replace(/^GET\s+/i, "")).origin;
     const missingConversationInput = missingConversationText === undefined ? undefined : async () => {
-      fallback = await prepareCodexInput(missingConversationText, {
-        origin: new URL(endpoint).origin, fetch: this.fetch, ...(signal ? { signal } : {})
-      });
       await observe?.({ kind: "prompt.prepared", text: missingConversationText, input_revision: ticket.input_revision ?? 0 });
       warning?.submitInput(missingConversationText);
-      return fallback.input;
+      return withImageLinkNote(missingConversationText, origin);
     };
-    try {
-      warning?.submitInput(text);
-      return await this.runTurn(
-        thread,
-        prepared.input,
-        log,
-        reporter,
-        signal,
-        observe,
-        localSteeringId,
-        missingConversationInput,
-        steering,
-        ticket,
-        warning
-      );
-    } finally {
-      await prepared.cleanup();
-      await fallback?.cleanup();
-    }
+    warning?.submitInput(text);
+    return this.runTurn(
+      thread,
+      withImageLinkNote(text, origin),
+      log,
+      reporter,
+      provider,
+      signal,
+      observe,
+      localSteeringId,
+      missingConversationInput,
+      steering,
+      ticket,
+      warning,
+      statusUpdates
+    );
   }
 
   /** Runs one structured runtime turn and relays its safe progress events. */
@@ -730,52 +841,63 @@ export class TicketRunner {
     input: Input,
     log: Logger,
     reporter: ProgressReporter,
+    provider: TurnProvider,
     signal?: AbortSignal,
     observe?: (event: WorkerObservation) => void | Promise<void>,
     localSteeringId?: string,
     missingConversationInput?: () => Promise<Input>,
-    steering?: SteeringMailbox,
+    steering?: TurnSteering,
     ticket?: Ticket,
-    warning?: ReturnType<typeof createSecurityWarningReporter>
+    warning?: ReturnType<typeof createSecurityWarningReporter>,
+    statusUpdates?: StatusUpdateReporter
   ): Promise<TurnOutcome> {
+    const supportsRecheck = ticket?.supports_recheck === true;
     let finalResponse: string | undefined;
     let threadId: string | undefined;
     let usage: UsageSummary | undefined;
     let turnCompleted = false;
-    const live = thread.steer && steering && ticket ? new LiveSteering({
-      mailbox: steering,
-      observe: async (event) => { await observe?.(event); },
-      deliver: async (message) => {
-        const text = localSteeringPrompt(message);
-        const preparationOptions = {
-          origin: new URL(ticket.endpoints.history.replace(/^GET\s+/i, "")).origin,
-          fetch: this.fetch, ...(signal ? { signal } : {})
-        };
-        let prepared: Awaited<ReturnType<typeof prepareCodexInput>>;
-        try {
-          prepared = await prepareCodexInput(text, preparationOptions);
-        } catch (cause) {
-          throw new NotSentError("Local message was not sent", { cause });
-        }
+    let acceptedRemote: { event: SteeringEvent; sawWork: boolean } | undefined;
+    const steer = thread.steer?.bind(thread);
+    let live: LiveSteering | undefined;
+    if (steer && steering && ticket) {
+      const deliver = async (text: string, remote?: SteeringEvent) => {
+        const origin = new URL(ticket.endpoints.history.replace(/^GET\s+/i, "")).origin;
+        if (remote && steering.mailbox.latestRevision !== remote.input_revision) return;
         const restoreInput = warning?.submitInput(text);
+        let accepted: boolean;
         try {
-          const accepted = await thread.steer!(prepared.input, signal ? { signal } : {});
-          if (!accepted) restoreInput?.();
-          return accepted;
+          accepted = await steer(withImageLinkNote(text, origin), signal ? { signal } : {});
         } catch (cause) {
           if (cause instanceof NotSentError) restoreInput?.();
           throw cause;
-        } finally { await prepared.cleanup(); }
-      }
-    }) : undefined;
+        }
+        if (!accepted) restoreInput?.();
+        if (accepted && remote) {
+          acceptedRemote = { event: remote, sawWork: false };
+        }
+        return accepted;
+      };
+      live = new LiveSteering({
+        mailbox: steering.mailbox,
+        observe: async (event) => { await observe?.(event); },
+        deliver: async (message) => (await deliver(localSteeringPrompt(message, !!statusUpdates, supportsRecheck))) === true,
+        remote: {
+          next: steering.nextRemote,
+          deliver: (event) => deliver(liveRemoteSteeringPrompt(event, !!statusUpdates, supportsRecheck), event)
+        }
+      });
+    }
     try {
       const streamed = await thread.runStreamed(input, {
-        outputSchema: HANDOFF_OUTPUT_SCHEMA,
+        outputSchema: handoffOutputSchema(supportsRecheck, localSteeringId !== undefined),
         ...(missingConversationInput ? { missingConversationInput } : {}),
         ...(signal ? { signal } : {})
       });
 
       for await (const event of streamed.events) {
+        if (acceptedRemote && (event.type === "item.started" || event.type === "item.completed")) {
+          acceptedRemote.sawWork = true;
+        }
         log.debug({
           event: "codex.event_received",
           stage: "codex.stream",
@@ -783,7 +905,7 @@ export class TicketRunner {
           ...("item" in event ? { item_type: event.item.type, item_id: event.item.id } : {})
         }, "Runtime stream event received");
 
-        await observe?.(observeRuntimeEvent(event));
+        await observe?.(observeRuntimeEvent(event, supportsRecheck));
         if (event.type === "turn.started") live?.start();
         if (event.type === "turn.completed" || event.type === "turn.failed" || event.type === "error") live?.end();
         if (event.type === "item.completed" && event.item.type === "agent_message") await live?.responseObserved();
@@ -798,7 +920,12 @@ export class TicketRunner {
         } else if (event.type === "item.completed") {
           const summary = summarizeCompletedItem(event.item);
           reporter.enqueue(`item.${event.item.type}.completed`, summary);
-          if (event.item.type === "agent_message") finalResponse = event.item.text;
+          if (event.item.type === "agent_message") {
+            finalResponse = event.item.text;
+            if (provider === "codex") postCommentary(finalResponse, statusUpdates);
+          }
+        } else if (event.type === "local.activity" && (event.kind === "claude.assistant" || event.kind === "gemini.assistant")) {
+          postCommentary(event.text, statusUpdates);
         } else if (event.type === "turn.completed") {
           usage = usageSummary(event.usage);
           turnCompleted = true;
@@ -834,6 +961,11 @@ export class TicketRunner {
         code: "CODEX_OUTPUT_MISSING",
         stage: "codex.output"
       });
+    }
+
+    if (steering && acceptedRemote?.sawWork) {
+      steering.applyRemote(acceptedRemote.event);
+      await observe?.({ kind: "revision.delivering", text: "Runtime accepted the task update in the active turn", input_revision: acceptedRemote.event.input_revision });
     }
 
     return {
@@ -908,10 +1040,39 @@ function runtimeThreadOptions(
 }
 
 
-function buildPrompt(ticket: Ticket, history: unknown, instructions = ticket.instructions): string {
+function postCommentary(text: string, statusUpdates: StatusUpdateReporter | undefined): void {
+  if (statusUpdates && text.trim() && !handoffShaped(text)) void statusUpdates.post(text, "commentary");
+}
+
+const STATUS_UPDATE_PROMPT = [
+  "## Status updates",
+  'While you work you can call `post_status_update` to post a short, silent note to the task thread. It sends no notifications and does not change the task status. Use it for meaningful milestones, long-running progress (for example "Download 96% done") or to answer a local TMatrix message mid-work. When a person\'s comment arrives while you work (shown as "Human instruction #ID") and asks something you can answer now, answer it with `post_status_update` and set `reply_to_comment_id` to that ID, then keep working; the answer is threaded under their comment. Keep each to one or two sentences and do not narrate routine steps; updates are rate limited. Your final structured handoff is still the one summary reply: make it complete on its own and never leave questions or required actions only in a status update.',
+  "Your working commentary also appears in the task thread. Keep it brief and user-friendly.",
+  ""
+];
+
+const IMAGE_UPLOAD_PROMPT = [
+  "## Image uploads",
+  'Call `upload_image` with an absolute path to upload a local or generated PNG, JPEG, GIF, or WebP image up to 10 MB to this ticket source. Embed the returned `url` in your reply as `![Useful alt text](url)`. Never read local TMatrix credentials or call the upload endpoint directly.',
+  ""
+];
+
+const TASK_EDIT_PROMPT = [
+  "## Editing other tasks",
+  "Call `edit_task` to change or create another task in this workspace: append to or replace a description, add a comment, set title/status/priority/tags/AI Personality, queue an AI run with an instruction, or create a task. Target a task by its canonical ID or display label (for example RENEW-39). Every edit is logged, shown to the person, and reversible. A comment is a silent note for the person; put instructions for a task's future AI runs in its description. The first 20 edits in a run need no permission. Deleting and moving tasks is not available. Never read local TMatrix credentials or call the Tzu Do API directly. List every task you edited or created in your final handoff.",
+  ""
+];
+
+const PERMISSION_PROMPT = [
+  "## Asking permission",
+  "Starting, queueing or stopping AI runs on other tasks (`queue_ai`, `cancel_ai`) and more than 20 edits in a run need the person's permission. Call `request_permission` ONCE for the whole batch, with `edits` set to how many edits you need beyond the 20 free ones (creating a task counts as an edit), `ai_runs` set to how many runs you will start or stop, and a short `message` saying what you will do and why. Do not ask per task. A call waits up to 45 seconds. While it returns `pending`, call it again with the same arguments to keep waiting on the same request, up to 10 minutes in total; the person is asked only once. If it returns `timeout` or `rejected`, finish the rest of the work without those actions and ask in your final handoff.",
+  ""
+];
+
+function buildPrompt(ticket: Ticket, history: unknown, toolPrompt: readonly string[], instructions = ticket.instructions): string {
   const serializedHistory = serializePromptHistory(ticket.instructions, history);
   const ticketContext = Object.fromEntries(
-    Object.entries(ticket).filter(([key]) => !["ticket_id", "worker_id", "instructions", "endpoints"].includes(key))
+    Object.entries(ticket).filter(([key]) => !["ticket_id", "worker_id", "instructions", "endpoints", "supports_recheck"].includes(key))
   );
   const contextSection = Object.keys(ticketContext).length === 0
     ? []
@@ -930,7 +1091,10 @@ function buildPrompt(ticket: Ticket, history: unknown, instructions = ticket.ins
     "## Durable ticket history",
     serializedHistory,
     "",
+    ...toolPrompt,
     "Return the required structured handoff. Use outcome AI_DONE when the work is ready for user review, or AI_NEEDS_FEEDBACK when a specific human answer is required. Any inherited_context in durable history is branch-specific prior-session evidence; the current ticket and latest human revision override it, and important claims should be verified against the workspace. context_summary is private rolling operational memory attached to the same comment as user_message: record completed work, artifacts, decisions, verification, blockers, and next steps for a fresh worker; keep it as short as useful and normally under 8000 characters, and never include secrets or hidden chain-of-thought. Keep user_message concise and human-facing, and do not duplicate the context summary in it.",
+    CLOSE_TASK_INSTRUCTION,
+    ...(ticket.supports_recheck === true ? [RECHECK_INSTRUCTION] : []),
     USER_MESSAGE_FORMAT_INSTRUCTION
   ].join("\n");
 }
@@ -970,14 +1134,36 @@ export function providerChangeNote(from: Provider, to: Provider, label: string |
 }
 
 /** Frames a new comment on a resumed conversation so the runtime treats earlier turns as this task's context. */
-export function resumedCommentPrompt(updates: string, comment: string): string {
+export function resumedCommentPrompt(
+  updates: string, comment: string, statusUpdates = false, supportsRecheck = false, imageUploads = false,
+  taskToolPrompt: readonly string[] = []
+): string {
   return [
     "# New human comment on this task",
     "This continues the same conversation for this task. The earlier turns in this conversation (the ticket, its durable history and AI comments, and your previous handoffs) are this task's context: use them, and do not treat this as a new or unrelated request.",
     "",
     updates + comment,
     "",
+    ...(statusUpdates ? STATUS_UPDATE_PROMPT : []),
+    ...(imageUploads ? IMAGE_UPLOAD_PROMPT : []),
+    ...taskToolPrompt,
     "Return the required structured handoff for this comment.",
+    CLOSE_TASK_INSTRUCTION,
+    ...(supportsRecheck ? [RECHECK_INSTRUCTION] : []),
+    "",
+    USER_MESSAGE_FORMAT_INSTRUCTION
+  ].join("\n");
+}
+
+function scheduledRecheckPrompt(recheck: NonNullable<Ticket["recheck"]>, updates: string, toolPrompt: readonly string[]): string {
+  return [
+    `# Scheduled recheck (attempt ${recheck.attempt} of ${recheck.max_attempts})`,
+    "This is the automatic recheck you scheduled earlier in this conversation. No new human input arrived. Check what you were waiting for, continue the work, then return the required structured handoff.",
+    "",
+    ...(updates ? [updates.trimEnd(), ""] : []),
+    ...toolPrompt,
+    CLOSE_TASK_INSTRUCTION,
+    RECHECK_INSTRUCTION,
     "",
     USER_MESSAGE_FORMAT_INSTRUCTION
   ].join("\n");
@@ -994,15 +1180,17 @@ function continueOnNewRuntime(fullPrompt: string, handoff: Handoff, nextInput: s
 }
 
 /** Converts a human edit into a follow-up turn without exposing it to logs. */
-function buildSteeringPrompt(event: SteeringEvent): string {
+function buildSteeringPrompt(event: SteeringEvent, supportsRecheck: boolean): string {
   return [
     `# Updated human input (revision ${event.input_revision})`,
     "",
     "This edit supersedes the earlier human input for this work item. Apply it before finalizing, preserve completed work that remains valid, and do not repeat completed side effects.",
+    "Your previous structured handoff was not posted to Tzu Do because this newer revision arrived first.",
     "",
     event.content,
     "",
-    "Return a fresh structured handoff for this latest revision.",
+    "Return a fresh structured handoff for this latest revision. Carry forward all still-valid completed work, PR and commit links, screenshots, and questions from the earlier task handoff into one complete final user_message.",
+    ...(supportsRecheck ? [RECHECK_INSTRUCTION] : []),
     "",
     USER_MESSAGE_FORMAT_INSTRUCTION
   ].join("\n");
@@ -1023,7 +1211,7 @@ async function resolveWorkingDirectory(
 }
 
 /** Validates the runtime's schema-constrained JSON without including its content in errors. */
-function parseHandoff(value: string): Handoff {
+function parseHandoff(value: string, supportsRecheck: boolean): ParsedHandoff {
   let parsed: unknown;
   try {
     parsed = JSON.parse(value);
@@ -1036,7 +1224,7 @@ function parseHandoff(value: string): Handoff {
     });
   }
 
-  const result = handoffSchema.safeParse(parsed);
+  const result = (supportsRecheck ? recheckHandoffSchema : handoffSchema).safeParse(parsed);
   if (!result.success) {
     throw new WorkerError({
       message: "Runtime handoff did not match the required output schema",
@@ -1139,7 +1327,7 @@ function normalizeRunFailure(cause: unknown, signal?: AbortSignal): WorkerError 
 }
 
 /** Local console text is separate from the metadata-only task progress path. */
-function observeRuntimeEvent(event: WorkerThreadEvent): WorkerObservation {
+function observeRuntimeEvent(event: WorkerThreadEvent, supportsRecheck: boolean): WorkerObservation {
   if (event.type === "local.activity") return { kind: event.kind, text: event.text };
   if (event.type === "local.terminal") {
     return { kind: "terminal.attached", text: "Claude Code is running in a terminal. Press v to view it or a to attach.",
@@ -1153,8 +1341,8 @@ function observeRuntimeEvent(event: WorkerThreadEvent): WorkerObservation {
       case "command_execution": return { kind, text: `$ ${item.command}\n${item.aggregated_output}` };
       case "agent_message": {
         // The final JSON contains the private handoff. Show its public response
-        // when available; ordinary commentary remains local console activity.
-        try { return { kind, text: parseHandoff(item.text).user_message }; } catch { return { kind, text: item.text }; }
+        // when available.
+        try { return { kind, text: parseHandoff(item.text, supportsRecheck).user_message }; } catch { return { kind, text: item.text }; }
       }
       case "file_change": return { kind, text: item.changes.map((change) => `${change.kind}: ${change.path}`).join("\n") };
       case "mcp_tool_call": return { kind, text: `${item.server} / ${item.tool} (${item.status})` };
@@ -1167,6 +1355,33 @@ function observeRuntimeEvent(event: WorkerThreadEvent): WorkerObservation {
   return { kind: event.type, text: event.type.replaceAll(".", " ") };
 }
 
-function localSteeringPrompt(message: string): string {
-  return `The user sent this local TMatrix message. Continue the same conversation and preserve the current task revision. Return the required structured handoff.\n\n${message}`;
+function localSteeringPrompt(message: string, statusUpdates: boolean, supportsRecheck: boolean): string {
+  const statusHint = statusUpdates ? " You can use `post_status_update` to send a short answer mid-work." : "";
+  const recheckHint = supportsRecheck ? ` ${RECHECK_INSTRUCTION}` : "";
+  return `The user sent this local TMatrix message. Continue the same conversation and preserve the current task revision.${statusHint} A local check-in must never replace the complete final task handoff. Return the required structured handoff.${recheckHint}\n\n${message}`;
+}
+
+function localFollowUpPrompt(
+  message: string, statusUpdates: boolean, supportsRecheck: boolean, imageUploads: boolean, taskToolPrompt: readonly string[]
+): string {
+  const toolPrompt = [...(imageUploads ? IMAGE_UPLOAD_PROMPT : []), ...taskToolPrompt];
+  return [
+    "The user sent this local TMatrix message after you completed the task handoff. The previous structured handoff has not been posted to Tzu Do yet. Tzu Do receives only one final user_message.",
+    'For a check-in or question such as "hey" or "status?" that does not change the task handoff, set preserve_previous_handoff to true and put your brief local reply in user_message. TMatrix shows that reply locally and delivers the earlier completed task handoff unchanged to Tzu Do.',
+    "Set preserve_previous_handoff to false only when performing extra task work or changing the Tzu Do reply. Return a complete replacement handoff that carries forward all still-valid results, PR and commit links, screenshots, and questions from the earlier task handoff.",
+    ...(statusUpdates ? ["While doing extra task work, you can use `post_status_update` for meaningful progress."] : []),
+    ...(toolPrompt.length ? ["", ...toolPrompt] : []),
+    ...(supportsRecheck ? [RECHECK_INSTRUCTION] : []),
+    "",
+    message
+  ].join("\n");
+}
+
+function liveRemoteSteeringPrompt(event: SteeringEvent, statusUpdates: boolean, supportsRecheck: boolean): string {
+  const instruction = event.trigger_comment_id == null ? "Human instruction" : `Human instruction #${event.trigger_comment_id}`;
+  const statusHint = statusUpdates && event.trigger_comment_id != null
+    ? ` If a reply would be useful now, use \`post_status_update\` with \`reply_to_comment_id\` set to ${event.trigger_comment_id}.`
+    : "";
+  const recheckHint = supportsRecheck ? ` ${RECHECK_INSTRUCTION}` : "";
+  return `# ${instruction} (revision ${event.input_revision})\n\nThis new human instruction arrived while you were working. Apply it now and preserve completed work that remains valid.${statusHint} Keep working toward the one final structured handoff.${recheckHint}\n\n${event.content}`;
 }

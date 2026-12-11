@@ -126,7 +126,10 @@ export class LocalWorkerState {
     const preview = localPromptPreview(message);
     worker.steering.push({ id, message: preview.text + (preview.truncated ? "\n[Message preview truncated]" : ""), status: "queued" });
     if (worker.steering.length > 100) worker.steering.shift();
-    this.record(workerId, { kind: "steering.queued", text: "Message queued for delivery to this conversation. Waiting for runtime receipt.", steering_id: id });
+    const text = worker.worker_type === "gemini"
+      ? "Message queued for the next turn. Gemini does not accept mid-turn messages and will process this once the current turn finishes."
+      : "Message queued. It joins the current turn if the worker is still working, or starts the next turn once the current run finishes.";
+    this.record(workerId, { kind: "steering.queued", text, steering_id: id });
   }
 
   status(workerId: string, status: LocalWorkerView["status"]): void {

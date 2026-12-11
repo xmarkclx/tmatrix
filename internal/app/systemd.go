@@ -175,7 +175,7 @@ func manageService(dir, action string, output io.Writer) error {
 	if err := control("enable", "tmatrix.service"); err != nil {
 		return err
 	}
-	fmt.Fprintln(output, "Draining existing TMatrix workers before starting the service…")
+	fmt.Fprintln(output, "Checking that the engine is idle before starting the service…")
 	if err := startInstalledService(context.Background(), dir, control); err != nil {
 		return fmt.Errorf("service installed and enabled, but startup failed: %w", err)
 	}
@@ -183,15 +183,11 @@ func manageService(dir, action string, output io.Writer) error {
 	return nil
 }
 
-// Stop the supervisor first so it cannot race the standalone engine's drain.
-// Neither systemd stop nor drainConnection imposes a deadline on active work.
 func startInstalledService(ctx context.Context, dir string, control func(...string) error) error {
-	if err := control("stop", "tmatrix.service"); err != nil {
+	if err := stopServiceForUpgrade(ctx, dir, func() error {
+		return control("stop", "tmatrix.service")
+	}); err != nil {
 		return err
-	}
-	service := &Service{Dir: dir}
-	if err := service.drainConnection(ctx); err != nil {
-		return fmt.Errorf("cannot drain existing engine: %w", err)
 	}
 	if err := control("start", "tmatrix.service"); err != nil {
 		return err
