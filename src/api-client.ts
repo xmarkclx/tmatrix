@@ -7,14 +7,23 @@ import { IDENTITY_CONTRACT_HEADERS, parseIdentityJson, stringifyIdentityJson } f
 import type { Logger } from "pino";
 import type { WorkerConfig } from "./config.js";
 import { errorContext, WorkerError } from "./errors.js";
+import type { UploadImagePayload } from "./helpers/read-upload-image.js";
 import type { Metrics } from "./metrics.js";
 import {
+  permissionRequestResponseSchema,
+  permissionStatusResponseSchema,
   pollResponseSchema,
+  taskActionResponseSchema,
   type CancellationRequest,
+  type PermissionRequest,
+  type PermissionRequestResponse,
+  type PermissionStatus,
   type PollRequest,
   type PollResponse,
   type ProgressEvent,
   type StatusUpdate,
+  type TaskAction,
+  type TaskActionResponse,
   type Ticket,
   type TicketResult
 } from "./types.js";
@@ -25,10 +34,17 @@ type EndpointName =
   | "mark_taken"
   | "progress"
   | "status_update"
+  | "image_upload"
+  | "task_action"
+  | "permission_request"
+  | "permission_status"
   | "history"
   | "result"
   | "cancellation_ack";
 type TicketEndpointName = Exclude<EndpointName, "cancellation_ack">;
+const postOnlyEndpoints: ReadonlySet<TicketEndpointName> = new Set([
+  "status_update", "image_upload", "task_action", "permission_request", "permission_status"
+]);
 
 interface BoundEndpoint {
   method: "GET" | "POST" | "PUT" | "PATCH";
@@ -101,6 +117,10 @@ export interface TicketApi {
   reportProgress(ticket: Ticket, event: ProgressEvent, signal?: AbortSignal): Promise<void>;
   reportStatusUpdate(ticket: Ticket, update: StatusUpdate, signal?: AbortSignal): Promise<void>;
   reportResult(ticket: Ticket, result: TicketResult, signal?: AbortSignal): Promise<unknown>;
+  uploadImage?(ticket: Ticket, image: UploadImagePayload, signal?: AbortSignal): Promise<string>;
+  applyTaskAction?(ticket: Ticket, action: TaskAction, signal?: AbortSignal): Promise<TaskActionResponse>;
+  requestPermission?(ticket: Ticket, request: PermissionRequest, signal?: AbortSignal): Promise<PermissionRequestResponse>;
+  permissionStatus?(ticket: Ticket, requestId: string, signal?: AbortSignal): Promise<PermissionStatus>;
 }
 
 export interface CancellationApi {
@@ -253,6 +273,83 @@ export class ApiClient implements TicketApi {
     });
   }
 
+  async uploadImage(ticket: Ticket, image: UploadImagePayload, signal?: AbortSignal): Promise<string> {
+    const endpoint = this.endpoint(ticket, "image_upload");
+    const body = new FormData();
+    body.set("image", new Blob([image.bytes], { type: image.contentType }), image.filename);
+    const invalid = () => new WorkerError({
+      message: "The upload did not return a trusted image URL.",
+      code: "IMAGE_UPLOAD_INVALID",
+      stage: "image.upload"
+    });
+    const response = await this.request({
+      operation: "image_upload",
+      ...endpoint,
+      body,
+      expectJson: true,
+      ...(signal ? { signal } : {})
+    }).catch((cause: unknown) => {
+      if (cause instanceof WorkerError && cause.code === "HTTP_RESPONSE_JSON_INVALID") throw invalid();
+      throw cause;
+    });
+    const parsed = z.object({ url: z.string().min(1) }).safeParse(response);
+    if (!parsed.success) throw invalid();
+    const raw = parsed.data.url;
+    if (/[\s\x00-\x1f\x7f\\]/.test(raw)) throw invalid();
+
+    const relative = raw.startsWith("/") && !raw.startsWith("//");
+    if (!relative && !/^https:\/\//i.test(raw)) throw invalid();
+    const base = relative ? this.config.poll_origin : undefined;
+    if (!URL.canParse(raw, base)) throw invalid();
+    const url = new URL(raw, base);
+    if (url.protocol !== "https:" || url.username || url.password || url.href.includes("#")) throw invalid();
+    if (relative) {
+      if (url.origin !== this.config.poll_origin || url.pathname.startsWith("//")) throw invalid();
+      return `${url.pathname}${url.search}`;
+    }
+    return url.href;
+  }
+
+  /** Applies one logged edit to another task. `action.id` makes retries idempotent. */
+  async applyTaskAction(ticket: Ticket, action: TaskAction, signal?: AbortSignal): Promise<TaskActionResponse> {
+    return this.postJson(ticket, "task_action", { action }, taskActionResponseSchema, signal);
+  }
+
+  /** Asks the person for one batch permission. Poll `permissionStatus` for the decision. */
+  async requestPermission(ticket: Ticket, request: PermissionRequest, signal?: AbortSignal): Promise<PermissionRequestResponse> {
+    return this.postJson(ticket, "permission_request", { request }, permissionRequestResponseSchema, signal);
+  }
+
+  /** Reads the person's current decision on a permission request. */
+  async permissionStatus(ticket: Ticket, requestId: string, signal?: AbortSignal): Promise<PermissionStatus> {
+    const response = await this.postJson(ticket, "permission_status", { request_id: requestId }, permissionStatusResponseSchema, signal);
+    return response.status;
+  }
+
+  private async postJson<Response>(
+    ticket: Ticket,
+    name: "task_action" | "permission_request" | "permission_status",
+    body: Record<string, unknown>,
+    schema: z.ZodType<Response>,
+    signal?: AbortSignal
+  ): Promise<Response> {
+    const endpoint = this.endpoint(ticket, name);
+    const response = await this.request({
+      operation: name,
+      ...endpoint,
+      body: { ...this.ticketEnvelope(ticket), ...body },
+      expectJson: true,
+      ...(signal ? { signal } : {})
+    });
+    const parsed = schema.safeParse(response);
+    if (parsed.success) return parsed.data;
+    throw new WorkerError({
+      message: `API returned an unexpected response for ${name}`,
+      code: "HTTP_RESPONSE_INVALID",
+      stage: `http.${name}.parse`
+    });
+  }
+
   /** Confirms a cancellation only after the owning local process has stopped. */
   async acknowledgeCancellation(
     request: CancellationRequest,
@@ -298,7 +395,7 @@ export class ApiClient implements TicketApi {
       name,
       ticketId: ticket.ticket_id,
       ...(name === "history" ? { requiredMethod: "GET" as const }
-        : name === "status_update" ? { requiredMethod: "POST" as const } : {})
+        : postOnlyEndpoints.has(name) ? { requiredMethod: "POST" as const } : {})
     });
   }
 
@@ -367,7 +464,9 @@ export class ApiClient implements TicketApi {
     const startedAt = Date.now();
     let lastError: unknown;
 
-    const maxAttempts = options.optional ? 1 : this.config.max_request_attempts;
+    const formData = options.body instanceof FormData ? options.body : undefined;
+    // The upload endpoint can save an image before a request times out.
+    const maxAttempts = options.optional || formData ? 1 : this.config.max_request_attempts;
     const isStatusUpdate = options.operation === "status_update";
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       const controller = new AbortController();
@@ -394,14 +493,14 @@ export class ApiClient implements TicketApi {
             ...IDENTITY_CONTRACT_HEADERS,
             authorization: `Bearer ${this.config.api_key}`,
             accept: "application/json",
-            "content-type": "application/json",
+            ...(formData ? {} : { "content-type": "application/json" }),
             "user-agent": "aiworker/0.1.0",
             "x-aiworker-instance": this.config.instance_id,
             "x-request-id": operationId
           },
-          ...(options.body !== undefined && options.method !== "GET" ? { body: stringifyIdentityJson(options.body) } : {}),
+          ...(options.body !== undefined && options.method !== "GET" ? { body: formData ?? stringifyIdentityJson(options.body) } : {}),
           signal: controller.signal,
-          ...(options.optional || isStatusUpdate ? { redirect: "error" } : {})
+          ...(options.optional || isStatusUpdate || formData ? { redirect: "error" } : {})
         });
         if (options.optional && response.status === 404) {
           await response.body?.cancel();
@@ -415,8 +514,8 @@ export class ApiClient implements TicketApi {
           if (unsupported) return unsupported;
         }
         if (!response.ok) {
-          const retryable = response.status === 408 || response.status >= 500 ||
-            (response.status === 429 && !isStatusUpdate);
+          const retryable = !formData && (response.status === 408 || response.status >= 500 ||
+            (response.status === 429 && !isStatusUpdate));
           throw new WorkerError({
             message: `API returned HTTP ${response.status} for ${options.operation}`,
             code: "HTTP_STATUS_ERROR",
@@ -427,7 +526,7 @@ export class ApiClient implements TicketApi {
               operation_id: operationId,
               status: response.status,
               response_bytes: Buffer.byteLength(responseText),
-              retry_after: isStatusUpdate ? undefined : response.headers.get("retry-after") ?? undefined
+              retry_after: isStatusUpdate || formData ? undefined : response.headers.get("retry-after") ?? undefined
             }
           });
         }

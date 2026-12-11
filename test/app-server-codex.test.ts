@@ -2,6 +2,7 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import type { Logger } from "pino";
 import { describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 import {
   AppServerCodex,
   type AppServerProcess
@@ -284,6 +285,91 @@ describe("AppServerCodex", () => {
     });
     expect(first).toContainEqual({ type: "thread.started", thread_id: "thread-existing" });
     expect(first).toContainEqual(expect.objectContaining({ type: "local.activity", kind: "conversation.resumed" }));
+  });
+
+  it.each(["fresh", "resumed"] as const)("connects the image upload tool for a %s conversation and closes it", async mode => {
+    const server = resumeServer();
+    const codex = new AppServerCodex({ environment: {}, spawnProcess: () => server.asProcess(), closeTimeoutMs: 20 });
+    const receipt = { status: "uploaded", url: "/api/uploads/images/markdown-images/task/12345678-1234-4234-8234-123456789abc.png" } as const;
+    const uploadImage = vi.fn(async () => receipt);
+    const options = { ...threadOptions, uploadImage };
+    const thread = mode === "fresh" ? codex.startThread(options) : codex.resumeThread("thread-existing", options);
+    const method = mode === "fresh" ? "thread/start" : "thread/resume";
+    let url: string;
+    try {
+      await collect((await thread.runStreamed("Upload the fixture image")).events);
+      const config = z.object({ mcp_servers: z.object({
+        tmatrix_image_upload: z.object({
+          enabled: z.literal(true), url: z.string(), http_headers: z.object({ Authorization: z.string() })
+        })
+      }) }).parse(server.requests.find(request => request.method === method)?.params.config);
+      const endpoint = config.mcp_servers.tmatrix_image_upload;
+      url = endpoint.url;
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { ...endpoint.http_headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
+          params: { name: "upload_image", arguments: { path: "/work/project/screenshot.png" } } })
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({
+        jsonrpc: "2.0", id: 1, result: { isError: false, content: [{ type: "text", text: JSON.stringify(receipt) }] }
+      });
+      expect(uploadImage.mock.calls).toEqual([["/work/project/screenshot.png"]]);
+    } finally {
+      await codex.close();
+    }
+    await expect(fetch(url)).rejects.toThrow();
+  });
+
+  it.each(["fresh", "resumed"] as const)("connects the task edit and permission tools for a %s conversation and closes them", async mode => {
+    const server = resumeServer();
+    const codex = new AppServerCodex({ environment: {}, spawnProcess: () => server.asProcess(), closeTimeoutMs: 20 });
+    const applied = { status: "applied", task_id: "task-39", task_label: "RENEW-39", edits_used: 1, edits_free_limit: 20 } as const;
+    const editTask = vi.fn(async () => applied);
+    const requestPermission = vi.fn(async () => ({ status: "approved" }) as const);
+    const options = { ...threadOptions, editTask, requestPermission };
+    const thread = mode === "fresh" ? codex.startThread(options) : codex.resumeThread("thread-existing", options);
+    const method = mode === "fresh" ? "thread/start" : "thread/resume";
+    const authorization = expect.stringMatching(/^Bearer [0-9a-f]{64}$/);
+    const urls: string[] = [];
+    try {
+      await collect((await thread.runStreamed("Tidy the renewal tasks")).events);
+      const raw = server.requests.find(request => request.method === method)?.params.config;
+      expect(raw).toMatchObject({ mcp_servers: {
+        tmatrix_tasks: { url: expect.any(String), http_headers: { Authorization: authorization }, enabled: true },
+        tmatrix_permission: {
+          url: expect.any(String), http_headers: { Authorization: authorization }, enabled: true, tool_timeout_sec: 120
+        }
+      } });
+      const endpointSchema = z.object({ url: z.string(), http_headers: z.object({ Authorization: z.string() }) });
+      const servers = z.object({ mcp_servers: z.record(z.string(), endpointSchema.passthrough()) }).parse(raw).mcp_servers;
+      expect(Object.keys(servers)).toEqual(["tmatrix_tasks", "tmatrix_permission"]);
+      expect(servers.tmatrix_tasks).not.toHaveProperty("tool_timeout_sec");
+      const call = async (key: "tmatrix_tasks" | "tmatrix_permission", name: string, toolArguments: unknown) => {
+        const endpoint = endpointSchema.parse(servers[key]);
+        urls.push(endpoint.url);
+        const response = await fetch(endpoint.url, {
+          method: "POST",
+          headers: { ...endpoint.http_headers, "Content-Type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: toolArguments } })
+        });
+        return response.json();
+      };
+      const receipt = (result: unknown) => ({
+        jsonrpc: "2.0", id: 1, result: { isError: false, content: [{ type: "text", text: JSON.stringify(result) }] }
+      });
+      const action = { type: "update_fields", target: "RENEW-39", status: "done" };
+      const permission = { message: "Queue 30 renewal tasks.", ai_runs: 30 };
+      expect(await call("tmatrix_tasks", "edit_task", action)).toEqual(receipt(applied));
+      expect(await call("tmatrix_permission", "request_permission", permission)).toEqual(receipt({ status: "approved" }));
+      expect(editTask.mock.calls).toEqual([[action]]);
+      expect(requestPermission.mock.calls).toEqual([[permission]]);
+    } finally {
+      await codex.close();
+    }
+    expect(urls).toHaveLength(2);
+    for (const url of urls) await expect(fetch(url)).rejects.toThrow();
   });
 
   it.each(["fresh", "resumed"] as const)("omits automatic security context on every turn of a %s conversation", async (mode) => {

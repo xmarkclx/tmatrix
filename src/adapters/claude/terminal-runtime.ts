@@ -10,6 +10,7 @@ import type {
   AdapterContext, Input, RuntimeCreator, RuntimeThreadOptions, ThreadLike, Usage, WorkerThreadEvent
 } from "../../runtime-adapter.js";
 import { assistantActivity, toolResultActivity, type ToolNames } from "./activity.js";
+import { createClaudeMcp } from "./mcp.js";
 import { claudeModel, turnFailure, usageLimitFailure, USAGE_LIMIT } from "./runtime.js";
 import { confirmLeaseStopped } from "../process.js";
 import { TmuxSession } from "./tmux.js";
@@ -93,6 +94,7 @@ export function createClaudeTerminalRuntime(context: AdapterContext, executable:
   let panePid: number | undefined;
   let threadClaimed = false;
   let closePromise: Promise<void> | undefined;
+  const mcp = createClaudeMcp(context.logger);
 
   async function state(): Promise<string> {
     if (stateDirectory) return stateDirectory;
@@ -145,6 +147,7 @@ export function createClaudeTerminalRuntime(context: AdapterContext, executable:
       await stopSession();
       await confirmLeaseStopped(cgroup, ownerToken, "Claude Code");
     } finally {
+      await mcp.close();
       if (stateDirectory) await rm(stateDirectory, { recursive: true, force: true }).catch(() => undefined);
     }
   }
@@ -205,6 +208,9 @@ export function createClaudeTerminalRuntime(context: AdapterContext, executable:
           Stop: hook("Stop"), Notification: hook("Notification")
         }
       });
+      ensureOpen(turn.signal);
+      const mcpArgs = await mcp.args(options);
+      ensureOpen(turn.signal);
       const args = [
         "--model", claudeModel(options.model),
         "--effort", options.modelReasoningEffort === "ultra" ? "max" : options.modelReasoningEffort,
@@ -212,7 +218,8 @@ export function createClaudeTerminalRuntime(context: AdapterContext, executable:
         "--settings", settings,
         "--append-system-prompt-file", join(directory, "system.md"),
         "--add-dir", directory,
-        ...(resume ? ["--resume", sessionId] : ["--session-id", sessionId, `--name=${options.threadName}`])
+        ...(resume ? ["--resume", sessionId] : ["--session-id", sessionId, `--name=${options.threadName}`]),
+        ...mcpArgs
       ];
       const command = cgroup
         ? ["/bin/sh", "-c", 'printf %s "$$" > "$1/cgroup.procs" && shift && exec "$@"', "tmatrix-claude", cgroup, executable, ...args]

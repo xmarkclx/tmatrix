@@ -1,30 +1,238 @@
 import { describe, expect, it, vi } from "vitest";
 import { ApiClient } from "../src/api-client.js";
+import type { UploadImagePayload } from "../src/helpers/read-upload-image.js";
 import { Metrics } from "../src/metrics.js";
 import { nullLogger } from "../src/logger.js";
+import { StatusUpdateReporter } from "../src/status-updates.js";
 import { ticketSchema } from "../src/types.js";
 import { makeCancellation, makeConfig, makeStatusTicket, makeTicket, statusUpdateBinding } from "./helpers.js";
 
+const uploadImageFixture: UploadImagePayload = {
+  bytes: new TextEncoder().encode("GIF89a"),
+  contentType: "image/gif",
+  filename: "screenshot.gif"
+};
+const uploadOrigin = "https://source.example";
+const uploadEndpoint = `${uploadOrigin}/v2/media/upload`;
+const uploadConfig = makeConfig({ poll_origin: uploadOrigin, poll_url: `${uploadOrigin}/v2/poll` });
+const uploadTicket = makeTicket();
+uploadTicket.endpoints.image_upload = `POST ${uploadEndpoint}`;
+
 describe("ApiClient", () => {
+  it.each([
+    ["/media/screenshot.gif", "/media/screenshot.gif"],
+    ["/media/../images/screenshot.gif?size=full", "/images/screenshot.gif?size=full"],
+    ["HTTPS://CDN.example:443/media/screenshot.gif?size=full", "https://cdn.example/media/screenshot.gif?size=full"],
+    [`${uploadOrigin}/media/screenshot.gif`, `${uploadOrigin}/media/screenshot.gif`]
+  ])("posts authenticated multipart data and returns a trusted Markdown URL for %s", async (url, expected) => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async (input, init) => {
+      expect(input).toBe(uploadEndpoint);
+      expect(init).toMatchObject({ method: "POST", redirect: "error" });
+      const request = new Request(input, init);
+      expect(request.headers.get("authorization")).toBe("Bearer test-secret-key");
+      expect(request.headers.get("content-type")).toMatch(/^multipart\/form-data; boundary=/);
+      const form = await request.formData();
+      expect([...form.keys()]).toEqual(["image"]);
+      const file = form.get("image");
+      expect(file).toMatchObject({ name: "screenshot.gif", type: "image/gif" });
+      if (!(file instanceof Blob)) throw new Error("Expected an image part");
+      expect(await file.text()).toBe("GIF89a");
+      return Response.json({ url });
+    });
+    const client = new ApiClient({ config: uploadConfig, logger: nullLogger(), metrics: new Metrics(), fetch });
+    expect(ticketSchema.parse(makeTicket()).endpoints).not.toHaveProperty("image_upload");
+    await expect(client.uploadImage(ticketSchema.parse(uploadTicket), uploadImageFixture)).resolves.toBe(expected);
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    [undefined, "ENDPOINT_BINDING_INVALID"],
+    [`PATCH ${uploadEndpoint}`, "ENDPOINT_METHOD_REJECTED"],
+    ["POST https://elsewhere.example/v2/media/upload", "ENDPOINT_ORIGIN_REJECTED"],
+    ["POST http://source.example/v2/media/upload", "ENDPOINT_ORIGIN_REJECTED"],
+    ["POST https://user:password@source.example/v2/media/upload", "ENDPOINT_ORIGIN_REJECTED"]
+  ])("rejects an unsafe upload binding %s before making a request", async (binding, code) => {
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    const client = new ApiClient({ config: uploadConfig, logger: nullLogger(), metrics: new Metrics(), fetch });
+    const ticket = makeTicket();
+    if (binding !== undefined) ticket.endpoints.image_upload = binding;
+    await expect(client.uploadImage(ticket, uploadImageFixture)).rejects.toMatchObject({
+      code, stage: "report.image_upload.validate"
+    });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { url: "http://source.example/a.png" },
+    { url: "//evil.example/a.png" },
+    { url: "/media/..//evil.example/a.png" },
+    { url: "javascript:alert(1)" },
+    { url: "data:image/gif;base64,R0lGODlh" },
+    { url: "file:///a.png" },
+    { url: "https://user:password@source.example/a.png" },
+    { url: "https://[invalid]/a.png" },
+    { url: " /a.png" },
+    { url: "/a b.png" },
+    { url: "/a\x00.png" },
+    { url: "/a\x7f.png" },
+    { url: "/media\\a.png" },
+    { url: "/a.png#fragment" },
+    { url: "https://cdn.example/a.png#fragment" },
+    { url: "/a.png#" },
+    { url: "media/a.png" },
+    { url: "" },
+    { url: 123 },
+    {}
+  ])("rejects untrusted upload receipt %j", async response => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(Response.json(response));
+    const client = new ApiClient({ config: uploadConfig, logger: nullLogger(), metrics: new Metrics(), fetch });
+    await expect(client.uploadImage(uploadTicket, uploadImageFixture)).rejects.toMatchObject({
+      message: "The upload did not return a trusted image URL.",
+      code: "IMAGE_UPLOAD_INVALID",
+      stage: "image.upload"
+    });
+  });
+
+  it("rejects invalid JSON in an upload receipt", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response("invalid JSON"));
+    const client = new ApiClient({ config: uploadConfig, logger: nullLogger(), metrics: new Metrics(), fetch });
+    await expect(client.uploadImage(uploadTicket, uploadImageFixture)).rejects.toMatchObject({
+      code: "IMAGE_UPLOAD_INVALID", stage: "image.upload"
+    });
+  });
+
+  it("does not automatically retry an ambiguous multipart upload failure", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response(null, { status: 503 }));
+    const client = new ApiClient({ config: uploadConfig, logger: nullLogger(), metrics: new Metrics(), fetch });
+    await expect(client.uploadImage(uploadTicket, uploadImageFixture)).rejects.toMatchObject({ code: "HTTP_STATUS_ERROR" });
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
   it("posts the status update and current revision with the same ID on retry", async () => {
     const fetch = vi.fn<typeof globalThis.fetch>()
       .mockResolvedValueOnce(new Response(null, { status: 503 }))
       .mockResolvedValueOnce(Response.json({ success: true, comment_id: "comment-1" }));
-    const client = new ApiClient({
-      config: makeConfig(), logger: nullLogger(), metrics: new Metrics(), fetch, sleep: async () => undefined
-    });
+    const logger = nullLogger();
+    const metrics = new Metrics();
+    const client = new ApiClient({ config: makeConfig(), logger, metrics, fetch, sleep: async () => undefined });
     expect(ticketSchema.parse(makeTicket()).endpoints).not.toHaveProperty("status_update");
     const ticket = ticketSchema.parse({ ...makeStatusTicket(), input_revision: 9 });
-    const update = { id: "57a2a78b-74cc-4b85-b9f5-012b3e1ac620", occurred_at: "2026-11-30T14:00:00.000Z", text: "Download 96% done" };
+    const reporter = new StatusUpdateReporter({ api: client, ticket, logger, metrics, inputRevision: 9 });
 
-    await client.reportStatusUpdate(ticket, update);
+    expect(await reporter.post("Download 96% done. password=synthetic-fixture", "commentary")).toEqual({ status: "posted" });
+    await reporter.close();
 
-    expect(fetch.mock.calls.map(([url, init]) => [url, init?.method, JSON.parse(String(init?.body))])).toEqual(
-      Array.from({ length: 2 }, () => [statusUpdateBinding.slice(5), "POST", {
-        ticket_id: "T-1001", worker_id: "w-1001", instance_id: "test-instance", swarm_id: "test-swarm",
-        input_revision: 9, update
-      }])
-    );
+    const requests = fetch.mock.calls.map(([url, init]) => [url, init?.method, JSON.parse(String(init?.body))]);
+    expect(requests[0]).toEqual([statusUpdateBinding.slice(5), "POST", {
+      ticket_id: "T-1001", worker_id: "w-1001", instance_id: "test-instance", swarm_id: "test-swarm",
+      input_revision: 9, update: {
+        id: expect.stringMatching(/^[0-9a-f-]{36}$/), occurred_at: expect.any(String),
+        source: "commentary", text: "Download 96% done. password=[redacted]"
+      }
+    }]);
+    expect(requests).toEqual([requests[0], requests[0]]);
+  });
+
+  const actionOrigin = "https://tasks.example.test/api/v1/ai/tickets/T-1001";
+  const actionTicket = () => {
+    const ticket = makeTicket({ input_revision: 9 });
+    ticket.endpoints.task_action = `POST ${actionOrigin}/task-actions`;
+    ticket.endpoints.permission_request = `POST ${actionOrigin}/permission-requests`;
+    ticket.endpoints.permission_status = `POST ${actionOrigin}/permission-requests/status`;
+    return ticketSchema.parse(ticket);
+  };
+  const envelope = { ticket_id: "T-1001", worker_id: "w-1001", instance_id: "test-instance", swarm_id: "test-swarm", input_revision: 9 };
+  const action = { id: "57a2a78b-74cc-4b85-b9f5-012b3e1ac620", type: "add_comment", target: "RENEW-39", text: "Renewal sent." } as const;
+  const permission = { id: "0b8f6c1e-3c57-4d0a-8a2e-5f1c9a7d4e21", message: "Queue 30 renewal tasks.", edits: 30, ai_runs: 30 };
+  const actionClient = (fetch: typeof globalThis.fetch) =>
+    new ApiClient({ config: makeConfig(), logger: nullLogger(), metrics: new Metrics(), fetch, sleep: async () => undefined });
+  const sent = (fetch: ReturnType<typeof vi.fn<typeof globalThis.fetch>>) =>
+    fetch.mock.calls.map(([url, init]) => [url, init?.method, JSON.parse(String(init?.body))]);
+
+  it("posts a task action with the same ID on retry and returns each kind of answer", async () => {
+    const applied = { status: "applied", task_id: "task-39", task_label: null, edits_used: 3, edits_free_limit: 20 };
+    const needsPermission = { status: "permission_required", reason: "edit_limit", message: "Ask the person first." };
+    const blocked = { status: "blocked", reason: "other_workspace", message: "That task is in another workspace." };
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(Response.json(applied))
+      .mockResolvedValueOnce(Response.json(needsPermission))
+      .mockResolvedValueOnce(Response.json(blocked));
+    const client = actionClient(fetch);
+    expect(ticketSchema.parse(makeTicket()).endpoints).not.toHaveProperty("task_action");
+
+    expect(await client.applyTaskAction(actionTicket(), action)).toEqual(applied);
+    expect(await client.applyTaskAction(actionTicket(), action)).toEqual(needsPermission);
+    expect(await client.applyTaskAction(actionTicket(), action)).toEqual(blocked);
+    const request = [`${actionOrigin}/task-actions`, "POST", { ...envelope, action }];
+    expect(sent(fetch)).toEqual([request, request, request, request]);
+    expect(new Request(fetch.mock.calls[0]![0], fetch.mock.calls[0]![1]).headers.get("authorization")).toBe("Bearer test-secret-key");
+  });
+
+  it("posts a permission request and reads its status", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(Response.json({ request_id: "request-7", status: "pending" }))
+      .mockResolvedValueOnce(Response.json({ status: "expired" }));
+    const client = actionClient(fetch);
+    const parsed = ticketSchema.parse(makeTicket()).endpoints;
+    expect(parsed).not.toHaveProperty("permission_request");
+    expect(parsed).not.toHaveProperty("permission_status");
+
+    expect(await client.requestPermission(actionTicket(), permission)).toEqual({ request_id: "request-7", status: "pending" });
+    expect(await client.permissionStatus(actionTicket(), "request-7")).toBe("expired");
+    expect(sent(fetch)).toEqual([
+      [`${actionOrigin}/permission-requests`, "POST", { ...envelope, request: permission }],
+      [`${actionOrigin}/permission-requests/status`, "POST", { ...envelope, request_id: "request-7" }]
+    ]);
+  });
+
+  const actionCalls = {
+    task_action: (client: ApiClient, ticket: ReturnType<typeof actionTicket>) => client.applyTaskAction(ticket, action),
+    permission_request: (client: ApiClient, ticket: ReturnType<typeof actionTicket>) => client.requestPermission(ticket, permission),
+    permission_status: (client: ApiClient, ticket: ReturnType<typeof actionTicket>) => client.permissionStatus(ticket, "request-7")
+  };
+  const actionEndpoints = ["task_action", "permission_request", "permission_status"] as const;
+
+  it.each(actionEndpoints)("rejects an unsafe %s binding before making a request", async name => {
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    const client = actionClient(fetch);
+    for (const [binding, code] of [
+      [undefined, "ENDPOINT_BINDING_INVALID"],
+      [`PUT ${actionOrigin}/task-actions`, "ENDPOINT_METHOD_REJECTED"],
+      [`GET ${actionOrigin}/task-actions`, "ENDPOINT_METHOD_REJECTED"],
+      ["POST https://other.example.test/task-actions", "ENDPOINT_ORIGIN_REJECTED"],
+      ["POST http://tasks.example.test/task-actions", "ENDPOINT_ORIGIN_REJECTED"],
+      ["POST https://user:password@tasks.example.test/task-actions", "ENDPOINT_ORIGIN_REJECTED"]
+    ] as const) {
+      const ticket = actionTicket();
+      if (binding === undefined) delete ticket.endpoints[name];
+      else ticket.endpoints[name] = binding;
+      await expect(actionCalls[name](client, ticket)).rejects.toMatchObject({ code, stage: `report.${name}.validate` });
+    }
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["task_action", { status: "applied", task_id: "task-39" }],
+    ["task_action", { status: "permission_required", reason: "unknown", message: "No." }],
+    ["task_action", { status: "deleted" }],
+    ["permission_request", { status: "pending" }],
+    ["permission_request", { request_id: "request-7", status: "expired" }],
+    ["permission_status", { status: "unknown" }],
+    ["permission_status", "approved"]
+  ] as const)("rejects an unexpected %s response %j", async (name, response) => {
+    const client = actionClient(vi.fn<typeof globalThis.fetch>().mockResolvedValue(Response.json(response)));
+    await expect(actionCalls[name](client, actionTicket())).rejects.toMatchObject({
+      message: `API returned an unexpected response for ${name}`, code: "HTTP_RESPONSE_INVALID", stage: `http.${name}.parse`
+    });
+  });
+
+  it.each(actionEndpoints)("reports the HTTP status of a refused %s call without retrying", async name => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response(null, { status: 409 }));
+    await expect(actionCalls[name](actionClient(fetch), actionTicket())).rejects.toMatchObject({
+      message: `API returned HTTP 409 for ${name}`, code: "HTTP_STATUS_ERROR", details: { status: 409 }
+    });
+    expect(fetch).toHaveBeenCalledOnce();
   });
 
   it("requires a same-origin POST binding and does not retry a server cap", async () => {
@@ -206,6 +414,7 @@ describe("ApiClient", () => {
       status: "completed",
       input_revision: 9,
       outcome: "AI_DONE",
+      close_task: true,
       context_summary: "Completed the task.",
       user_message: "Ready for review.",
       final_response: "Ready for review.",
@@ -241,6 +450,7 @@ describe("ApiClient", () => {
     expect(resultBody).toMatchObject({
       input_revision: 9,
       outcome: "AI_DONE",
+      close_task: true,
       context_summary: "Completed the task.",
       user_message: "Ready for review."
     });

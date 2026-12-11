@@ -4,7 +4,10 @@ import type { TicketHistoryReader } from "./helpers/ticket-history.js";
 import type { UsageDisplay } from "./worker-usage.js";
 import type { ReportSecurityWarning } from "./security-warning.js";
 import type { StatusUpdateResult } from "./status-updates.js";
-import type { ExecutionProfile, ReasoningEffort, ServiceTier } from "./types.js";
+import type { ImageUploadResult } from "./image-uploads.js";
+import type { TaskEditResult } from "./task-edits.js";
+import type { PermissionResult } from "./permission-requests.js";
+import type { ExecutionProfile, PermissionRequestInput, ReasoningEffort, ServiceTier, TaskActionInput } from "./types.js";
 
 export type UserInput = { type: "text"; text: string } | { type: "local_image"; path: string };
 export type Input = string | UserInput[];
@@ -65,6 +68,11 @@ export interface RuntimeThreadOptions {
   reportSecurityWarning?: ReportSecurityWarning;
   /** Posts a silent status update; `replyToCommentId` threads it under a person's comment. */
   postStatusUpdate?: (text: string, replyToCommentId?: string) => Promise<StatusUpdateResult>;
+  uploadImage?: (path: string) => Promise<ImageUploadResult>;
+  /** Edits or creates another task; the host adds identity and the idempotency key. */
+  editTask?: (action: TaskActionInput) => Promise<TaskEditResult>;
+  /** Asks the person for one batch permission and waits for the decision. */
+  requestPermission?: (request: PermissionRequestInput) => Promise<PermissionResult>;
   /** Set only after the task lease was safely recovered from a dead owner. */
   rebuildOnResumeRejection?: boolean;
 }

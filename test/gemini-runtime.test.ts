@@ -2,7 +2,10 @@ import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createGeminiActivity } from "../src/adapters/gemini/activity.js";
 import adapter from "../src/adapters/gemini/index.js";
+import { createGeminiRuntime } from "../src/adapters/gemini/runtime.js";
+import * as uploadMcp from "../src/image-upload-mcp.js";
 import type { RuntimeThreadOptions, ThreadLike, WorkerThreadEvent } from "../src/runtime-adapter.js";
 
 const originalId = "12345678-1234-4234-8234-123456789abc";
@@ -17,7 +20,7 @@ import { createInterface } from "node:readline";
 const args = process.argv.slice(2);
 const flag = key => args.includes(key) ? args[args.indexOf(key) + 1] : undefined;
 const requested = flag("--conversation");
-const scenario = process.env.FIXTURE_SCENARIO;
+const [scenario, lingers] = process.env.FIXTURE_SCENARIO.split(":");
 const id = requested && scenario === "lost" ? process.env.NEW_ID : requested ?? process.env.ORIGINAL_ID;
 const record = data => appendFileSync("calls", JSON.stringify(data) + "\n");
 const emit = data => console.log(JSON.stringify(data));
@@ -33,30 +36,226 @@ if (scenario === "auth" || scenario === "invalid-model") {
 } else if (scenario === "stalled-startup") {
   setInterval(() => {}, 1000);
 } else {
+if (scenario === "live") emit({ event: "step_update", step_update: {
+  conversation_id: id, step_index: 0, step_type: "agent_response", state: "DONE", text_delta: "before init"
+} });
 emit({ event: "init", conversation_id: id, init: { model: flag("--model") } });
 for await (const line of createInterface({ input: process.stdin })) {
   const addedDir = flag("--add-dir");
-  const staged = addedDir && readdirSync(addedDir);
+  const staged = addedDir ? readdirSync(addedDir) : [];
+  const attachments = staged.filter(name => name !== ".agents");
+  let mcp;
+  if (staged.includes(".agents")) {
+    const config = JSON.parse(readFileSync(join(addedDir, ".agents", "mcp_config.json"), "utf8"));
+    mcp = {};
+    for (const [name, server] of Object.entries(config.mcpServers)) {
+      const params = {
+        "tmatrix-status": { name: "post_status_update", arguments: { text: "Uploading screenshot" } },
+        "tmatrix-upload": { name: "upload_image", arguments: { path: join(addedDir, "image-1.png") } },
+        "tmatrix-tasks": { name: "edit_task", arguments: { type: "create_task", title: "Follow up", project: "RENEW" } },
+        "tmatrix-permission": { name: "request_permission", arguments: { message: "Queue 30 renewal tasks.", edits: 30, ai_runs: 30 } }
+      }[name];
+      const response = await fetch(server.serverUrl, {
+        method: "POST",
+        headers: { ...server.headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params })
+      });
+      const receipt = await response.json();
+      mcp[name] = { url: server.serverUrl, receipt: JSON.parse(receipt.result.content[0].text) };
+    }
+  }
   record({
     input: JSON.parse(line),
-    ...(staged ? { staged, image: readFileSync(join(addedDir, staged[0]), "utf8") } : {})
+    ...(attachments.length ? { staged: attachments, image: readFileSync(join(addedDir, attachments[0]), "utf8") } : {}),
+    ...(mcp ? { mcp } : {})
   });
   if (scenario === "cancel") setInterval(() => {}, 1000);
   if (scenario === "truncated" || scenario === "cancel") continue;
   emit({ event: "step_update", step_update: { text_delta: "private activity", thinking_delta: "private reasoning" } });
+  if (scenario === "live") {
+    const step = (step_index, fields) => emit({ event: "step_update", step_update: { conversation_id: id, step_index, ...fields } });
+    step(1, { step_type: "agent_response", state: "ACTIVE", text_delta: "Checking", thinking_delta: "private reasoning" });
+    step(1, { step_type: "agent_response", state: "DONE", text_delta: " files.\n" });
+    step(2, { step_type: "tool", state: "ACTIVE", tool_name: "run_command", tool_info: {
+      parameters: { CommandLine: "echo probe-ok", toolSummary: "Check command output" }
+    } });
+    step(2, { step_type: "tool", state: "DONE", tool_info: { output: "Command exited with code 0.\r\nprobe-ok\r\n" } });
+    step(3, { step_type: "agent_response", state: "DONE", text_delta: process.env.HANDOFF });
+    setInterval(() => {}, 1000);
+    continue;
+  }
   emit({ event: "result", result: {
     conversation_id: scenario === "wrong-result" ? process.env.NEW_ID : id,
     status: scenario === "vendor-error" ? "ERROR" : scenario === "waiting" ? "WAITING" : "SUCCESS",
     response: "private raw response",
     ...(scenario === "unstructured" || scenario === "denied" ? {} : { structured_output: JSON.parse(process.env.HANDOFF) }),
     ...(scenario === "denied" ? { denied_actions: [{ action: "command", display_name: "Bash" }, { action: "command", display_name: "Bash" }] } : {}),
-    ...(scenario === "vendor-error" ? { error: "synthetic private diagnostic" } : {}),
+    ...(scenario === "vendor-error" ? { error: "synthetic private diagnostic ".repeat(20) } : {}),
     usage: { input_tokens: 15, cache_read_tokens: 7, output_tokens: 20, thinking_tokens: 4 }
   } });
 }
-if (scenario === "nonzero") process.exitCode = 1;
+if (scenario === "nonzero" || scenario === "vendor-error") process.exitCode = 1;
+}
+if (scenario === "linger-closed-output") {
+  const { closeSync } = await import("node:fs");
+  closeSync(1);
+}
+if (lingers || scenario === "linger" || scenario === "linger-closed-output") {
+  setInterval(() => {}, 1000);
 }
 `;
+
+describe("Gemini step activity", () => {
+  function steps() {
+    const activity = createGeminiActivity(originalId);
+    return (fields: Record<string, unknown>) => [...activity.handle({ event: "step_update", step_update: fields })];
+  }
+
+  it("buffers assistant deltas by step and excludes unrelated and non-visible activity", () => {
+    const step = steps();
+    const active = { step_type: "agent_response", state: "ACTIVE" };
+    const done = { step_type: "agent_response", state: "DONE" };
+    expect(step({ ...active, step_index: 1, text_delta: " Checking", thinking_delta: "private" })).toEqual([]);
+    expect(step({ ...active, step_index: 2, text_delta: "Running" })).toEqual([]);
+    expect(step({ ...active, step_index: 1, conversation_id: newId, text_delta: " other conversation" })).toEqual([]);
+    expect(step({ ...done, step_index: 1, conversation_id: originalId, text_delta: " files.\n" })).toEqual([
+      { type: "local.activity", kind: "gemini.assistant", text: "Checking files." }
+    ]);
+    expect(step({ ...done, step_index: 2, text_delta: " checks." })).toEqual([
+      { type: "local.activity", kind: "gemini.assistant", text: "Running checks." }
+    ]);
+    expect(step({ ...done, step_index: 2, text_delta: " \n", thinking_delta: "private" })).toEqual([]);
+    expect(step({ ...active, step_index: 3, text_delta: "aborted commentary" })).toEqual([]);
+    expect(step({ ...done, state: "CANCELLED", step_index: 3 })).toEqual([]);
+    expect(step({ ...done, step_index: 3 })).toEqual([]);
+    for (const step_type of [undefined, "user_input", "system_message", "finish", "unknown"]) {
+      expect(step({ ...done, step_index: 4, step_type, text_delta: "private" })).toEqual([]);
+    }
+    expect(step({ ...done, step_index: "4", text_delta: "invalid" })).toEqual([]);
+    expect([...createGeminiActivity().handle(null)]).toEqual([]);
+  });
+
+  it("suppresses complete, partial, fenced and oversized structured handoffs", () => {
+    const step = steps();
+    const text = (index: number, state: string, text_delta: string) =>
+      step({ step_type: "agent_response", step_index: index, state, text_delta });
+    expect(text(1, "ACTIVE", '{"context_')).toEqual([]);
+    expect(text(1, "DONE", 'summary":"private"}')).toEqual([]);
+    expect(text(2, "DONE", JSON.stringify(handoff))).toEqual([]);
+    expect(text(3, "DONE", '```json\n{"context_summary":"unfinished')).toEqual([]);
+    expect(text(4, "ACTIVE", `{"info":"${"x".repeat(16_000)}`)).toEqual([]);
+    expect(text(4, "DONE", '","context_summary":"private"}')).toEqual([]);
+    expect(text(5, "DONE", "x".repeat(16_000))).toEqual([
+      { type: "local.activity", kind: "gemini.assistant", text: "x".repeat(16_000) }
+    ]);
+  });
+
+  it("shows start and output once per tool, including tools first seen on completion", () => {
+    const step = steps();
+    const command = {
+      step_index: 1, step_type: "tool", state: "ACTIVE", tool_name: "run_command",
+      tool_info: { name: "other_name", parameters: { CommandLine: "echo probe-ok" } }
+    };
+    expect(step(command)).toEqual([{ type: "local.activity", kind: "gemini.tool", text: "$ echo probe-ok" }]);
+    expect(step(command)).toEqual([]);
+    const finished = { step_index: 1, step_type: "tool", state: "DONE", tool_info: { output: "line one\r\nline two\r\n" } };
+    expect(step(finished)).toEqual([{
+      type: "local.activity", kind: "gemini.output", text: "run_command result\nline one\nline two"
+    }]);
+    expect(step(finished)).toEqual([]);
+    expect(step(command)).toEqual([]);
+    expect(step({ ...finished, step_index: 2, tool_info: { name: "read_file", parameters: { Path: "/project/file" } } }))
+      .toEqual([
+        { type: "local.activity", kind: "gemini.tool", text: "Read /project/file" },
+        { type: "local.activity", kind: "gemini.output", text: "read_file result (no output)" }
+      ]);
+    expect(step({ ...finished, step_index: 3, tool_name: "finish" })).toEqual([]);
+  });
+
+  it("labels parallel tool results with their own tool names", () => {
+    const step = steps();
+    const tool = { step_type: "tool", state: "ACTIVE" };
+    step({ ...tool, step_index: 1, tool_name: "read_file" });
+    step({ ...tool, step_index: 2, tool_name: "run_command" });
+    expect(step({ ...tool, step_index: 2, state: "FAILED", error: "Command failed\r\nSee log" })).toEqual([
+      { type: "local.activity", kind: "gemini.output.failed", text: "run_command failed\nCommand failed\nSee log" }
+    ]);
+    expect(step({ ...tool, step_index: 1, state: "DONE", tool_info: { output: "File contents" } })).toEqual([
+      { type: "local.activity", kind: "gemini.output", text: "read_file result\nFile contents" }
+    ]);
+    expect(step({ ...tool, step_index: 3, state: "CANCELLED", tool_name: "search_web" }).at(-1)).toEqual(
+      { type: "local.activity", kind: "gemini.output.failed", text: "search_web failed (no output)" }
+    );
+  });
+
+  it("renders todo markers and suppresses todo output", () => {
+    const step = steps();
+    const todos = {
+      step_index: 1, state: "ACTIVE", step_type: "tool", tool_name: "update_steps",
+      tool_info: { parameters: { steps: ["done", "completed", "in_progress", "pending", "skipped", "failed"]
+        .map(status => ({ status, title: status })) }, output: "Private tool output" }
+    };
+    expect(step(todos)).toEqual([{ type: "local.activity", kind: "gemini.todo",
+      text: "[x] done\n[x] completed\n[~] in_progress\n[ ] pending\n[-] skipped\n[!] failed" }]);
+    expect(step({ ...todos, state: "DONE" })).toEqual([]);
+    expect(step({ ...todos, step_index: 2, state: "DONE", tool_info: { parameters: { steps: [{ title: "Invalid" }] } } }))
+      .toEqual([{ type: "local.activity", kind: "gemini.tool", text: 'update_steps {"steps":[{"title":"Invalid"}]}' }]);
+  });
+
+  it.each([
+    { state: "ERROR" },
+    { state: "FAILED" },
+    { state: "CANCELLED" },
+    { tool_info: { is_error: true } },
+    { error: "Tool error" },
+    { tool_info: { output: "before\r\nCommand exited with code 10." } }
+  ])("marks failed tool output for %j", overrides => {
+    expect(steps()({ step_index: 1, step_type: "tool", tool_name: "run_command", state: "DONE", ...overrides })
+      .map(event => event.type === "local.activity" && event.kind)).toEqual(["gemini.tool", "gemini.output.failed"]);
+  });
+
+  it.each([
+    ["run_command", { CommandLine: "pwd", toolSummary: "Show working directory" }, "$ pwd\n# Show working directory"],
+    ["read_file", { Path: "/path", StartLine: 1, EndLine: 80 }, "Read /path#L1-80"],
+    ["read_file", { Path: "/path", StartLine: 4 }, "Read /path#L4"],
+    ["read_file", { Path: "/path", EndLine: 80 }, "Read /path#L1-80"],
+    ["write_file", { Path: "example.ts", Content: "one\ntwo" }, "Write example.ts (2 lines)"],
+    ["edit_file", { Path: "example.ts", Target: "old\nline", Replacement: "new\nline" },
+      "Edit example.ts\n- old\n- line\n+ new\n+ line"],
+    ["edit_file", { Path: "example.ts", Edits: [{ Target: "a", Replacement: "b" }, { Target: "c", Replacement: "d" }] },
+      "Edit example.ts (2 changes)"],
+    ["edit_file", { Path: "example.ts", Target: "remove me", Replacement: "" }, "Edit example.ts\n- remove me"],
+    ["search_web", { Query: "weather" }, "Search the web weather"],
+    ["invoke_subagent", { Role: "Reviewer", TypeName: "code-review", Prompt: "Review the patch" },
+      "Invoke subagent Reviewer (code-review)\nReview the patch"],
+    ["invoke_subagent", { TypeName: "code-review" }, "Invoke subagent code-review"],
+    ["manage_task", { Action: "update", TaskId: "task-1" }, "Manage task update task-1"],
+    ["schedule", { CronExpression: "0 9 * * *", DurationSeconds: 3600, Prompt: "Check again" },
+      "Schedule 0 9 * * * (3600s)\nCheck again"],
+    ["unrecognized_tool", { example: "value" }, 'unrecognized_tool {"example":"value"}'],
+    ["unrecognized_tool", {}, "unrecognized_tool"]
+  ])("describes %s concisely", (name, parameters, text) => {
+    expect(steps()({ step_index: 1, step_type: "tool", state: "ACTIVE", tool_info: { name, parameters } }))
+      .toEqual([{ type: "local.activity", kind: "gemini.tool", text }]);
+  });
+
+  it("bounds tool descriptions and result previews", () => {
+    const step = steps();
+    const start = { step_index: 1, step_type: "tool", state: "ACTIVE", tool_name: "run_command" };
+    const result = { ...start, state: "DONE" };
+    expect(step({ ...start, tool_info: { parameters: { CommandLine: "c".repeat(2000) } } })).toEqual([
+      { type: "local.activity", kind: "gemini.tool", text: `$ ${"c".repeat(1197)}…` }
+    ]);
+    expect(step({ ...result, tool_info: { output: "a".repeat(2000) } })).toEqual([
+      { type: "local.activity", kind: "gemini.output", text: `run_command result\n${"a".repeat(1499)}…` }
+    ]);
+    expect(step({ ...result, step_index: 2, tool_info: { output: `${"output\n".repeat(40)}hidden` } }).at(-1)).toEqual(
+      { type: "local.activity", kind: "gemini.output", text: `run_command result\n${"output\n".repeat(29)}…` }
+    );
+    expect(step({ ...start, step_index: 3, tool_name: "custom", tool_info: { parameters: { text: "a".repeat(2000) } } }))
+      .toEqual([{ type: "local.activity", kind: "gemini.tool", text: `custom {"text":"${"a".repeat(1183)}…` }]);
+  });
+});
 
 describe.skipIf(process.platform === "win32")("Gemini Antigravity runtime", () => {
   const cleanups: (() => Promise<void>)[] = [];
@@ -64,7 +263,7 @@ describe.skipIf(process.platform === "win32")("Gemini Antigravity runtime", () =
     for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
   });
 
-  async function fixture(scenario = "normal", userInstall = false) {
+  async function fixture(scenario = "normal", userInstall = false, afterResultExitMs?: number) {
     const dir = await mkdtemp(join(tmpdir(), "tmatrix-gemini-test-"));
     cleanups.push(() => rm(dir, { recursive: true, force: true }));
     const executable = join(dir, "fake-agy.mjs");
@@ -78,7 +277,8 @@ describe.skipIf(process.platform === "win32")("Gemini Antigravity runtime", () =
       await mkdir(userBin, { recursive: true });
       await symlink(executable, join(userBin, "agy"));
     }
-    const runtime = adapter.create({
+    const warn = vi.fn();
+    const context = {
       environment: {
         HOME: home,
         PATH: bin,
@@ -89,8 +289,11 @@ describe.skipIf(process.platform === "win32")("Gemini Antigravity runtime", () =
         NEW_ID: newId,
         HANDOFF: JSON.stringify(handoff)
       },
-      logger: { warn() {}, error() {} }
-    });
+      logger: { warn, error() {} }
+    };
+    const runtime = afterResultExitMs === undefined
+      ? adapter.create(context)
+      : createGeminiRuntime(context, executable, afterResultExitMs);
     cleanups.push(() => runtime.close());
     const options: RuntimeThreadOptions = {
       model,
@@ -104,7 +307,7 @@ describe.skipIf(process.platform === "win32")("Gemini Antigravity runtime", () =
     };
     const calls = async () => (await readFile(join(dir, "calls"), "utf8"))
       .trimEnd().split("\n").map(line => JSON.parse(line));
-    return { runtime, options, calls };
+    return { runtime, options, calls, warn };
   }
 
   async function collect(
@@ -116,6 +319,57 @@ describe.skipIf(process.platform === "win32")("Gemini Antigravity runtime", () =
     for await (const event of (await thread.runStreamed(input, turn)).events) result.push(event);
     return result;
   }
+
+  it("streams local Gemini commentary and tools while the child is still working", async () => {
+    const { runtime, options } = await fixture("live");
+    const { events } = await runtime.startThread(options).runStreamed("Prompt", { outputSchema });
+    await expect(events.next()).resolves.toMatchObject({ value: { type: "thread.started" } });
+    await expect(events.next()).resolves.toMatchObject({ value: { type: "turn.started" } });
+    for (const [kind, text] of [
+      ["gemini.assistant", "Checking files."],
+      ["gemini.tool", "$ echo probe-ok\n# Check command output"],
+      ["gemini.output", "run_command result\nCommand exited with code 0.\nprobe-ok"]
+    ]) {
+      await expect(events.next()).resolves.toEqual({ value: { type: "local.activity", kind, text }, done: false });
+    }
+    await events.return(undefined);
+  }, 2000);
+
+  it.each(["linger", "linger-closed-output"])("stops %s after its successful result", async scenario => {
+    const { runtime, options, calls, warn } = await fixture(scenario, false, 30);
+    expect((await collect(runtime.startThread(options))).at(-1)?.type).toBe("turn.completed");
+    expect(warn).toHaveBeenCalledExactlyOnceWith(
+      { event: "gemini.stopped_after_result" },
+      "Antigravity CLI stayed open after its final result; stopping it"
+    );
+    const [launch] = await calls();
+    expect(() => process.kill(launch.pid, 0)).toThrow();
+  }, 2000);
+
+  it.each([
+    ["auth", "Antigravity CLI authentication failed. Check the worker account's agy sign-in or API credentials."],
+    ["invalid-model", "Antigravity CLI rejected the configured model. Run agy models as the worker account and select a listed model ID."],
+    ["waiting", "Antigravity CLI is waiting for input. Check the worker account's native agy permissions and provide any required context before retrying."],
+    ["denied", "Antigravity CLI denied Bash because the tool needed approval that an unattended run cannot give. Check the worker account's agy permissions before retrying."],
+    ["vendor-error", "Antigravity CLI ended the turn with an error"]
+  ])("preserves the exact %s error after stopping a lingering child", async (scenario, message) => {
+    const { runtime, options, warn } = await fixture(`${scenario}:linger`, false, 30);
+    await expect(collect(runtime.startThread(options))).rejects.toHaveProperty("message", message);
+    expect(warn).toHaveBeenCalledWith({ event: "gemini.stopped_after_result" }, expect.any(String));
+  });
+
+  it("logs a clipped diagnostic for a failed turn without changing its error message", async () => {
+    const { runtime, options, warn } = await fixture("vendor-error");
+    await expect(collect(runtime.startThread(options))).rejects.toHaveProperty(
+      "message", "Antigravity CLI ended the turn with an error"
+    );
+    expect(warn).toHaveBeenCalledExactlyOnceWith({
+      event: "gemini.turn_error",
+      exit_code: 1,
+      result_status: "ERROR",
+      result_error: `${"synthetic private diagnostic ".repeat(17)}synthet`
+    }, "Antigravity CLI ended the turn with an error");
+  });
 
   it("runs the pinned model in the selected cwd and emits only the completed structured handoff", async () => {
     const { runtime, options, calls } = await fixture();
@@ -265,6 +519,69 @@ describe.skipIf(process.platform === "win32")("Gemini Antigravity runtime", () =
       `Original prompt\n\nLocal image attachments (inspect these files):\n@${join(stagedPath, "image-1.png")}`
     );
     await expect(readdir(stagedPath)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it.each(["normal", "wrong-result"])("shares one workspace for MCP tools and attachments and cleans it up after a %s turn", async scenario => {
+    const { runtime, options, calls } = await fixture(scenario);
+    const source = join(options.workingDirectory, "example.png");
+    await writeFile(source, "Fixture image bytes");
+    const receipt = { status: "uploaded", url: "/api/uploads/images/markdown-images/task/12345678-1234-4234-8234-123456789abc.png" } as const;
+    const uploadImage = vi.fn(async () => receipt);
+    const thread = runtime.startThread({ ...options, uploadImage, postStatusUpdate: async () => ({ status: "posted" }) });
+    const { events } = await thread.runStreamed([
+      { type: "text", text: "Upload the fixture image" }, { type: "local_image", path: source }
+    ], { outputSchema });
+    const drain = async () => { for await (const _event of events) { /* drain */ } };
+    if (scenario === "normal") await drain();
+    else await expect(drain()).rejects.toThrow("returned an invalid result");
+
+    const [launch, prompt] = await calls();
+    expect(launch.args.filter((arg: string) => arg === "--add-dir")).toEqual(["--add-dir"]);
+    const stagedPath = launch.args[launch.args.indexOf("--add-dir") + 1];
+    expect(prompt.image).toBe("Fixture image bytes");
+    expect(uploadImage.mock.calls).toEqual([[join(stagedPath, "image-1.png")]]);
+    expect(prompt.mcp["tmatrix-status"].receipt).toEqual({ status: "posted" });
+    expect(prompt.mcp["tmatrix-upload"].receipt).toEqual(receipt);
+    await expect(readdir(stagedPath)).rejects.toMatchObject({ code: "ENOENT" });
+    await runtime.close();
+    await expect(fetch(prompt.mcp["tmatrix-status"].url)).rejects.toThrow();
+    await expect(fetch(prompt.mcp["tmatrix-upload"].url)).rejects.toThrow();
+  });
+
+  it("offers the task edit and permission tools in the MCP config and closes their servers", async () => {
+    const { runtime, options, calls } = await fixture();
+    const applied = { status: "applied", task_id: "task-40", task_label: "RENEW-40", edits_used: 1, edits_free_limit: 20 } as const;
+    const editTask = vi.fn<NonNullable<RuntimeThreadOptions["editTask"]>>().mockResolvedValue(applied);
+    const requestPermission = vi.fn<NonNullable<RuntimeThreadOptions["requestPermission"]>>().mockResolvedValue({ status: "approved" });
+    const thread = runtime.startThread({ ...options, editTask, requestPermission });
+    expect((await collect(thread)).at(-1)?.type).toBe("turn.completed");
+    const [launch, prompt] = await calls();
+    expect(Object.keys(prompt.mcp)).toEqual(["tmatrix-tasks", "tmatrix-permission"]);
+    expect(prompt.mcp["tmatrix-tasks"].receipt).toEqual(applied);
+    expect(prompt.mcp["tmatrix-permission"].receipt).toEqual({ status: "approved" });
+    expect(editTask.mock.calls).toEqual([[{ type: "create_task", title: "Follow up", project: "RENEW" }]]);
+    expect(requestPermission.mock.calls).toEqual([[{ message: "Queue 30 renewal tasks.", edits: 30, ai_runs: 30 }]]);
+    await expect(readdir(launch.args[launch.args.indexOf("--add-dir") + 1])).rejects.toMatchObject({ code: "ENOENT" });
+    await runtime.close();
+    await expect(fetch(prompt.mcp["tmatrix-tasks"].url)).rejects.toThrow();
+    await expect(fetch(prompt.mcp["tmatrix-permission"].url)).rejects.toThrow();
+  });
+
+  it("keeps the status tool available when the upload server fails to start", async () => {
+    vi.spyOn(uploadMcp, "startImageUploadMcp").mockRejectedValue(new Error("Private bind failure"));
+    const { runtime, options, calls, warn } = await fixture();
+    const thread = runtime.startThread({
+      ...options, uploadImage: async () => ({ status: "failed", message: "unavailable" }),
+      postStatusUpdate: async () => ({ status: "posted" })
+    });
+    expect((await collect(thread)).at(-1)?.type).toBe("turn.completed");
+    const [launch, prompt] = await calls();
+    expect(Object.keys(prompt.mcp)).toEqual(["tmatrix-status"]);
+    expect(prompt.mcp["tmatrix-status"].receipt).toEqual({ status: "posted" });
+    expect(warn).toHaveBeenCalledExactlyOnceWith({ event: "image.upload_action_unavailable" }, expect.any(String));
+    await expect(readdir(launch.args[launch.args.indexOf("--add-dir") + 1])).rejects.toMatchObject({ code: "ENOENT" });
+    await runtime.close();
+    await expect(fetch(prompt.mcp["tmatrix-status"].url)).rejects.toThrow();
   });
 
   it("stops an aborted process and preserves the caller's cancellation reason", async () => {

@@ -7,9 +7,10 @@ import { ConversationStore } from "../src/conversation-store.js";
 import { RunCancellationError } from "../src/errors.js";
 import { nullLogger } from "../src/logger.js";
 import { Metrics } from "../src/metrics.js";
+import type { RuntimeThreadOptions } from "../src/runtime-adapter.js";
 import { TicketRunner, type CodexLike, type WorkerThreadEvent, resumedCommentPrompt } from "../src/runner.js";
-import type { Ticket, TicketResult } from "../src/types.js";
-import { deferred, makeTicket } from "./helpers.js";
+import { ticketSchema, type Ticket, type TicketResult } from "../src/types.js";
+import { deferred, makeTicket, statusUpdateBinding } from "./helpers.js";
 
 const directories: string[] = [];
 afterEach(async () => { await Promise.all(directories.splice(0).map((path) => rm(path, { recursive: true, force: true }))); });
@@ -29,6 +30,7 @@ function harness(store: ConversationStore, options: {
   replacementThreadId?: string;
   beforeTurn?: (id: string) => Promise<void>;
   close?: () => Promise<void>;
+  supportsRecheck?: boolean;
 } = {}) {
   const threadSettings: unknown[] = [];
   const calls: { kind: "start" | "resume"; id: string }[] = [];
@@ -55,7 +57,10 @@ function harness(store: ConversationStore, options: {
           yield { type: "turn.failed", error: { message: "Temporary runtime failure" } };
           return;
         }
-        yield { type: "item.completed", item: { id: "result", type: "agent_message", text: JSON.stringify({ outcome: "AI_DONE", context_summary: "Saved handoff", user_message: "Ready." }) } };
+        yield { type: "item.completed", item: { id: "result", type: "agent_message", text: JSON.stringify({
+          outcome: "AI_DONE", context_summary: "Saved handoff", user_message: "Ready.",
+          ...(options.supportsRecheck ? { recheck_after_minutes: null } : {})
+        }) } };
         yield { type: "turn.completed", usage: { input_tokens: 1, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 1, reasoning_output_tokens: 0 } };
       })() };
     }
@@ -108,15 +113,111 @@ describe("conversation continuity across worker tickets", () => {
     expect(run.calls).toEqual([{ kind: "resume", id: "saved-thread" }]);
   });
 
-  it("resumes a server task route without local comment links and reports its current reference", async () => {
+  it.each([true, false])("resumes a server task route without local comment links (recheck: %s)", async (supportsRecheck) => {
     const store = (await stores())();
     const conversation = store.reference("server-thread");
-    const run = harness(store, { history: { conversation, trigger_comment: { id: "trigger", content: "Continue" } } });
-    await run.runner.run({ ...ticket("explicit"), conversation, trigger_comment_id: "trigger" }, { runId: "explicit", recovered: false });
+    const run = harness(store, { supportsRecheck, history: { conversation, trigger_comment: { id: "trigger", content: "Continue" } } });
+    await run.runner.run({ ...ticket("explicit"), conversation, trigger_comment_id: "trigger", supports_recheck: supportsRecheck }, { runId: "explicit", recovered: false });
     expect(run.calls).toEqual([{ kind: "resume", id: "server-thread" }]);
-    expect(run.prompts[0]).toBe(resumedCommentPrompt("", "Continue"));
-    expect(run.prompts[0]).toContain("Nobody can reply to you while this run is in progress.");
+    expect(run.prompts[0]).toBe(resumedCommentPrompt("", "Continue", false, supportsRecheck));
+    expect(run.prompts[0]).toContain("only a returned handoff can ask");
+    expect(String(run.prompts[0]).includes('Never ask the human to reply "continue"')).toBe(supportsRecheck);
+    expect(String(run.prompts[0]).includes("return AI_RECHECK with recheck_after_minutes")).toBe(supportsRecheck);
+    expect(run.prompts[0]).toContain("close_task");
     expect(run.results[0]?.conversation).toEqual(conversation);
+  });
+
+  it.each([true, false])("resumes a scheduled recheck with status updates enabled: %s", async (statusUpdates) => {
+    const store = (await stores())();
+    const conversation = store.reference("scheduled-thread");
+    const history = {
+      conversation,
+      task: { description: "The deployment now targets the staging region." },
+      trigger_comment: { id: "19", content: "Look for the deployment." }
+    };
+    const run = harness(store, { supportsRecheck: true, history });
+    const base = ticket("scheduled");
+    const wake = ticketSchema.parse({
+      ...base,
+      task_id: "42",
+      conversation,
+      trigger_comment_id: "19",
+      supports_recheck: true,
+      recheck: { attempt: 2, max_attempts: 6, scheduled_at: null, future_field: true },
+      endpoints: { ...base.endpoints, ...(statusUpdates ? { status_update: statusUpdateBinding } : {}) }
+    });
+
+    await run.runner.run(wake, { runId: "scheduled", recovered: false });
+
+    expect(run.calls).toEqual([{ kind: "resume", id: "scheduled-thread" }]);
+    const prompt = String(run.prompts[0]);
+    expect(prompt.split("\n").slice(0, 2)).toEqual([
+      "# Scheduled recheck (attempt 2 of 6)",
+      "This is the automatic recheck you scheduled earlier in this conversation. No new human input arrived. Check what you were waiting for, continue the work, then return the required structured handoff."
+    ]);
+    expect(prompt).not.toContain("# New human comment on this task");
+    expect(prompt).not.toContain("Look for the deployment.");
+    expect(prompt).toContain("# Updated task context");
+    expect(prompt).toContain("The deployment now targets the staging region.");
+    expect(prompt.includes("## Status updates\nWhile you work you can call `post_status_update`")).toBe(statusUpdates);
+    expect(prompt).toContain([
+      "Set close_task to true only with AI_DONE and an explicit request in the latest human instructions to close or complete the task.",
+      'Never ask the human to reply "continue", to wait, or to come back later.'
+    ].join("\n"));
+    expect(prompt).toContain("Keep user_message concise: explain what changed and why");
+    expect(run.results[0]).toMatchObject({ status: "completed", outcome: "AI_DONE", conversation });
+  });
+
+  it.each([true, false])("resumes a scheduled recheck with task edits and permission requests enabled: %s", async (enabled) => {
+    const store = (await stores())();
+    const conversation = store.reference("scheduled-thread");
+    const run = harness(store, { supportsRecheck: true, history: { conversation } });
+    Object.assign(run.api, { applyTaskAction: vi.fn(), requestPermission: vi.fn(), permissionStatus: vi.fn() });
+    const base = ticket("scheduled");
+    const actions = "POST https://tasks.example.test/api/v1/ai/tickets/scheduled";
+    const wake = ticketSchema.parse({
+      ...base, task_id: "42", conversation, supports_recheck: true,
+      recheck: { attempt: 2, max_attempts: 6, scheduled_at: null },
+      endpoints: { ...base.endpoints, ...(enabled ? {
+        task_action: `${actions}/task-actions`, permission_request: `${actions}/permission-requests`,
+        permission_status: `${actions}/permission-requests/status`
+      } : {}) }
+    });
+
+    await run.runner.run(wake, { runId: "scheduled", recovered: false });
+
+    const prompt = String(run.prompts[0]);
+    expect(prompt.split("\n")[0]).toBe("# Scheduled recheck (attempt 2 of 6)");
+    expect(prompt.includes("## Editing other tasks\nCall `edit_task` to change or create another task in this workspace")).toBe(enabled);
+    expect(prompt.includes("## Asking permission\nStarting, queueing or stopping AI runs on other tasks (`queue_ai`, `cancel_ai`)")).toBe(enabled);
+    expect(typeof (run.threadSettings[0] as RuntimeThreadOptions).editTask).toBe(enabled ? "function" : "undefined");
+    expect(typeof (run.threadSettings[0] as RuntimeThreadOptions).requestPermission).toBe(enabled ? "function" : "undefined");
+  });
+
+  it("starts a scheduled recheck from full ticket instructions and history without a resumable thread", async () => {
+    const store = (await stores())();
+    const run = harness(store, {
+      supportsRecheck: true,
+      history: { trigger_comment: { id: "19", content: "Look for the deployment." } }
+    });
+    const wake = ticketSchema.parse({
+      ...ticket("scheduled-fresh"),
+      task_id: "42",
+      instructions: "This is a scheduled recheck. Check the deployment.",
+      trigger_comment_id: "19",
+      supports_recheck: true,
+      recheck: { attempt: 3, max_attempts: 6, due_at: "2026-12-06T00:10:00Z" }
+    });
+
+    await run.runner.run(wake, { runId: "scheduled-fresh", recovered: false });
+
+    expect(run.calls).toEqual([{ kind: "start", id: "conversation-root" }]);
+    const prompt = String(run.prompts[0]);
+    expect(prompt.split("\n").slice(0, 2)).toEqual(["# AI Worker ticket", "Ticket ID: scheduled-fresh"]);
+    expect(prompt).toContain("## Ticket instructions\nThis is a scheduled recheck. Check the deployment.");
+    expect(prompt).toContain('"recheck": {\n    "attempt": 3,\n    "max_attempts": 6,\n    "due_at": "2026-12-06T00:10:00Z"\n  }');
+    expect(prompt).toContain("Look for the deployment.");
+    expect(run.results[0]).toMatchObject({ status: "completed", outcome: "AI_DONE" });
   });
 
   it("uses full recovery on a foreign server route instead of the old local task route", async () => {

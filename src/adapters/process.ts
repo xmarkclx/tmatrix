@@ -88,6 +88,10 @@ export class RuntimeProcess {
     this.child.stdin.end();
   }
 
+  get pid(): number | undefined {
+    return this.child.pid;
+  }
+
   get inputFailed(): boolean {
     return this.transportError;
   }

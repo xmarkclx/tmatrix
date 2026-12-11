@@ -8,6 +8,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"strings"
 	"testing"
+	"time"
 	"tmatrix/internal/backend"
 )
 
@@ -115,11 +116,54 @@ func TestQueuedSteeringDoesNotInventReceiptOrRevision(t *testing.T) {
 	if b.worker != "a" || b.message != "Please check keyboard focus" {
 		t.Fatal("wrong conversation/message")
 	}
-	if !strings.Contains(m.notice, "queued") || strings.Contains(m.notice, "received by runtime") || m.worker().InputRevision != 2 {
+	if m.notice != "Message queued; follow runtime delivery in activity." || m.worker().InputRevision != 2 {
 		t.Fatal("invented receipt/revision")
 	}
 	if m.composing || m.composer.Value() != "" {
 		t.Fatal("successful send retained editor")
+	}
+}
+func TestQueuedGeminiSteeringRefreshesActivityImmediately(t *testing.T) {
+	m, b := testModel()
+	b.snapshot.Workers[0].WorkerType = "gemini"
+	next, _ := m.Update(snapshotMsg{snapshot: b.snapshot})
+	m = next.(Model)
+	m, _ = press(m, "enter")
+	m, _ = press(m, "Review the layout")
+	m, send := press(m, "enter")
+	if send == nil {
+		t.Fatal("message was not sent")
+	}
+	next, refresh := m.Update(send())
+	m = next.(Model)
+	if m.notice != "Message queued for the next Gemini turn; follow delivery in activity." {
+		t.Fatalf("incorrect send notice: %q", m.notice)
+	}
+	if refresh == nil {
+		t.Fatal("successful send did not request an immediate snapshot")
+	}
+	b.snapshot.Workers[0].Activity = append(b.snapshot.Workers[0].Activity, backend.Activity{
+		Sequence: 2, Kind: "steering.queued", SteeringID: "s1",
+		Text: "Review the layout\n\nMessage queued for the next turn.",
+	})
+	next, extraPoll := m.Update(refresh())
+	m = next.(Model)
+	if view := m.View(); !strings.Contains(view, "Review the layout") || !strings.Contains(view, "Message queued for the next turn.") {
+		t.Fatalf("refreshed view has no queued steering card: %q", view)
+	}
+	if extraPoll != nil {
+		t.Fatal("steering refresh started another polling loop")
+	}
+}
+func TestPeriodicWorkerRefreshSchedulesNextTick(t *testing.T) {
+	m, _ := testModel()
+	_, poll := m.Update(tickMsg(time.Now()))
+	if poll == nil {
+		t.Fatal("tick did not request a snapshot")
+	}
+	_, nextTick := m.Update(poll())
+	if nextTick == nil {
+		t.Fatal("periodic snapshot did not schedule the next tick")
 	}
 }
 func TestStopRequiresConfirmationAndRetainsRuntimeState(t *testing.T) {
@@ -267,7 +311,7 @@ func TestIntakeAndDetachDoNotStopWorkers(t *testing.T) {
 
 func TestFailedAndUnknownSteeringNeverLookQueued(t *testing.T) {
 	for _, status := range []string{"failed", "future_status"} {
-		label := steeringLabel(status)
+		label := steeringLabel(status, "gemini")
 		if strings.Contains(label, "queued") || strings.Contains(label, "received by runtime") {
 			t.Fatal(label)
 		}

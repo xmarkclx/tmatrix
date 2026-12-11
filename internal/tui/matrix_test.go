@@ -50,6 +50,18 @@ func TestMatrixReplayAndExit(t *testing.T) {
 		t.Fatal("stale timer advanced new replay")
 	}
 }
+
+func TestMatrixGeminiQueuedSteeringShowsNextTurn(t *testing.T) {
+	m, b := testModel()
+	b.snapshot.Workers[0].WorkerType = "gemini"
+	m, _ = press(m, "m")
+	b.snapshot.Workers[0].Steering = []backend.Steering{{ID: "local-1", Status: "queued", Message: "Review the layout"}}
+	next, _ := m.Update(snapshotMsg{snapshot: b.snapshot})
+	m = next.(Model)
+	if pending := strings.Join(m.matrix.pending, "\n"); !strings.Contains(pending, "Message queued for the next turn.") {
+		t.Fatalf("matrix queued steering has the wrong timing: %q", pending)
+	}
+}
 func TestMatrixPacingAndWrapping(t *testing.T) {
 	now := time.Now()
 	slow := matrixPlayback{rate: 2, lastFrame: now, pending: []string{"one", "two", "three"}}
