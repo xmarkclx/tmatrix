@@ -9,7 +9,7 @@ import { readGeminiQuota } from "../src/adapters/gemini/quota.js";
 import type { ReadRuntimeQuota } from "../src/runtime-adapter.js";
 
 type Command = "usage" | "credits";
-type Attempt = { output?: unknown; code?: number; stall?: boolean; oversized?: boolean; delayMs?: number };
+type Attempt = { output?: unknown; code?: number; stall?: boolean; oversized?: boolean; signedOut?: boolean; delayMs?: number };
 type Fixtures = Record<Command, Attempt | Attempt[]>;
 type Invocation = { pid: number; cwd: string; home: string; log: string; leaked: boolean; printTimeout: string };
 
@@ -68,7 +68,10 @@ appendFileSync(history, JSON.stringify({
     .some(key => process.env[key] !== undefined)
 }) + "\\n");
 if (!config) process.exit(1);
-if (config.oversized) {
+if (config.signedOut) {
+  process.stderr.write("Authentication required. Please visit the URL to log in:\\n");
+  setInterval(() => {}, 1000);
+} else if (config.oversized) {
   process.stdout.write("é".repeat(100000));
   setInterval(() => {}, 1000);
 } else if (config.stall) setInterval(() => {}, 1000);
@@ -358,6 +361,17 @@ else setTimeout(() => {
   it("omits a display when agy is missing", async () => {
     const { read } = await fixture();
     await expect(read()).resolves.toEqual({ plan: "unknown" });
+  });
+
+  it("identifies a signed-out CLI and stops its login prompt", async () => {
+    const { read, directory } = await fixture({ usage: { signedOut: true }, credits: { stall: true } });
+    await expect(read()).resolves.toEqual({
+      plan: "unknown", authenticated: false,
+      display: { plan_remaining_percent: null, plan_resets_at: null, credits: { kind: "unavailable" } }
+    });
+    const [child] = await invocations(directory, "usage");
+    expect(child).toBeDefined();
+    expect(() => process.kill(child!.pid, 0)).toThrow(/ESRCH/);
   });
 
   it("stops both live processes and removes their working directories on cancellation", async () => {
