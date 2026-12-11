@@ -62,7 +62,8 @@ export async function chooseFundingRoute({ model, provider, accounts, cursors, s
   }
 
   const loggedIn = readings.filter(({ quota }) => quota.authenticated !== false);
-  const usable = loggedIn.filter(({ quota }) => quota.plan !== "exhausted" && usedPercent(quota) !== 100);
+  const usable = loggedIn.filter(({ quota }) => quota.plan !== "exhausted" &&
+    ((provider === "codex" && quota.plan === "available") || usedPercent(quota) !== 100));
   const selected = usable.find(({ account }) => account === preferred) ?? leastUsed(usable, provider, cursors);
   if (selected) return route(selected.account, provider === "codex" && selected.quota.plan === "available" ? "plan" : undefined);
   if (provider === "codex") {
@@ -121,7 +122,7 @@ export async function selectAccountRuntime(options: {
     accounts: async () => ({
       readings: await Promise.all(accounts.map(account => {
         const probe = readQuota ?? (checkLogin ? async (): Promise<RuntimeQuota> =>
-          await checkLogin(account.environment) ? { plan: "unknown" } : { plan: "unavailable", authenticated: false }
+          await checkLogin(account.environment) ? { plan: "unknown" } : { plan: "unavailable", authenticated: false as const }
         : undefined);
         return probeAccount(account, probe, { cwd, model, ...(signal ? { signal } : {}) });
       })),

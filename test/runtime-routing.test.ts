@@ -143,6 +143,10 @@ describe("account funding", () => {
     await expect(choose([exhausted, measured("work", 40), measured("backup", 10)])).resolves.toEqual({
       provider: "codex", account: "work", funding: "plan"
     });
+    await expect(choose([exhausted, reading("work", {
+      plan: "available", usedPercent: 100,
+      display: { plan_remaining_percent: 0, plan_resets_at: null, credits: { kind: "disabled" } }
+    })])).resolves.toEqual({ provider: "codex", account: "work", funding: "plan" });
     await expect(choose([exhausted, reading("work", { plan: "unknown" })])).resolves.toEqual({ provider: "codex", account: "work" });
     await expect(choose([exhausted, reading("work", { plan: "exhausted", credits: false })])).resolves.toEqual({
       provider: "codex", account: "default", funding: "credits"
