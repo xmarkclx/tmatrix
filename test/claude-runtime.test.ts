@@ -212,7 +212,7 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
     }
   });
 
-  it("rejects the entire turn when the prepared attachments exceed the combined size limit", async () => {
+  it("leaves out an attachment over the combined size limit and still runs the turn", async () => {
     const { dir, runtime, options, calls } = await fixture();
     const first = join(dir, "first.png");
     const second = join(dir, "second.png");
@@ -224,8 +224,12 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
         { type: "local_image", path: first },
         { type: "local_image", path: second }
       ], { outputSchema });
-      await expect(collect(turn.events)).rejects.toMatchObject({ code: "CLAUDE_ATTACHMENT_INVALID" });
-      await expect(calls()).rejects.toMatchObject({ code: "ENOENT" });
+      expect((await collect(turn.events)).at(-1)).toMatchObject({ type: "turn.completed" });
+      const content = ((await calls())[0] as { content: Array<{ type: string; text?: string }> }).content;
+      expect(content.map(entry => entry.type)).toEqual(["text", "image", "text"]);
+      expect(content[2]!.text).toBe(
+        "1 attached image was not included because Claude Code could not read it or the image size limit was exceeded."
+      );
     } finally {
       await runtime.close();
     }

@@ -33,7 +33,7 @@ import { ImageUploader } from "./image-uploads.js";
 import { TaskEditor } from "./task-edits.js";
 import { PermissionRequester } from "./permission-requests.js";
 import { deliverResult } from "./result-delivery.js";
-import { prepareCodexInput } from "./adapters/codex/prepare-input.js";
+import { withImageLinkNote } from "./helpers/image-links.js";
 import { conversationReferenceSchema } from "./types.js";
 import { isProvider, providers, type Provider } from "./runtime-routing.js";
 import type {
@@ -230,7 +230,6 @@ export class TicketRunner {
   private readonly logger: Logger;
   private readonly metrics: Metrics;
   private readonly fallbackWorkingDirectory: string;
-  private readonly fetch: typeof globalThis.fetch;
   private readonly conversationStore: ConversationStore | undefined;
 
   constructor(options: {
@@ -243,7 +242,6 @@ export class TicketRunner {
     logger: Logger;
     metrics: Metrics;
     workingDirectory?: string;
-    fetch?: typeof globalThis.fetch;
     conversationStore?: ConversationStore;
   }) {
     const factory = options.runtimeFactory ?? options.codexFactory;
@@ -256,7 +254,6 @@ export class TicketRunner {
     this.logger = options.logger.child({ component: "ticket_runner" });
     this.metrics = options.metrics;
     this.fallbackWorkingDirectory = options.workingDirectory ?? DEFAULT_WORKING_DIRECTORY;
-    this.fetch = options.fetch ?? globalThis.fetch;
     this.conversationStore = options.conversationStore;
   }
 
@@ -789,48 +786,28 @@ export class TicketRunner {
     warning?: ReturnType<typeof createSecurityWarningReporter>,
     statusUpdates?: StatusUpdateReporter
   ): Promise<TurnOutcome> {
-    const endpoint = ticket.endpoints.history.replace(/^GET\s+/i, "");
-    const prepared = await prepareCodexInput(text, {
-      origin: new URL(endpoint).origin,
-      fetch: this.fetch,
-      ...(signal ? { signal } : {})
-    });
-    log.info({
-      event: "codex.images_prepared",
-      attached_images: prepared.attachedImages,
-      skipped_images: prepared.skippedImages
-    }, "Prepared Markdown image inputs for the runtime");
-
-    let fallback: Awaited<ReturnType<typeof prepareCodexInput>> | undefined;
+    const origin = new URL(ticket.endpoints.history.replace(/^GET\s+/i, "")).origin;
     const missingConversationInput = missingConversationText === undefined ? undefined : async () => {
-      fallback = await prepareCodexInput(missingConversationText, {
-        origin: new URL(endpoint).origin, fetch: this.fetch, ...(signal ? { signal } : {})
-      });
       await observe?.({ kind: "prompt.prepared", text: missingConversationText, input_revision: ticket.input_revision ?? 0 });
       warning?.submitInput(missingConversationText);
-      return fallback.input;
+      return withImageLinkNote(missingConversationText, origin);
     };
-    try {
-      warning?.submitInput(text);
-      return await this.runTurn(
-        thread,
-        prepared.input,
-        log,
-        reporter,
-        provider,
-        signal,
-        observe,
-        localSteeringId,
-        missingConversationInput,
-        steering,
-        ticket,
-        warning,
-        statusUpdates
-      );
-    } finally {
-      await prepared.cleanup();
-      await fallback?.cleanup();
-    }
+    warning?.submitInput(text);
+    return this.runTurn(
+      thread,
+      withImageLinkNote(text, origin),
+      log,
+      reporter,
+      provider,
+      signal,
+      observe,
+      localSteeringId,
+      missingConversationInput,
+      steering,
+      ticket,
+      warning,
+      statusUpdates
+    );
   }
 
   /** Runs one structured runtime turn and relays its safe progress events. */
@@ -859,32 +836,21 @@ export class TicketRunner {
     let live: LiveSteering | undefined;
     if (steer && steering && ticket) {
       const deliver = async (text: string, remote?: SteeringEvent) => {
-        const preparationOptions = {
-          origin: new URL(ticket.endpoints.history.replace(/^GET\s+/i, "")).origin,
-          fetch: this.fetch, ...(signal ? { signal } : {})
-        };
-        let prepared: Awaited<ReturnType<typeof prepareCodexInput>>;
+        const origin = new URL(ticket.endpoints.history.replace(/^GET\s+/i, "")).origin;
+        if (remote && steering.mailbox.latestRevision !== remote.input_revision) return;
+        const restoreInput = warning?.submitInput(text);
+        let accepted: boolean;
         try {
-          prepared = await prepareCodexInput(text, preparationOptions);
+          accepted = await steer(withImageLinkNote(text, origin), signal ? { signal } : {});
         } catch (cause) {
-          throw new NotSentError("Steering input was not sent", { cause });
+          if (cause instanceof NotSentError) restoreInput?.();
+          throw cause;
         }
-        try {
-          if (remote && steering.mailbox.latestRevision !== remote.input_revision) return;
-          const restoreInput = warning?.submitInput(text);
-          let accepted: boolean;
-          try {
-            accepted = await steer(prepared.input, signal ? { signal } : {});
-          } catch (cause) {
-            if (cause instanceof NotSentError) restoreInput?.();
-            throw cause;
-          }
-          if (!accepted) restoreInput?.();
-          if (accepted && remote) {
-            acceptedRemote = { event: remote, sawWork: false };
-          }
-          return accepted;
-        } finally { await prepared.cleanup(); }
+        if (!accepted) restoreInput?.();
+        if (accepted && remote) {
+          acceptedRemote = { event: remote, sawWork: false };
+        }
+        return accepted;
       };
       live = new LiveSteering({
         mailbox: steering.mailbox,
