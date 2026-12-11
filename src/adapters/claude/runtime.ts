@@ -344,7 +344,7 @@ async function encodeInput(input: Input, signal?: AbortSignal): Promise<string> 
     content.push({
       type: "text",
       text: `${skipped} attached ${skipped === 1 ? "image was" : "images were"} not included because ` +
-        "Claude Code could not read it or the image size limit was exceeded. Every image remains linked in the text above."
+        "Claude Code could not read it or the image size limit was exceeded."
     });
   }
   return message(content);

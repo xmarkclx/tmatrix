@@ -228,7 +228,7 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
       const content = ((await calls())[0] as { content: Array<{ type: string; text?: string }> }).content;
       expect(content.map(entry => entry.type)).toEqual(["text", "image", "text"]);
       expect(content[2]!.text).toBe(
-        "1 attached image was not included because Claude Code could not read it or the image size limit was exceeded. Every image remains linked in the text above."
+        "1 attached image was not included because Claude Code could not read it or the image size limit was exceeded."
       );
     } finally {
       await runtime.close();
