@@ -147,10 +147,16 @@ describe("account funding", () => {
       plan: "available", usedPercent: 100,
       display: { plan_remaining_percent: 0, plan_resets_at: null, credits: { kind: "disabled" } }
     })])).resolves.toEqual({ provider: "codex", account: "work", funding: "plan" });
+    await expect(choose([reading("default", { plan: "unknown" }), measured("work", 40)]))
+      .resolves.toEqual({ provider: "codex", account: "work", funding: "plan" });
     await expect(choose([exhausted, reading("work", { plan: "unknown" })])).resolves.toEqual({ provider: "codex", account: "work" });
     await expect(choose([exhausted, reading("work", { plan: "exhausted", credits: false })])).resolves.toEqual({
       provider: "codex", account: "default", funding: "credits"
     });
+    await expect(choose([
+      reading("default", { plan: "unavailable", authenticated: false }),
+      reading("work", { plan: "exhausted", credits: false })
+    ])).rejects.toMatchObject({ code: "PROVIDER_ACCOUNTS_UNAVAILABLE" });
   });
 
   it("probes accounts concurrently and rotates after stalled reads", async () => {

@@ -62,14 +62,15 @@ export async function chooseFundingRoute({ model, provider, accounts, cursors, s
   }
 
   const loggedIn = readings.filter(({ quota }) => quota.authenticated !== false);
-  const usable = loggedIn.filter(({ quota }) => quota.plan !== "exhausted" &&
-    ((provider === "codex" && quota.plan === "available") || usedPercent(quota) !== 100));
-  const selected = usable.find(({ account }) => account === preferred) ?? leastUsed(usable, provider, cursors);
+  const availablePlans = provider === "codex" ? loggedIn.filter(({ quota }) => quota.plan === "available") : [];
+  const candidates = availablePlans.length > 0 ? availablePlans
+    : loggedIn.filter(({ quota }) => quota.plan !== "exhausted" && usedPercent(quota) !== 100);
+  const selected = candidates.find(({ account }) => account === preferred) ?? leastUsed(candidates, provider, cursors);
   if (selected) return route(selected.account, provider === "codex" && selected.quota.plan === "available" ? "plan" : undefined);
   if (provider === "codex") {
     const credits = loggedIn.filter(({ quota }) => quota.plan === "exhausted" && quota.credits === true);
     const paid = credits.find(({ account }) => account === preferred) ?? leastUsed(credits, provider, cursors);
-    return paid ? route(paid.account, "credits") : route(defaultAccount);
+    if (paid) return route(paid.account, "credits");
   }
   throw new WorkerError({
     code: "PROVIDER_ACCOUNTS_UNAVAILABLE", stage: "runtime.route",
