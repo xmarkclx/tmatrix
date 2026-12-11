@@ -890,11 +890,12 @@ export class TicketRunner {
             try {
               accepted = await deliver(prompt, event);
             } catch (cause) {
-              if (comment && !(cause instanceof NotSentError)) {
+              if (!(cause instanceof NotSentError)) {
                 steering.mailbox.discard(event);
+                const label = comment ? steeringCommentLabel(event) : "task update";
                 await observe?.({
-                  kind: "comment.failed",
-                  text: `Could not confirm ${steeringCommentLabel(event)} delivery. It will not be resent automatically because the runtime may have received it.`,
+                  kind: comment ? "comment.failed" : "revision.failed",
+                  text: `Could not confirm ${label} delivery. It will not be resent automatically because the runtime may have received it.`,
                   input_revision: event.input_revision
                 });
                 return false;
@@ -996,9 +997,13 @@ export class TicketRunner {
           });
           if (!comment) await observe?.({ kind: "revision.delivering", text: "Runtime accepted the task update in the active turn", input_revision: event.input_revision });
         } else {
+          const next = steering.mailbox.latestAfter(event.input_revision - 1);
+          const covered = next && next.input_revision > event.input_revision && !isSteeringComment(next);
           await observe?.({
             kind: comment ? "comment.deferred" : "revision.deferred",
-            text: "Task update queued for the next runtime turn",
+            text: covered
+              ? `Included in the newer task update (revision ${next.input_revision})`
+              : "Task update queued for the next runtime turn",
             input_revision: event.input_revision
           });
         }

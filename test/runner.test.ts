@@ -1199,17 +1199,38 @@ describe("Tzu Do task updates during a run", () => {
     expect(api.reportResult.mock.calls[0]?.[1]).toMatchObject({ input_revision: 6, user_message: "Reply 3" });
   });
 
-  it("uses a newer pending snapshot if the in-flight comment is rejected", async () => {
-    const { api, steer, runStreamed } = await runWithUpdates(mailbox => {
+  it.each(["comment", "snapshot"])("uses a newer pending snapshot if the in-flight %s is rejected", async update => {
+    const inFlight = update === "comment"
+      ? comment(5, "Follow up on this comment.")
+      : { worker_id: "w-1001", input_revision: 5, content: "Follow up on this comment." };
+    const { api, steer, runStreamed, observations } = await runWithUpdates(mailbox => {
       expect(mailbox.enqueue(comment(5, "Repeated in-flight comment."))).toBe(false);
       mailbox.enqueue({ worker_id: "w-1001", input_revision: 6, kind: "task_edited", content: "# Current task\n\nFollow up on this comment and edit." });
       return false;
-    }, mailbox => { mailbox.enqueue(comment(5, "Follow up on this comment.")); });
+    }, mailbox => { mailbox.enqueue(inFlight); });
+    expect(observations).toContainEqual({
+      kind: update === "comment" ? "comment.deferred" : "revision.deferred",
+      text: "Included in the newer task update (revision 6)",
+      input_revision: 5
+    });
     expect(steer.mock.calls[0]?.[0]).toContain("Follow up on this comment.");
     expect(runStreamed).toHaveBeenCalledTimes(2);
     expect(runStreamed.mock.calls[1]?.[0]).toContain("# Current task\n\nFollow up on this comment and edit.");
     expect(api.reportProgress.mock.calls.filter(([, event]) => event.kind === "steering.applied").map(([, event]) => event.summary))
       .toEqual([{ input_revision: 6 }]);
+  });
+
+  it("runs a follow-up when a direct comment is accepted after the final message", async () => {
+    const { api, steer, runStreamed, observations } = await runWithUpdates(true, mailbox => {
+      mailbox.enqueue(comment(5, "Check contrast."));
+    }, { replyBeforeSteering: true });
+
+    expect(steer).toHaveBeenCalledTimes(1);
+    expect(runStreamed).toHaveBeenCalledTimes(2);
+    expect(runStreamed.mock.calls[1]?.[0]).toBe(steer.mock.calls[0]?.[0]);
+    expect(observations.filter(event => event.kind.startsWith("comment.")).map(event => [event.kind, event.input_revision]))
+      .toEqual([["comment.deferred", 5], ["comment.delivered", 5]]);
+    expect(api.reportResult.mock.calls[0]?.[1]).toMatchObject({ input_revision: 5, user_message: "Reply 2" });
   });
 });
 
@@ -1304,7 +1325,7 @@ describe("Tzu Do remote steering", () => {
     finish.resolve(undefined);
     await expect(running).resolves.toMatchObject({ status: "completed" });
 
-    const fallback = mode === "rejected" || mode === "ambiguous" || mode === "unsupported";
+    const fallback = mode === "rejected" || mode === "unsupported";
     expect(runStreamed).toHaveBeenCalledTimes(fallback ? 2 : 1);
     expect(steer).toHaveBeenCalledTimes(mode === "unsupported" ? 0 : superseded ? 2 : 1);
     const instruction = superseded ? "Check spacing." : "Check contrast.";
@@ -1319,6 +1340,13 @@ describe("Tzu Do remote steering", () => {
     }
     if (superseded) expect(JSON.stringify(liveInputs)).not.toContain("Check contrast.");
     const progress = api.reportProgress.mock.calls.map(([, event]) => event);
+    if (mode === "ambiguous") {
+      expect(progress.filter(event => event.kind === "steering.applied")).toEqual([]);
+      expect(observe.mock.calls.map(([event]) => event).filter(event => event.kind.startsWith("revision.")))
+        .toEqual([expect.objectContaining({ kind: "revision.failed", input_revision: 5 })]);
+      expect(api.reportResult.mock.calls[0]?.[1]).toMatchObject({ input_revision: 4 });
+      return;
+    }
     expect(progress.filter((event) => event.kind === "steering.applied")).toEqual([
       expect.objectContaining({ input_revision: revision, summary: { input_revision: revision, trigger_comment_id: `10${revision}` } })
     ]);
