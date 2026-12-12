@@ -12,6 +12,7 @@ afterEach(async () => {
 async function setup(candidateVersion?: string) {
   const root = await mkdtemp(join(tmpdir(), "tmatrix-claude-updates-"));
   roots.push(root);
+  await writeFile(join(root, "package.json"), JSON.stringify({ type: "commonjs" }));
   const bin = join(root, "bin");
   const store = join(root, "store");
   const original = join(bin, "claude");

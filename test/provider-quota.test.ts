@@ -185,6 +185,7 @@ describe("Codex subscription and purchased credits", () => {
 
 async function claudeFixture(options: { auth?: unknown; authExitCode?: number; limits: unknown; replyToOtherRequest?: boolean; hang?: boolean }) {
   const directory = await mkdtemp(join(tmpdir(), "tmatrix-provider-quota-"));
+  await writeFile(join(directory, "package.json"), JSON.stringify({ type: "commonjs" }));
   const executable = join(directory, "claude");
   await writeFile(executable, `#!/usr/bin/env node
 const fixture = ${JSON.stringify(options)};
