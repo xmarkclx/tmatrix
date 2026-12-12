@@ -114,12 +114,7 @@ if (resume && !existsSync(session)) {
     { type: "tool_result", tool_use_id: "tool-read", content: [{ type: "text", text: "<footer>\n</footer>" }] },
     { type: "tool_result", tool_use_id: "tool-handoff", content: "Structured output provided" }
   ] } });
-  output({ type: "result", subtype: "success", is_error: false, result: "fallback chat",
-    ...(scenario === "unstructured" ? {} : { structured_output: {
-      outcome: "AI_DONE", context_summary: "durable state", user_message: "All set."
-    } }),
-    usage: { input_tokens: 10, cache_read_input_tokens: 20, cache_creation_input_tokens: 30, output_tokens: 5 }
-  });
+  // Background work starts before the reply: TMatrix may stop the CLI as soon as it reads the reply.
   if (scenario === "stuck-background") {
     // Like codex exec started without < /dev/null: blocked reading a stdin pipe nobody writes to.
     // Claude Code waits for it and never exits.
@@ -129,16 +124,29 @@ if (resume && !existsSync(session)) {
   }
   if (scenario === "lingering") {
     // Claude Code prints a trailing non-turn event, then stays open with nothing left to run.
-    output({ type: "system", subtype: "status" });
     writeFileSync("pids", JSON.stringify([process.pid]));
     setInterval(() => {}, 1000);
   }
-  if (scenario === "silent-background") {
-    // A long job that prints nothing while it waits, then finishes; Claude Code exits after it.
+  if (scenario === "late-wake") {
+    // A background CI watcher outlives the handoff. When it finishes, Claude Code wakes the session
+    // and, forced to call StructuredOutput again, sends an emptier second reply.
     const background = spawn(process.execPath, ["-e",
-      "setTimeout(() => require('node:fs').writeFileSync('background.done', 'done'), 800)"], { stdio: "ignore" });
-    background.once("exit", () => process.exit(0));
+      "setTimeout(() => require('node:fs').writeFileSync('background.done', 'done'), 300)"], { stdio: "ignore" });
+    writeFileSync("pids", JSON.stringify([background.pid]));
+    background.once("exit", () => {
+      output({ type: "system", subtype: "init" });
+      output({ type: "result", subtype: "success", is_error: false, structured_output: {
+        outcome: "AI_DONE", context_summary: "durable state", user_message: "Nothing has changed since my last update." } });
+      process.exit(0);
+    });
   }
+  output({ type: "result", subtype: "success", is_error: false, result: "fallback chat",
+    ...(scenario === "unstructured" ? {} : { structured_output: {
+      outcome: "AI_DONE", context_summary: "durable state", user_message: "All set."
+    } }),
+    usage: { input_tokens: 10, cache_read_input_tokens: 20, cache_creation_input_tokens: 30, output_tokens: 5 }
+  });
+  if (scenario === "lingering") output({ type: "system", subtype: "status" });
 }
 }
 `;
@@ -499,13 +507,19 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
     }
   }, 10_000);
 
-  it("keeps a finished run open while a silent background job is still running", async () => {
-    const { dir, runtime, options } = await fixture("silent-background", {}, 100);
+  it("keeps the handoff and stops background tasks before they can wake Claude for a second reply", async () => {
+    const { dir, runtime, options } = await fixture("late-wake");
     try {
       const events = await run(runtime.startThread(options));
+      expect(events.filter(event => event.type === "item.completed" && event.item.type === "agent_message")).toEqual([
+        { type: "item.completed", item: { id: expect.any(String), type: "agent_message",
+          text: '{"outcome":"AI_DONE","context_summary":"durable state","user_message":"All set."}' } }
+      ]);
       expect(events.at(-1)).toMatchObject({ type: "turn.completed" });
-      // The job outlasted several checks without output and finished on its own instead of being stopped.
-      expect(await readFile(join(dir, "background.done"), "utf8")).toBe("done");
+      const [background]: number[] = JSON.parse(await readFile(join(dir, "pids"), "utf8"));
+      expect(() => process.kill(background!, 0)).toThrow(/ESRCH/);
+      await new Promise(resolve => setTimeout(resolve, 500));
+      await expect(readFile(join(dir, "background.done"), "utf8")).rejects.toThrow(/ENOENT/);
     } finally {
       await runtime.close();
     }
