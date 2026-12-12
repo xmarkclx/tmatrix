@@ -70,6 +70,7 @@ export class LiveSteering {
         try {
           if (await remote.deliver(event) === false) this.end();
         } catch {
+          this.end();
           // Delivery is unconfirmed. The newest queued revision can still start a follow-up turn.
         }
         continue;

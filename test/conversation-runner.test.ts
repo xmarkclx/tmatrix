@@ -119,6 +119,8 @@ describe("conversation continuity across worker tickets", () => {
     const run = harness(store, { supportsRecheck, history: { conversation, trigger_comment: { id: "trigger", content: "Continue" } } });
     await run.runner.run({ ...ticket("explicit"), conversation, trigger_comment_id: "trigger", supports_recheck: supportsRecheck }, { runId: "explicit", recovered: false });
     expect(run.calls).toEqual([{ kind: "resume", id: "server-thread" }]);
+    expect(run.prompts[0]).toBe(resumedCommentPrompt("", "Continue", false, supportsRecheck));
+    expect(run.prompts[0]).toContain("only a returned handoff can ask");
     expect(String(run.prompts[0]).includes('Never ask the human to reply "continue"')).toBe(supportsRecheck);
     expect(String(run.prompts[0]).includes("return AI_RECHECK with recheck_after_minutes")).toBe(supportsRecheck);
     expect(run.prompts[0]).toContain("close_task");
