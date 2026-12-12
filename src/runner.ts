@@ -1,3 +1,4 @@
+import { ChatSession } from "./chat-sessions.js";
 import { createSecurityWarningReporter, type AlertSecurityWarning } from "./security-warning.js";
 import { LiveSteering, NotSentError } from "./helpers/live-steering.js";
 import { conversationContext } from "./helpers/conversation-context.js";
@@ -316,6 +317,9 @@ export class TicketRunner {
       typeof this.api.requestPermission === "function" && typeof this.api.permissionStatus === "function"
       ? new PermissionRequester(reporterOptions)
       : undefined;
+    const chat = ticket.endpoints.chat !== undefined && typeof this.api.chat === "function"
+      ? new ChatSession({ api: this.api, ticket, logger: log, ...(options.signal ? { signal: options.signal } : {}) })
+      : undefined;
     const taskToolPrompt = [
       ...(taskEdits ? TASK_EDIT_PROMPT : []),
       ...(permissions ? PERMISSION_PROMPT : [])
@@ -515,6 +519,7 @@ export class TicketRunner {
             if (imageUploads) threadOptions.uploadImage = (path) => imageUploads.upload(path);
             if (taskEdits) threadOptions.editTask = (action) => taskEdits.edit(action);
             if (permissions) threadOptions.requestPermission = (request) => permissions.request(request);
+            if (chat) threadOptions.chat = (input) => chat.call(input);
             if (!switching && !previousAttempt && releaseConversation?.recovered) threadOptions.rebuildOnResumeRejection = true;
             if (previousAttempt && !runtime.resumeThread) throw unverifiedRuntimeRecovery();
             if (resumeId && !runtime.resumeThread && !providerChanged) {
@@ -788,6 +793,7 @@ export class TicketRunner {
       imageUploads?.close();
       taskEdits?.close();
       permissions?.close();
+      chat?.close();
       await statusUpdates?.close();
       // Keep the local lease if teardown is unverified: another ticket must
       // not append turns while the prior runtime may still be executing.
