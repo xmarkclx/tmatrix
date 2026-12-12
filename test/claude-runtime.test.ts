@@ -32,7 +32,8 @@ let turn = 0;
 for await (const line of createInterface({ input: process.stdin })) {
 const input = JSON.parse(line);
 turn += 1;
-if ((scenario === "steer" || scenario === "fold") && turn === 1) {
+if (scenario === "steer-twice" && turn === 2) continue;
+if ((scenario === "steer" || scenario === "fold" || scenario === "steer-twice") && turn === 1) {
   writeFileSync(session, "");
   output({ type: "system", subtype: "init" });
   output({ type: "assistant", message: { content: [{ type: "text", text: "Starting." }] } });
@@ -49,6 +50,18 @@ if (scenario === "steer") {
   output(handoff("First turn."));
   output({ type: "system", subtype: "init" });
   output(handoff("Steered: " + input.message.content));
+  continue;
+}
+if (scenario === "steer-twice") {
+  // Each message gets its own reply, the last one only after a pause.
+  const handoff = (user_message) => ({ type: "result", subtype: "success", is_error: false,
+    structured_output: { outcome: "AI_DONE", context_summary: "durable state", user_message } });
+  output(handoff("First turn."));
+  output({ type: "system", subtype: "init" });
+  output(handoff("Answered the first message."));
+  await new Promise(resolve => setTimeout(resolve, 200));
+  output({ type: "system", subtype: "init" });
+  output(handoff("Answered both: " + input.message.content));
   continue;
 }
 const servers = args.includes("--mcp-config") ? JSON.parse(flag("--mcp-config")).mcpServers : {};
@@ -394,6 +407,27 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
       await runtime.close();
     }
   });
+
+  it("waits for a reply to every mid-turn message before treating one as the handoff", async () => {
+    const { runtime, options } = await fixture("steer-twice");
+    try {
+      const thread = runtime.startThread(options);
+      const seen: WorkerThreadEvent[] = [];
+      for await (const event of (await thread.runStreamed("Finish the ticket.", { outputSchema })).events) {
+        seen.push(event);
+        if (event.type === "turn.started") {
+          expect(await thread.steer?.("Check the footer too.")).toBe(true);
+          expect(await thread.steer?.("And the header.")).toBe(true);
+        }
+      }
+      expect(seen.filter(event => event.type === "item.completed").map(event =>
+        event.type === "item.completed" && event.item.type === "agent_message" ? JSON.parse(event.item.text).user_message : undefined
+      )).toEqual(["First turn.", "Answered the first message.", "Answered both: And the header."]);
+      expect(seen.at(-1)?.type).toBe("turn.completed");
+    } finally {
+      await runtime.close();
+    }
+  }, 10_000);
 
   it("finishes when Claude folds a mid-turn message into a single reply", async () => {
     const { runtime, options } = await fixture("fold");

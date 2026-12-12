@@ -114,8 +114,12 @@ export function createClaudeRuntime(context: AdapterContext, executable: string,
      * everything it has already received and exits once it has nothing left to do.
      */
     let inbox: RuntimeProcess | undefined;
-    /** Set when a message reaches the running process; its answer may come in a later reply. */
-    let steered = false;
+    /**
+     * Messages the running process has received but not yet answered with a reply. A
+     * folded mid-turn message never gets its own reply, so this can stay above zero;
+     * the run then falls back to waiting for Claude Code to exit.
+     */
+    let unanswered = 0;
 
     async function steer(input: Input, turn: { signal?: AbortSignal } = {}): Promise<boolean> {
       if (!inbox) return false;
@@ -123,7 +127,7 @@ export function createClaudeRuntime(context: AdapterContext, executable: string,
       const target = inbox;
       if (!target || closePromise) return false;
       target.write(payload);
-      steered = true;
+      unanswered += 1;
       return true;
     }
 
@@ -175,7 +179,7 @@ export function createClaudeRuntime(context: AdapterContext, executable: string,
       /** True between a reply and the next sign of a new turn (init, assistant or tool result). */
       let replied = false;
       let reaper: { cancel(): void } | undefined;
-      steered = false;
+      unanswered = 1;
       const usage = { input_tokens: 0, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0 };
       try {
         ensureOpen(turn.signal);
@@ -219,10 +223,10 @@ export function createClaudeRuntime(context: AdapterContext, executable: string,
             if (inbox === child) inbox = undefined;
             child.endInput();
             replied = true;
-            // Without a message still waiting for its answer, this reply is the run's handoff.
-            // Anything later comes from background tasks waking the session, not the person.
-            const answeredEverything = !steered;
-            steered = false;
+            // Once every message has its reply, this reply is the run's handoff. Anything
+            // later comes from background tasks waking the session, not the person.
+            unanswered = Math.max(0, unanswered - 1);
+            const answeredEverything = unanswered === 0;
             const pid = child.pid;
             // One watcher per process. While Claude Code is answering a message it had
             // already received, it is never treated as idle.
@@ -254,6 +258,8 @@ export function createClaudeRuntime(context: AdapterContext, executable: string,
                 context.logger.warn({ event: "claude.stopped_after_handoff" },
                   "Claude Code delivered its handoff; stopping it and its background tasks so they cannot start another reply");
                 await child.stop();
+                // stop() confirms only the CLI's exit for a leased process; end the rest of its group too.
+                if (pid !== undefined) try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ }
                 break;
               }
             }
