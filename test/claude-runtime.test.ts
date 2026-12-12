@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import * as fs from "node:fs/promises";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +11,11 @@ import { LEASE_ENV, processStart } from "../src/conversation-recovery.js";
 import { startImageUploadMcp } from "../src/image-upload-mcp.js";
 import type { ImageUploadResult } from "../src/image-uploads.js";
 import type { RuntimeThreadOptions, ThreadLike, WorkerThreadEvent } from "../src/runtime-adapter.js";
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...actual, readdir: vi.fn(actual.readdir) };
+});
 
 vi.mock("node:child_process", { spy: true });
 vi.mock("../src/image-upload-mcp.js", { spy: true });
@@ -464,6 +470,19 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
 
   it.skipIf(process.platform !== "linux")("finishes a result when a descendant keeps stdout open", async () => {
     const { dir, runtime, options } = await fixture("inherited-stdout", { [LEASE_ENV]: randomUUID() });
+    const pidFile = join(dir, "pids");
+    const readDirectory = vi.mocked(fs.readdir).getMockImplementation()!;
+    // Keep real process inspection and signalling scoped to the fixture, even during early cleanup.
+    vi.mocked(fs.readdir).mockImplementation(async (...args) => {
+      if (String(args[0]) !== "/proc") return readDirectory(...args);
+      try {
+        const pids: number[] = JSON.parse(await readFile(pidFile, "utf8"));
+        return pids.map(String) as never;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return [] as never;
+        throw error;
+      }
+    });
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 4_000);
     try {
@@ -471,14 +490,18 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
         outputSchema, signal: controller.signal
       });
       expect((await collect(events)).at(-1)).toMatchObject({ type: "turn.completed", usage: { output_tokens: 5 } });
-      const [orphan]: number[] = JSON.parse(await readFile(join(dir, "pids"), "utf8"));
+      const [orphan]: number[] = JSON.parse(await readFile(pidFile, "utf8"));
       if (!orphan) throw new Error("Expected a descendant PID");
       expect(await processStart(orphan)).toMatch(/^[0-9]+$/);
       await runtime.close();
       expect(await processStart(orphan)).toBeUndefined();
     } finally {
       clearTimeout(timeout);
-      await runtime.close();
+      try {
+        await runtime.close();
+      } finally {
+        vi.mocked(fs.readdir).mockImplementation(readDirectory);
+      }
     }
   });
 
