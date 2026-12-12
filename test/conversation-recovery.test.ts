@@ -71,6 +71,18 @@ describe.skipIf(process.platform !== "linux")("lease process cleanup", () => {
     setup().kill.mockImplementation(() => { throw Object.assign(new Error("denied"), { code: "EPERM" }); });
     expect(await stopLeaseProcesses("target-token")).toBe(false);
   });
+  it("refuses recovery while a live process has an unreadable environment", async () => {
+    const { kill } = setup();
+    const read = vi.mocked(fs.readFile).getMockImplementation()!;
+    vi.mocked(fs.readFile).mockImplementation(async (...args) => {
+      if (String(args[0]) === "/proc/987655/environ") {
+        throw Object.assign(new Error("denied"), { code: "EACCES" });
+      }
+      return read(...args);
+    });
+    expect(await stopLeaseProcesses("target-token")).toBe(false);
+    expect(kill).not.toHaveBeenCalled();
+  });
   it("tolerates an environ read racing process exit, without ignoring live denied processes", async () => {
     const { kill, processStat } = setup();
     const read = vi.mocked(fs.readFile).getMockImplementation()!;

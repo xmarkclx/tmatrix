@@ -1,6 +1,5 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
 import * as fs from "node:fs/promises";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -471,35 +470,38 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
 
   it.skipIf(process.platform !== "linux")("finishes a result when a descendant keeps stdout open", async () => {
     const { dir, runtime, options } = await fixture("inherited-stdout", { [LEASE_ENV]: randomUUID() });
-    // A same-user process whose environment cannot be read, like an SSH session or gpg-agent starting on a shared host.
-    // Production lease cleanup correctly refuses to confirm shutdown while it exists (see conversation-recovery.test.ts).
-    const unreadable = spawn("python3", ["-c", "import ctypes, time; ctypes.CDLL(None).prctl(4, 0); print(flush=True); time.sleep(30)"], {
-      stdio: ["ignore", "pipe", "ignore"]
-    });
-    await once(unreadable.stdout!, "data");
+    const pidFile = join(dir, "pids");
     const readDirectory = vi.mocked(fs.readdir).getMockImplementation()!;
+    // Keep real process inspection and signalling scoped to the fixture, even during early cleanup.
+    vi.mocked(fs.readdir).mockImplementation(async (...args) => {
+      if (String(args[0]) !== "/proc") return readDirectory(...args);
+      try {
+        const pids: number[] = JSON.parse(await readFile(pidFile, "utf8"));
+        return pids.map(String) as never;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return [] as never;
+        throw error;
+      }
+    });
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 4_000);
     try {
-      await expect(fs.readFile(`/proc/${unreadable.pid}/environ`)).rejects.toMatchObject({ code: "EACCES" });
       const { events } = await runtime.startThread(options).runStreamed("Finish with a background command.", {
         outputSchema, signal: controller.signal
       });
       expect((await collect(events)).at(-1)).toMatchObject({ type: "turn.completed", usage: { output_tokens: 5 } });
-      const [orphan]: number[] = JSON.parse(await readFile(join(dir, "pids"), "utf8"));
+      const [orphan]: number[] = JSON.parse(await readFile(pidFile, "utf8"));
       if (!orphan) throw new Error("Expected a descendant PID");
       expect(await processStart(orphan)).toMatch(/^[0-9]+$/);
-      // Scan only this fixture's processes, as in conversation-recovery-process.test.ts.
-      vi.mocked(fs.readdir).mockImplementation(async (...args) => String(args[0]) === "/proc"
-        ? [String(orphan)] as never
-        : readDirectory(...args));
       await runtime.close();
       expect(await processStart(orphan)).toBeUndefined();
     } finally {
       clearTimeout(timeout);
-      unreadable.kill("SIGKILL");
-      vi.mocked(fs.readdir).mockImplementation(readDirectory);
-      await runtime.close();
+      try {
+        await runtime.close();
+      } finally {
+        vi.mocked(fs.readdir).mockImplementation(readDirectory);
+      }
     }
   });
 
