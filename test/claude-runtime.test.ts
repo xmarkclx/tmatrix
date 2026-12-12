@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import * as fs from "node:fs/promises";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +12,11 @@ import { LEASE_ENV, processStart } from "../src/conversation-recovery.js";
 import { startImageUploadMcp } from "../src/image-upload-mcp.js";
 import type { ImageUploadResult } from "../src/image-uploads.js";
 import type { RuntimeThreadOptions, ThreadLike, WorkerThreadEvent } from "../src/runtime-adapter.js";
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...actual, readdir: vi.fn(actual.readdir) };
+});
 
 vi.mock("node:child_process", { spy: true });
 vi.mock("../src/image-upload-mcp.js", { spy: true });
@@ -464,9 +471,17 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
 
   it.skipIf(process.platform !== "linux")("finishes a result when a descendant keeps stdout open", async () => {
     const { dir, runtime, options } = await fixture("inherited-stdout", { [LEASE_ENV]: randomUUID() });
+    // A same-user process whose environment cannot be read, like an SSH session or gpg-agent starting on a shared host.
+    // Production lease cleanup correctly refuses to confirm shutdown while it exists (see conversation-recovery.test.ts).
+    const unreadable = spawn("python3", ["-c", "import ctypes, time; ctypes.CDLL(None).prctl(4, 0); print(flush=True); time.sleep(30)"], {
+      stdio: ["ignore", "pipe", "ignore"]
+    });
+    await once(unreadable.stdout!, "data");
+    const readDirectory = vi.mocked(fs.readdir).getMockImplementation()!;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 4_000);
     try {
+      await expect(fs.readFile(`/proc/${unreadable.pid}/environ`)).rejects.toMatchObject({ code: "EACCES" });
       const { events } = await runtime.startThread(options).runStreamed("Finish with a background command.", {
         outputSchema, signal: controller.signal
       });
@@ -474,10 +489,16 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
       const [orphan]: number[] = JSON.parse(await readFile(join(dir, "pids"), "utf8"));
       if (!orphan) throw new Error("Expected a descendant PID");
       expect(await processStart(orphan)).toMatch(/^[0-9]+$/);
+      // Scan only this fixture's processes, as in conversation-recovery-process.test.ts.
+      vi.mocked(fs.readdir).mockImplementation(async (...args) => String(args[0]) === "/proc"
+        ? [String(orphan)] as never
+        : readDirectory(...args));
       await runtime.close();
       expect(await processStart(orphan)).toBeUndefined();
     } finally {
       clearTimeout(timeout);
+      unreadable.kill("SIGKILL");
+      vi.mocked(fs.readdir).mockImplementation(readDirectory);
       await runtime.close();
     }
   });
