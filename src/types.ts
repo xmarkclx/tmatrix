@@ -65,6 +65,8 @@ export const ticketEndpointsSchema = z.object({
   task_action: z.string().min(1).optional(),
   permission_request: z.string().min(1).optional(),
   permission_status: z.string().min(1).optional(),
+  /** Live chat with the person (Executive Officer turns). Enables the `chat` tool. */
+  chat: z.string().min(1).optional(),
   history: z.string().min(1),
   result: z.string().min(1)
 });
@@ -213,6 +215,28 @@ export const permissionRequestResponseSchema = z.object({
 export type PermissionRequestResponse = z.infer<typeof permissionRequestResponseSchema>;
 export const permissionStatusResponseSchema = z.object({ status: z.enum(["pending", "approved", "rejected", "expired"]) });
 export type PermissionStatus = z.infer<typeof permissionStatusResponseSchema>["status"];
+
+export const CHAT_TEXT_LIMIT = 20_000;
+
+/** What the agent asks of the `chat` tool: send a reply, or wait for the person's next messages. */
+export const chatInputSchema = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("reply"), text: z.string().min(1).max(CHAT_TEXT_LIMIT) }).strict(),
+  z.object({ action: z.literal("wait") }).strict()
+]);
+export type ChatInput = z.infer<typeof chatInputSchema>;
+
+/**
+ * Tzu Do's answer to one chat request. `messages` carries new messages from the
+ * person; `waiting` means none arrived yet; `end` means the session should finish
+ * (idle too long or too many messages for one session).
+ */
+export const chatResponseSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("sent"), report: z.array(z.string()).default([]) }),
+  z.object({ status: z.literal("messages"), messages: z.array(z.object({ role: z.string(), text: z.string(), at: z.string() })).min(1) }),
+  z.object({ status: z.literal("waiting") }),
+  z.object({ status: z.literal("end"), reason: z.string() })
+]);
+export type ChatResponse = z.infer<typeof chatResponseSchema>;
 
 export interface UsageSummary {
   input_tokens: number;

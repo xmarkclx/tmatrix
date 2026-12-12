@@ -12,6 +12,7 @@ import type { TicketHistoryReader } from "../../helpers/ticket-history.js";
 import { startImageUploadMcp } from "../../image-upload-mcp.js";
 import type { LocalMcpServer } from "../../local-mcp.js";
 import { startPermissionRequestMcp } from "../../permission-request-mcp.js";
+import { startChatMcp } from "../../chat-mcp.js";
 import { startSecurityWarningMcp, type SecurityWarningMcpServer } from "../../security-warning-mcp.js";
 import type { ReportSecurityWarning } from "../../security-warning.js";
 import { startStatusUpdateMcp } from "../../status-update-mcp.js";
@@ -93,6 +94,7 @@ export class AppServerCodex implements RuntimeLike {
   private uploadServerPromise?: Promise<LocalMcpServer | undefined>;
   private taskServerPromise?: Promise<LocalMcpServer | undefined>;
   private permissionServerPromise?: Promise<LocalMcpServer | undefined>;
+  private chatServerPromise?: Promise<LocalMcpServer | undefined>;
 
   constructor(options: AppServerCodexOptions) {
     this.environment = options.environment;
@@ -125,7 +127,8 @@ export class AppServerCodex implements RuntimeLike {
     postStatusUpdate?: RuntimeThreadOptions["postStatusUpdate"],
     uploadImage?: RuntimeThreadOptions["uploadImage"],
     editTask?: RuntimeThreadOptions["editTask"],
-    requestPermission?: RuntimeThreadOptions["requestPermission"]
+    requestPermission?: RuntimeThreadOptions["requestPermission"],
+    chat?: RuntimeThreadOptions["chat"]
   ): Promise<Record<string, {
     url: string; http_headers: { Authorization: string }; enabled: boolean; required?: boolean; tool_timeout_sec?: number;
   }>> {
@@ -149,12 +152,17 @@ export class AppServerCodex implements RuntimeLike {
       this.logger?.warn({ event: "permission.action_unavailable" }, "Permission request action unavailable; execution continues");
       return undefined;
     });
+    if (chat) this.chatServerPromise ??= startChatMcp(chat).catch(() => {
+      this.logger?.warn({ event: "chat.action_unavailable" }, "Chat action unavailable; execution continues");
+      return undefined;
+    });
     const warning = await this.warningServerPromise;
     const history = await this.historyServerPromise;
     const status = await this.statusServerPromise;
     const upload = await this.uploadServerPromise;
     const tasks = await this.taskServerPromise;
     const permission = await this.permissionServerPromise;
+    const chatServer = await this.chatServerPromise;
     return {
       ...(warning ? { tmatrix_security_warning: {
         url: warning.url, http_headers: warning.headers, enabled: true
@@ -174,6 +182,10 @@ export class AppServerCodex implements RuntimeLike {
       // request_permission waits up to ten minutes for the person; Codex stops tool calls after 60 seconds by default.
       ...(permission ? { tmatrix_permission: {
         url: permission.url, http_headers: permission.headers, enabled: true, tool_timeout_sec: PERMISSION_TOOL_TIMEOUT_SECONDS
+      } } : {}),
+      // chat "wait" listens for up to 40 seconds per call.
+      ...(chatServer ? { tmatrix_chat: {
+        url: chatServer.url, http_headers: chatServer.headers, enabled: true, tool_timeout_sec: PERMISSION_TOOL_TIMEOUT_SECONDS
       } } : {})
     };
   }
@@ -237,6 +249,9 @@ export class AppServerCodex implements RuntimeLike {
       try { await (await this.permissionServerPromise)?.close(); }
       catch { this.logger?.warn({ event: "permission.action_shutdown_unconfirmed" }, "Permission request action shutdown unconfirmed"); }
       delete this.permissionServerPromise;
+      try { await (await this.chatServerPromise)?.close(); }
+      catch { this.logger?.warn({ event: "chat.action_shutdown_unconfirmed" }, "Chat action shutdown unconfirmed"); }
+      delete this.chatServerPromise;
       const cgroup = this.environment[CGROUP_ENV];
       if (cgroup && !await stopLeaseCgroup(cgroup, this.environment[LEASE_ENV] ?? "")) {
         throw new Error("Runtime cgroup shutdown could not be confirmed");
@@ -480,7 +495,7 @@ class AppServerThread implements ThreadLike {
   ): Promise<string> {
     if (this.threadId) return this.threadId;
     const mcpServers = await this.codex.mcpServers(this.options.reportSecurityWarning, this.options.postStatusUpdate, this.options.uploadImage,
-      this.options.editTask, this.options.requestPermission);
+      this.options.editTask, this.options.requestPermission, this.options.chat);
     const configuration = {
       model: this.options.model,
       serviceTier: this.options.serviceTier,

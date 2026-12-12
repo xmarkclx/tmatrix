@@ -9,6 +9,7 @@ import { WorkerError } from "../../errors.js";
 import { startImageUploadMcp } from "../../image-upload-mcp.js";
 import type { LocalMcpServer } from "../../local-mcp.js";
 import { startPermissionRequestMcp } from "../../permission-request-mcp.js";
+import { startChatMcp } from "../../chat-mcp.js";
 import type {
   AdapterContext, Input, RuntimeCreator, RuntimeThreadOptions, ThreadLike, WorkerThreadEvent
 } from "../../runtime-adapter.js";
@@ -59,6 +60,7 @@ export function createGeminiRuntime(
   let uploadServerPromise: Promise<LocalMcpServer | undefined> | undefined;
   let taskServerPromise: Promise<LocalMcpServer | undefined> | undefined;
   let permissionServerPromise: Promise<LocalMcpServer | undefined> | undefined;
+  let chatServerPromise: Promise<LocalMcpServer | undefined> | undefined;
 
   async function close(): Promise<void> {
     try {
@@ -72,6 +74,8 @@ export function createGeminiRuntime(
       catch { context.logger.warn({ event: "task_edit.action_shutdown_unconfirmed" }, "Task edit action shutdown unconfirmed"); }
       try { await (await permissionServerPromise)?.close(); }
       catch { context.logger.warn({ event: "permission.action_shutdown_unconfirmed" }, "Permission request action shutdown unconfirmed"); }
+      try { await (await chatServerPromise)?.close(); }
+      catch { context.logger.warn({ event: "chat.action_shutdown_unconfirmed" }, "Chat action shutdown unconfirmed"); }
       await confirmLeaseStopped(environment[CGROUP_ENV], environment[LEASE_ENV] ?? "", runtimeName);
     }
   }
@@ -145,11 +149,16 @@ export function createGeminiRuntime(
           context.logger.warn({ event: "permission.action_unavailable" }, "Permission request action unavailable; execution continues");
           return undefined;
         });
+        if (options.chat) chatServerPromise ??= startChatMcp(options.chat).catch(() => {
+          context.logger.warn({ event: "chat.action_unavailable" }, "Chat action unavailable; execution continues");
+          return undefined;
+        });
         const servers = {
           "tmatrix-status": await statusServerPromise,
           "tmatrix-upload": await uploadServerPromise,
           "tmatrix-tasks": await taskServerPromise,
-          "tmatrix-permission": await permissionServerPromise
+          "tmatrix-permission": await permissionServerPromise,
+          "tmatrix-chat": await chatServerPromise
         };
         if (Object.values(servers).some(Boolean)) {
           directory = await prepareMcpDirectory(servers, directory).catch(() => {
