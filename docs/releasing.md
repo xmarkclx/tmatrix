@@ -136,7 +136,8 @@ tag at HEAD. Building a source binary alone never publishes or installs a releas
 
 `tmatrix update`, the release installer, `tmatrix setup`, and service installation
 refuse upgrades while
-workers are active. Use `tmatrix update --when-idle` to install now if the engine
+workers are active. Use `tmatrix update --force` to stop them and update now
+(see [Forced updates](#forced-updates)). Use `tmatrix update --when-idle` to install now if the engine
 is idle or schedule the update if workers are active. The daemon checks the
 saved request every 20 seconds while intake continues. The request survives
 daemon restarts and reboots. If a worker starts during preparation, the daemon
@@ -148,6 +149,27 @@ daemon or LaunchAgent.
 Run `tmatrix status` to see a pending update. Use
 `tmatrix update --cancel-when-idle` to remove the request. An installer that
 already started can finish.
+
+## Forced updates
+
+`tmatrix update --force` updates immediately instead of waiting for workers:
+
+1. Downloads the installer. A download failure leaves the workers running.
+2. Removes any update scheduled with `--when-idle`.
+3. Stops `tmatrix.service` (or the LaunchAgent) and kills the daemon, the
+   engine and every worker process, including detached worker process groups.
+   On systemd it kills the whole unit cgroup.
+4. Removes the engine discovery record and `start.lock` left by the killed
+   processes.
+5. Runs the installer, which restarts the service. Startup conversation
+   recovery resumes the interrupted tasks.
+
+If installation fails, `--force` restarts the previous service. Workers lose
+their in-progress turn; use it only when an update cannot wait.
+
+Plain `tmatrix update` treats a discovery record whose process has exited, or
+whose PID now belongs to a program other than the engine, as stale. Only an
+engine that is running or cannot be verified defers the update.
 
 The installer verifies and prepares the release, then asks the old engine to
 stop only if it is still idle. A worker admitted after preflight defers the

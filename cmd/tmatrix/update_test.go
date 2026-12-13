@@ -13,6 +13,8 @@ func TestUpdateDispatchWithoutEngine(t *testing.T) {
 		{"update", "--unknown"},
 		{"update", "--prefix"},
 		{"update", "--prefix", "relative"},
+		{"update", "--force", "--when-idle"},
+		{"update", "--cancel-when-idle", "--force"},
 		{"--demo", "update"},
 		{"--config-dir", t.TempDir(), "update"},
 		{"--engine-dir", t.TempDir(), "update"},

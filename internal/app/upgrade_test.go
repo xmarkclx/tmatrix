@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -125,7 +126,16 @@ func TestUpgradeDefersWhenEngineStateCannotBeVerified(t *testing.T) {
 	dir := t.TempDir()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(503) }))
 	defer server.Close()
-	writeUpgradeDiscovery(t, dir, server.URL)
+	// A live process that looks like the engine but does not answer is unverifiable.
+	engine := exec.Command("sh", "-c", "sleep 60", "engine/dist/index.js")
+	if err := engine.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = engine.Process.Kill(); _ = engine.Wait() }()
+	data, _ := json.Marshal(map[string]any{"version": 1, "pid": engine.Process.Pid, "url": server.URL, "token": "fictional-private-bridge-token"})
+	if err := os.WriteFile(filepath.Join(dir, "bridge.json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
 	if err := PrepareUpgrade(context.Background(), dir); err == nil {
 		t.Fatal("unknown live engine allowed")
 	}
