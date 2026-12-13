@@ -19,7 +19,7 @@ export function startChatMcp(chat: NonNullable<RuntimeThreadOptions["chat"]>): P
           text: { type: "string", minLength: 1, maxLength: CHAT_TEXT_LIMIT, description: "reply only: the message to send." },
           query: { type: "string", maxLength: CHAT_SEARCH_QUERY_LIMIT, description: "search only: a task key such as SHOP-12, a task ID, or words from the title or description." },
           project: { type: "string", minLength: 1, maxLength: 200, description: "search only: a project ID, task prefix or exact name. Child projects are included." },
-          status: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 20, description: "search only: task statuses such as TODO or AI_DONE, or \"open\" or \"closed\"." },
+          status: { type: "array", items: { type: "string", minLength: 1, maxLength: 40 }, minItems: 1, maxItems: 20, description: "search only: task statuses such as TODO or AI_DONE, or \"open\" or \"closed\"." },
           limit: { type: "integer", minimum: 1, maximum: CHAT_SEARCH_RESULT_LIMIT, description: "search only: how many tasks to return (default 10)." }
         },
         required: ["action"],
