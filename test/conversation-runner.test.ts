@@ -187,7 +187,7 @@ describe("conversation continuity across worker tickets", () => {
     const prompt = String(run.prompts[0]);
     expect(prompt.split("\n")[0]).toBe("# Scheduled recheck (attempt 2 of 6)");
     expect(prompt.includes("## Editing other tasks\nCall `edit_task` to change or create another task in this workspace")).toBe(enabled);
-    expect(prompt.includes("## Asking permission\nStarting, queueing or stopping AI runs on other tasks (`queue_ai`, `cancel_ai`)")).toBe(enabled);
+    expect(prompt.includes("## Asking permission\nSend `queue_ai` without asking first")).toBe(enabled);
     expect(typeof (run.threadSettings[0] as RuntimeThreadOptions).editTask).toBe(enabled ? "function" : "undefined");
     expect(typeof (run.threadSettings[0] as RuntimeThreadOptions).requestPermission).toBe(enabled ? "function" : "undefined");
   });
