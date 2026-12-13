@@ -10,7 +10,8 @@ import { workerTitle } from "./helpers/worker-title.js";
 import { boundContext, stripConversationReference, type ConversationLease, type ConversationStore } from "./conversation-store.js";
 import type { WorkerObservation } from "./local-worker-state.js";
 import { stat } from "node:fs/promises";
-import { isAbsolute } from "node:path";
+import { homedir } from "node:os";
+import { isAbsolute, join } from "node:path";
 import type { Input, Usage, RuntimeFactory, RuntimeLike, RuntimeThreadOptions,
   ThreadLike, WorkerThreadEvent, WorkerThreadItem } from "./runtime-adapter.js";
 // Compatibility aliases for existing embedders. New adapters use runtime-adapter.ts.
@@ -509,7 +510,7 @@ export class TicketRunner {
               instruction_chars: ticket.instructions.length,
               prompt_chars: runtimeInput.length,
               working_directory: workingDirectory,
-              used_project_path: workingDirectory === ticket.project_path,
+              used_project_path: workingDirectory !== this.fallbackWorkingDirectory,
               ...(selected ? { runtime_adapter: selected.id } : {})
             }, resumeId ? "Resuming runtime conversation" : "Starting runtime conversation");
 
@@ -1202,15 +1203,22 @@ function buildSteeringPrompt(event: SteeringEvent, supportsRecheck: boolean): st
   ].join("\n");
 }
 
-/** Uses a host-valid absolute project path and otherwise falls back safely. */
+/**
+ * Uses a host-valid absolute project path and otherwise falls back safely.
+ * Tzu Do project paths are often written from the home folder (`~/code/app`),
+ * so a leading `~` means this host's home folder.
+ */
 async function resolveWorkingDirectory(
   projectPath: string | undefined,
   fallback: string
 ): Promise<string> {
-  if (!projectPath || !isAbsolute(projectPath)) return fallback;
+  const path = projectPath === "~" ? homedir()
+    : projectPath?.startsWith("~/") ? join(homedir(), projectPath.slice(2))
+      : projectPath;
+  if (!path || !isAbsolute(path)) return fallback;
   try {
-    const details = await stat(projectPath);
-    return details.isDirectory() ? projectPath : fallback;
+    const details = await stat(path);
+    return details.isDirectory() ? path : fallback;
   } catch {
     return fallback;
   }
