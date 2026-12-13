@@ -1074,7 +1074,8 @@ const PERMISSION_PROMPT = [
 function buildPrompt(ticket: Ticket, history: unknown, toolPrompt: readonly string[], instructions = ticket.instructions): string {
   const serializedHistory = serializePromptHistory(ticket.instructions, history);
   const ticketContext = Object.fromEntries(
-    Object.entries(ticket).filter(([key]) => !["ticket_id", "worker_id", "instructions", "endpoints", "supports_recheck"].includes(key))
+    // mcp_servers carries bearer tokens; the agent gets those servers as tools, not as prompt text.
+    Object.entries(ticket).filter(([key]) => !["ticket_id", "worker_id", "instructions", "endpoints", "supports_recheck", "mcp_servers"].includes(key))
   );
   const contextSection = Object.keys(ticketContext).length === 0
     ? []
