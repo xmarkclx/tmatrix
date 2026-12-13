@@ -1,6 +1,6 @@
 import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { basename, join } from "node:path";
 import type { Input } from "@openai/codex-sdk";
 import { describe, expect, it, vi } from "vitest";
 import { ApiClient, type TicketApi } from "../src/api-client.js";
@@ -958,6 +958,33 @@ describe("TicketRunner", () => {
     expect(
       api.reportProgress.mock.calls.some((call) => call[1].input_revision === 3)
     ).toBe(true);
+  });
+
+  it("starts in a project path written from the home folder", async () => {
+    const projectDirectory = await mkdtemp(join(homedir(), ".tmatrix-home-path-"));
+    try {
+      const capture: CodexCapture = {};
+      const runner = new TicketRunner({
+        codexFactory: () => codexMock([
+          [
+            {
+              type: "item.completed",
+              item: { id: "message-home", type: "agent_message", text: handoffText("AI_DONE", "Worked in the project.", "Ready for review.") }
+            },
+            { type: "turn.completed", usage }
+          ]
+        ], capture),
+        api: apiMock(),
+        logger: nullLogger(),
+        metrics: new Metrics()
+      });
+
+      await runner.run(makeTicket({ project_path: `~/${basename(projectDirectory)}` }), { runId: "run-home-path", recovered: false });
+
+      expect(capture.threadOptions).toMatchObject({ workingDirectory: projectDirectory });
+    } finally {
+      await rm(projectDirectory, { recursive: true, force: true });
+    }
   });
 
   it("falls back to /tmp when the project path is not an existing absolute directory", async () => {
