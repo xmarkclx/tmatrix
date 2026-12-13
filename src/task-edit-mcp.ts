@@ -13,7 +13,7 @@ export function startTaskEditMcp(edit: NonNullable<RuntimeThreadOptions["editTas
     name: "tmatrix-tasks",
     tool: {
       name: "edit_task",
-      description: "Edit or create another task in this workspace using TMatrix's authenticated session. Every edit is logged, shown to the person, and reversible. `queue_ai` and `cancel_ai` start or stop AI runs on the target task and need the person's permission first. `queue_ai` can carry an `instruction` and continues a task that already has an AI reply. `update_fields` can set the task's AI Personality. Deleting and moving tasks is not available.",
+      description: "Edit or create another task in this workspace using TMatrix's authenticated session. Every edit is logged, shown to the person, and reversible. `queue_ai` starts an AI run on the target task; send it without asking first, because Tzu Do starts the run when the person lets task AIs start runs on their own and otherwise returns `permission_required`. `cancel_ai` stops the target task's AI run and needs the person's permission first. `queue_ai` can carry an `instruction` and continues a task that already has an AI reply. `update_fields` can set the task's AI Personality. Deleting and moving tasks is not available.",
       inputSchema: {
         type: "object",
         properties: {
