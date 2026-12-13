@@ -3,7 +3,7 @@ import type { Logger } from "pino";
 import type { TicketApi } from "./api-client.js";
 import { toError } from "./errors.js";
 import { redactSecrets } from "./helpers/redact-secrets.js";
-import type { ChatInput, Ticket } from "./types.js";
+import type { ChatInput, ChatResponse, Ticket } from "./types.js";
 
 /**
  * Longest one `wait` call stays open before answering "waiting". Agent runtimes
@@ -16,6 +16,7 @@ export const CHAT_RETRY_MS = 1_000;
 
 export type ChatResult =
   | { status: "sent"; report: string[] }
+  | Extract<ChatResponse, { status: "results" }>
   | { status: "messages"; messages: Array<{ role: string; text: string; at: string }> }
   | { status: "waiting"; message: string }
   | { status: "end"; message: string }
@@ -35,7 +36,7 @@ const systemClock: ChatClock = {
 
 /**
  * Carries one live chat between the agent and the person. `reply` posts the
- * agent's message; `wait` asks Tzu Do for new messages (Tzu Do itself holds each
+ * agent's message; `search` returns matching tasks from Tzu Do straight away; `wait` asks Tzu Do for new messages (Tzu Do itself holds each
  * request open briefly) and keeps asking for up to 40 seconds before answering
  * "waiting", so the agent stays warm without one very long tool call.
  */
@@ -60,7 +61,7 @@ export class ChatSession {
     this.controller.abort();
   };
 
-  /** Sends a reply or waits for messages. Never throws. */
+  /** Sends a reply, waits for messages or searches tasks. Never throws. */
   async call(input: ChatInput): Promise<ChatResult> {
     const { api, ticket, logger } = this.options;
     const signal = this.controller.signal;
@@ -70,6 +71,10 @@ export class ChatSession {
       if (input.action === "reply") {
         const sent = await api.chat(ticket, input, signal);
         return sent.status === "sent" ? sent : { status: "failed", message: "Tzu Do did not confirm the reply." };
+      }
+      if (input.action === "search") {
+        const found = await api.chat(ticket, input, signal);
+        return found.status === "results" ? found : { status: "failed", message: "Tzu Do did not return search results." };
       }
       const end = this.clock.now() + CHAT_CALL_WAIT_MS;
       for (;;) {

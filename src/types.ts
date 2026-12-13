@@ -218,20 +218,42 @@ export type PermissionStatus = z.infer<typeof permissionStatusResponseSchema>["s
 
 export const CHAT_TEXT_LIMIT = 20_000;
 
-/** What the agent asks of the `chat` tool: send a reply, or wait for the person's next messages. */
+export const CHAT_SEARCH_QUERY_LIMIT = 200;
+export const CHAT_SEARCH_RESULT_LIMIT = 25;
+
+/** What the agent asks of the `chat` tool: send a reply, wait for the person's next messages, or search tasks. */
 export const chatInputSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("reply"), text: z.string().min(1).max(CHAT_TEXT_LIMIT) }).strict(),
-  z.object({ action: z.literal("wait") }).strict()
+  z.object({ action: z.literal("wait") }).strict(),
+  z.object({
+    action: z.literal("search"),
+    query: z.string().max(CHAT_SEARCH_QUERY_LIMIT).optional(),
+    project: z.string().min(1).max(200).optional(),
+    status: z.array(z.string().min(1).max(40)).min(1).max(20).optional(),
+    limit: z.number().int().min(1).max(CHAT_SEARCH_RESULT_LIMIT).optional()
+  }).strict()
 ]);
 export type ChatInput = z.infer<typeof chatInputSchema>;
 
 /**
- * Tzu Do's answer to one chat request. `messages` carries new messages from the
- * person; `waiting` means none arrived yet; `end` means the session should finish
+ * Tzu Do's answer to one chat request. `results` carries matching tasks for a
+ * search; `messages` carries new messages from the person; `waiting` means none arrived yet; `end` means the session should finish
  * (idle too long or too many messages for one session).
  */
+export const chatSearchResultSchema = z.object({
+  id: z.string(),
+  key: z.string().nullable(),
+  title: z.string(),
+  project: z.string(),
+  projectId: z.string(),
+  status: z.string(),
+  updatedAt: z.string(),
+  snippet: z.string()
+});
+
 export const chatResponseSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("sent"), report: z.array(z.string()).default([]) }),
+  z.object({ status: z.literal("results"), tasks: z.array(chatSearchResultSchema), total: z.number().int(), note: z.string().optional() }),
   z.object({ status: z.literal("messages"), messages: z.array(z.object({ role: z.string(), text: z.string(), at: z.string() })).min(1) }),
   z.object({ status: z.literal("waiting") }),
   z.object({ status: z.literal("end"), reason: z.string() })
