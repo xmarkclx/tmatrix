@@ -65,17 +65,35 @@ export const ticketEndpointsSchema = z.object({
   task_action: z.string().min(1).optional(),
   permission_request: z.string().min(1).optional(),
   permission_status: z.string().min(1).optional(),
-  /** Live chat with the person (Executive Officer turns). Enables the `chat` tool. */
-  chat: z.string().min(1).optional(),
   history: z.string().min(1),
   result: z.string().min(1)
 });
+
+function isAllowedMcpUrl(value: string): boolean {
+  const url = new URL(value);
+  return url.protocol === "https:" || (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname));
+}
+
+/**
+ * A remote MCP server the ticket asks the agent to use, such as Tzu Do's
+ * Executive Officer tools. TMatrix adds it to the agent's MCP client with the
+ * URL and headers as given; the server owns the tools and their permissions.
+ */
+export const remoteMcpServerSchema = z.object({
+  name: z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/),
+  url: z.string().url().refine(isAllowedMcpUrl, "MCP servers must use https"),
+  headers: z.record(z.string(), z.string())
+});
+export type RemoteMcpServer = z.infer<typeof remoteMcpServerSchema>;
+/** A malformed list is dropped rather than failing the whole ticket. */
+const mcpServersSchema = z.array(remoteMcpServerSchema).max(4).optional().catch(undefined);
 
 export const ticketSchema = z.object({
   ticket_id: z.string().min(1),
   worker_id: z.string().min(1),
   instructions: z.string().min(1),
   endpoints: ticketEndpointsSchema,
+  mcp_servers: mcpServersSchema,
   ...executionProfileShape,
   ...ticketContextShape
 }).passthrough();
@@ -85,6 +103,7 @@ export const ownedTicketSchema = z.object({
   worker_id: z.string().min(1),
   instructions: z.string().min(1).optional(),
   endpoints: ticketEndpointsSchema.optional(),
+  mcp_servers: mcpServersSchema,
   ...optionalExecutionProfileShape,
   ...ticketContextShape
 }).passthrough();
@@ -215,50 +234,6 @@ export const permissionRequestResponseSchema = z.object({
 export type PermissionRequestResponse = z.infer<typeof permissionRequestResponseSchema>;
 export const permissionStatusResponseSchema = z.object({ status: z.enum(["pending", "approved", "rejected", "expired"]) });
 export type PermissionStatus = z.infer<typeof permissionStatusResponseSchema>["status"];
-
-export const CHAT_TEXT_LIMIT = 20_000;
-
-export const CHAT_SEARCH_QUERY_LIMIT = 200;
-export const CHAT_SEARCH_RESULT_LIMIT = 25;
-
-/** What the agent asks of the `chat` tool: send a reply, wait for the person's next messages, or search tasks. */
-export const chatInputSchema = z.discriminatedUnion("action", [
-  z.object({ action: z.literal("reply"), text: z.string().min(1).max(CHAT_TEXT_LIMIT) }).strict(),
-  z.object({ action: z.literal("wait") }).strict(),
-  z.object({
-    action: z.literal("search"),
-    query: z.string().max(CHAT_SEARCH_QUERY_LIMIT).optional(),
-    project: z.string().min(1).max(200).optional(),
-    status: z.array(z.string().min(1).max(40)).min(1).max(20).optional(),
-    limit: z.number().int().min(1).max(CHAT_SEARCH_RESULT_LIMIT).optional()
-  }).strict()
-]);
-export type ChatInput = z.infer<typeof chatInputSchema>;
-
-/**
- * Tzu Do's answer to one chat request. `results` carries matching tasks for a
- * search; `messages` carries new messages from the person; `waiting` means none arrived yet; `end` means the session should finish
- * (idle too long or too many messages for one session).
- */
-export const chatSearchResultSchema = z.object({
-  id: z.string(),
-  key: z.string().nullable(),
-  title: z.string(),
-  project: z.string(),
-  projectId: z.string(),
-  status: z.string(),
-  updatedAt: z.string(),
-  snippet: z.string()
-});
-
-export const chatResponseSchema = z.discriminatedUnion("status", [
-  z.object({ status: z.literal("sent"), report: z.array(z.string()).default([]) }),
-  z.object({ status: z.literal("results"), tasks: z.array(chatSearchResultSchema), total: z.number().int(), note: z.string().optional() }),
-  z.object({ status: z.literal("messages"), messages: z.array(z.object({ role: z.string(), text: z.string(), at: z.string() })).min(1) }),
-  z.object({ status: z.literal("waiting") }),
-  z.object({ status: z.literal("end"), reason: z.string() })
-]);
-export type ChatResponse = z.infer<typeof chatResponseSchema>;
 
 export interface UsageSummary {
   input_tokens: number;

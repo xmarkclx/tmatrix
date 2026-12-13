@@ -15,7 +15,10 @@ terminal/service code is in `cmd/` and `internal/`.
 - Every runtime integration must expose `post_status_update` through
   `options.postStatusUpdate`, `upload_image` through `options.uploadImage`,
   `edit_task` through `options.editTask`, `request_permission` through
-  `options.requestPermission`, and `chat` through `options.chat`.
+  `options.requestPermission`, and add the ticket's remote MCP servers
+  (`options.mcpServers`) to the agent's MCP client unchanged. Tools a ticket's
+  server provides, such as Tzu Do's Executive Officer tools, live on that
+  server; do not proxy or reimplement them in TMatrix.
 - `npm ci` installs this project's pinned engine dependencies. Run `npm run check`
   for TypeScript checks and tests; run `go test -race ./...` and `go vet ./...`
   for Go changes. Rebuild `bin/tmatrix` with `go build -o bin/tmatrix ./cmd/tmatrix`.

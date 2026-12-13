@@ -541,6 +541,27 @@ describe("TicketRunner", () => {
     ]);
   });
 
+  it("gives the runtime the ticket's MCP servers as tools and keeps their tokens out of the prompt", async () => {
+    const api = apiMock();
+    const capture: CodexCapture = {};
+    const tzudo = { name: "tzudo", url: "https://tasks.example.test/api/v1/ai/officer-mcp", headers: { Authorization: "Bearer xo1_run.secret-signature" } };
+    const runner = new TicketRunner({
+      codexFactory: () => codexMock([[
+        { type: "item.completed", item: { id: "message", type: "agent_message", text: handoffText("AI_DONE", "Replied.", "Done.") } },
+        { type: "turn.completed", usage }
+      ]], capture),
+      api,
+      logger: nullLogger(),
+      metrics: new Metrics()
+    });
+
+    await runner.run(makeTicket({ mcp_servers: [tzudo] }), { runId: "run-with-mcp", recovered: false });
+
+    expect(capture.threadOptions).toMatchObject({ mcpServers: [tzudo] });
+    expect(String(capture.prompts?.[0])).not.toContain("secret-signature");
+    expect(String(capture.prompts?.[0])).not.toContain("mcp_servers");
+  });
+
   it("does not append file inventories or hunks to the authored result", async () => {
     const api = apiMock();
     const runner = new TicketRunner({

@@ -10,14 +10,11 @@ import { errorContext, WorkerError } from "./errors.js";
 import type { UploadImagePayload } from "./helpers/read-upload-image.js";
 import type { Metrics } from "./metrics.js";
 import {
-  chatResponseSchema,
   permissionRequestResponseSchema,
   permissionStatusResponseSchema,
   pollResponseSchema,
   taskActionResponseSchema,
   type CancellationRequest,
-  type ChatInput,
-  type ChatResponse,
   type PermissionRequest,
   type PermissionRequestResponse,
   type PermissionStatus,
@@ -41,13 +38,12 @@ type EndpointName =
   | "task_action"
   | "permission_request"
   | "permission_status"
-  | "chat"
   | "history"
   | "result"
   | "cancellation_ack";
 type TicketEndpointName = Exclude<EndpointName, "cancellation_ack">;
 const postOnlyEndpoints: ReadonlySet<TicketEndpointName> = new Set([
-  "status_update", "image_upload", "task_action", "permission_request", "permission_status", "chat"
+  "status_update", "image_upload", "task_action", "permission_request", "permission_status"
 ]);
 
 interface BoundEndpoint {
@@ -125,7 +121,6 @@ export interface TicketApi {
   applyTaskAction?(ticket: Ticket, action: TaskAction, signal?: AbortSignal): Promise<TaskActionResponse>;
   requestPermission?(ticket: Ticket, request: PermissionRequest, signal?: AbortSignal): Promise<PermissionRequestResponse>;
   permissionStatus?(ticket: Ticket, requestId: string, signal?: AbortSignal): Promise<PermissionStatus>;
-  chat?(ticket: Ticket, input: ChatInput, signal?: AbortSignal): Promise<ChatResponse>;
 }
 
 export interface CancellationApi {
@@ -330,11 +325,6 @@ export class ApiClient implements TicketApi {
     return this.postJson(ticket, "task_action", { action }, taskActionResponseSchema, signal);
   }
 
-  /** Sends a live chat reply or waits briefly for the person's next messages. */
-  async chat(ticket: Ticket, input: ChatInput, signal?: AbortSignal): Promise<ChatResponse> {
-    return this.postJson(ticket, "chat", { chat: input }, chatResponseSchema, signal);
-  }
-
   /** Asks the person for one batch permission. Poll `permissionStatus` for the decision. */
   async requestPermission(ticket: Ticket, request: PermissionRequest, signal?: AbortSignal): Promise<PermissionRequestResponse> {
     return this.postJson(ticket, "permission_request", { request }, permissionRequestResponseSchema, signal);
@@ -348,7 +338,7 @@ export class ApiClient implements TicketApi {
 
   private async postJson<Response>(
     ticket: Ticket,
-    name: "task_action" | "permission_request" | "permission_status" | "chat",
+    name: "task_action" | "permission_request" | "permission_status",
     body: Record<string, unknown>,
     schema: z.ZodType<Response>,
     signal?: AbortSignal
