@@ -190,3 +190,55 @@ func TestRunRejectsRelativePrefixBeforeDownload(t *testing.T) {
 		t.Fatal("update began before validation completed")
 	}
 }
+
+func TestRunForceStopsWorkersAfterDownloadAndClearsSchedule(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh unavailable")
+	}
+	dir := t.TempDir()
+	prefix := filepath.Join(t.TempDir(), "install")
+	if err := writePending(dir, pendingRequest{ID: "fictional-pending", Prefix: prefix}); err != nil {
+		t.Fatal(err)
+	}
+	var steps []string
+	fetch := func(io.Writer) ([]byte, error) {
+		steps = append(steps, "fetch")
+		return []byte("echo installed \"$6\"\n"), nil
+	}
+	stop := func(stopDir string, _ io.Writer) error {
+		if stopDir != dir {
+			t.Errorf("stopped %s", stopDir)
+		}
+		if status, _ := PendingStatus(dir); status != "" {
+			t.Error("scheduled update still pending when workers were stopped")
+		}
+		steps = append(steps, "stop")
+		return nil
+	}
+	var stdout, stderr bytes.Buffer
+	if err := runForce(dir, prefix, stop, fetch, nil, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(steps, ",") != "fetch,stop" {
+		t.Fatalf("steps = %v", steps)
+	}
+	if !strings.Contains(stdout.String(), "installed "+prefix+"\n") {
+		t.Fatalf("installer did not run: %q", stdout.String())
+	}
+	if strings.Contains(stdout.String(), "deferred") {
+		t.Fatalf("force update printed a deferral banner: %q", stdout.String())
+	}
+}
+
+func TestRunForceKeepsWorkersWhenDownloadFails(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh unavailable")
+	}
+	dir := t.TempDir()
+	stopped := false
+	err := runForce(dir, filepath.Join(dir, "install"), func(string, io.Writer) error { stopped = true; return nil },
+		func(io.Writer) ([]byte, error) { return nil, errors.New("fictional network failure") }, nil, io.Discard, io.Discard)
+	if err == nil || stopped {
+		t.Fatalf("err = %v, stopped = %v", err, stopped)
+	}
+}

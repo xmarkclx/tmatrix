@@ -90,6 +90,7 @@ tag=$version
 case "$tag" in v*) archive_version=${tag#v} ;; *) archive_version=$tag; tag=v$tag ;; esac
 archive="tmatrix_${archive_version}_${os}_${arch}.tar.gz"
 base="https://github.com/$repo/releases/download/$tag"
+echo "Downloading TMatrix $tag ($os/$arch)…"
 curl -fsSL --proto '=https' "$base/$archive" -o "$temp/$archive"
 curl -fsSL --proto '=https' "$base/checksums.txt" -o "$temp/checksums.txt"
 # Verify exactly the requested archive, before unpacking or executing anything.
@@ -105,6 +106,7 @@ NODE
 tar -xzf "$temp/$archive" -C "$temp"
 [ -f "$temp/tmatrix" ] && [ -f "$temp/engine/dist/index.js" ] || { echo 'Incomplete release bundle.' >&2; exit 1; }
 # Install platform-specific Codex dependencies before replacing an existing install.
+echo "Installing engine dependencies (npm ci)…"
 (cd "$temp/engine" && npm ci --omit=dev --no-audit --no-fund)
 # Serialize installers; a crashed installer leaves an explicit lock for inspection.
 mkdir -p "$prefix/bin" "$prefix/lib/tmatrix/releases"
@@ -160,7 +162,7 @@ echo "Installed: $prefix/bin/tmatrix (open a new terminal to refresh PATH)"
 echo "Authenticate Codex: $bundle/engine/node_modules/.bin/codex login"
 # The new CLI refreshes the OS service after the idle engine has exited.
 # First installs defer service creation until the user connects with credentials.
-echo "Setting up the daemon after verifying that no workers are active."
+echo "Restarting the TMatrix service after verifying that no workers are active…"
 if ! "$prefix/bin/tmatrix" --engine-dir "$bundle/engine" setup; then
   echo "Service setup incomplete. Bundle retained at $bundle; rerun tmatrix setup after resolving the reported error. Previous releases are retained." >&2
   exit 1

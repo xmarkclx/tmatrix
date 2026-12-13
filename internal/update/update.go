@@ -27,14 +27,29 @@ const BusyExitCode = 75
 const installerCutoverFailed = 76
 
 func Run(prefix string, stdin io.Reader, stdout, stderr io.Writer) error {
-	return run(prefix, false, stdin, stdout, stderr)
+	return run(prefix, modeIdle, stdin, stdout, stderr)
 }
 
 func RunWhenIdle(prefix string, stdin io.Reader, stdout, stderr io.Writer) error {
-	return run(prefix, true, stdin, stdout, stderr)
+	return run(prefix, modeWhenIdle, stdin, stdout, stderr)
 }
 
-func run(prefix string, whenIdle bool, stdin io.Reader, stdout, stderr io.Writer) error {
+// RunForce kills the daemon and every active worker, clears stale engine and
+// pending-update state, installs the latest release and restarts the service.
+// Interrupted tasks resume through startup conversation recovery.
+func RunForce(prefix string, stdin io.Reader, stdout, stderr io.Writer) error {
+	return run(prefix, modeForce, stdin, stdout, stderr)
+}
+
+type mode int
+
+const (
+	modeIdle mode = iota
+	modeWhenIdle
+	modeForce
+)
+
+func run(prefix string, mode mode, stdin io.Reader, stdout, stderr io.Writer) error {
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		return errors.New("tmatrix update supports Linux and macOS; for live workers on Windows, run tmatrix update inside WSL")
 	}
@@ -60,7 +75,10 @@ func run(prefix string, whenIdle bool, stdin io.Reader, stdout, stderr io.Writer
 	if err != nil {
 		return err
 	}
-	if whenIdle {
+	switch mode {
+	case modeForce:
+		return runForce(dir, prefix, forceStop, installerFetch, stdin, stdout, stderr)
+	case modeWhenIdle:
 		return runWhenIdle(dir, prefix, checkIdle, func(prefix string) error {
 			return installAndRecover(dir, prefix, stdin, stdout, stderr)
 		}, stdout)
@@ -81,12 +99,58 @@ func installLatest(prefix string, stdin io.Reader, stdout, stderr io.Writer) err
 	if _, err := exec.LookPath("sh"); err != nil {
 		return errors.New("tmatrix update requires sh on PATH")
 	}
-	fmt.Fprintf(stdout, "Updating TMatrix in %s from the latest official release.\nUpdates are deferred while workers are active; retry after they finish.\n", prefix)
-	script, err := downloadInstaller(installerClient(), installerURL)
+	script, err := installerFetch(stdout)
 	if err != nil {
 		return err
 	}
+	announceInstall(stdout, prefix)
 	return runInstaller(script, prefix, stdin, stdout, stderr)
+}
+
+func announceInstall(stdout io.Writer, prefix string) {
+	fmt.Fprintf(stdout, "Installing the latest release into %s. Downloading the release and its dependencies can take a minute; keep this command open.\n", prefix)
+}
+
+func installerFetch(stdout io.Writer) ([]byte, error) {
+	fmt.Fprintln(stdout, "Downloading the TMatrix installer…")
+	return downloadInstaller(installerClient(), installerURL)
+}
+
+func forceStop(dir string, stdout io.Writer) error {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	return app.ForceStop(ctx, dir, stdout)
+}
+
+// runForce downloads the installer before stopping anything, so a network
+// failure leaves workers running. A failed install restarts the old service.
+func runForce(dir, prefix string, stop func(string, io.Writer) error, fetch func(io.Writer) ([]byte, error), stdin io.Reader, stdout, stderr io.Writer) error {
+	if _, err := exec.LookPath("sh"); err != nil {
+		return errors.New("tmatrix update requires sh on PATH")
+	}
+	script, err := fetch(stdout)
+	if err != nil {
+		return err
+	}
+	if err := CancelPending(dir); err != nil {
+		return fmt.Errorf("clear scheduled update: %w", err)
+	}
+	fmt.Fprintln(stdout, "Force update: stopping the daemon and all active workers…")
+	if err := stop(dir, stdout); err != nil {
+		return fmt.Errorf("force stop: %w", err)
+	}
+	announceInstall(stdout, prefix)
+	err = runInstaller(script, prefix, stdin, stdout, stderr)
+	if err == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	fmt.Fprintln(stdout, "Installation failed; restarting the previous TMatrix service…")
+	if startErr := (&app.Service{Dir: dir}).StartConsole(ctx); startErr != nil {
+		return errors.Join(err, fmt.Errorf("restart the previous service: %w", startErr))
+	}
+	return err
 }
 
 func installerClient() *http.Client {

@@ -49,7 +49,7 @@ func run(args []string) error {
 	sourceID := flags.String("source", "", "source ID for offline conversation recovery")
 	showVersion := flags.Bool("version", false, "print version")
 	flags.Usage = func() {
-		fmt.Fprintln(flags.Output(), "TMatrix — workers, within reach.\n\nUsage: tmatrix [flags] [update [--when-idle | --cancel-when-idle] [--prefix /absolute/path]|setup|engine start|engine stop|engine restart|daemon|conversation recover <task-id> [--confirm-runtime-stopped]|accounts list|accounts {add|login|remove} <provider> <label>|service install|service uninstall|status]\n\nNo arguments opens the terminal console. q detaches without stopping workers.\nAdd sources with c and manage them in Pollers. Saving the first source starts task intake. Space pauses or resumes intake across all sources. Subsequent launches restore the saved preference.")
+		fmt.Fprintln(flags.Output(), "TMatrix — workers, within reach.\n\nUsage: tmatrix [flags] [update [--force | --when-idle | --cancel-when-idle] [--prefix /absolute/path]|setup|engine start|engine stop|engine restart|daemon|conversation recover <task-id> [--confirm-runtime-stopped]|accounts list|accounts {add|login|remove} <provider> <label>|service install|service uninstall|status]\n\nNo arguments opens the terminal console. q detaches without stopping workers.\nAdd sources with c and manage them in Pollers. Saving the first source starts task intake. Space pauses or resumes intake across all sources. Subsequent launches restore the saved preference.")
 		flags.PrintDefaults()
 	}
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
@@ -69,8 +69,9 @@ func run(args []string) error {
 		prefix := updateFlags.String("prefix", "", "installation prefix (default: TMATRIX_PREFIX, current release prefix, or ~/.local)")
 		whenIdle := updateFlags.Bool("when-idle", false, "schedule the update if workers are active")
 		cancelWhenIdle := updateFlags.Bool("cancel-when-idle", false, "cancel a scheduled update")
+		force := updateFlags.Bool("force", false, "stop the daemon and all active workers now, then update and restart the service")
 		updateFlags.Usage = func() {
-			fmt.Fprintln(updateFlags.Output(), "Usage: tmatrix update [--prefix /absolute/path] [--when-idle]\n       tmatrix update --cancel-when-idle\n\nInstall the latest official release using the checksum-verifying installer.\nUse --when-idle to let the daemon retry when workers finish.\nRequires sh, curl, tar, install, Node.js and npm (macOS can install missing runtimes).")
+			fmt.Fprintln(updateFlags.Output(), "Usage: tmatrix update [--prefix /absolute/path] [--force | --when-idle]\n       tmatrix update --cancel-when-idle\n\nInstall the latest official release using the checksum-verifying installer.\nWithout flags, the update is deferred while workers are active.\nUse --when-idle to let the daemon retry when workers finish.\nUse --force to kill the daemon and every active worker immediately, clear stale\nengine state and any scheduled update, install, and restart the service.\nInterrupted tasks resume when the service starts.\nRequires sh, curl, tar, install, Node.js and npm (macOS can install missing runtimes).")
 			updateFlags.PrintDefaults()
 		}
 		if err := updateFlags.Parse(command[1:]); errors.Is(err, flag.ErrHelp) {
@@ -82,7 +83,7 @@ func run(args []string) error {
 			return errors.New("unexpected update arguments; see tmatrix update --help")
 		}
 		if *cancelWhenIdle {
-			if *whenIdle || *prefix != "" {
+			if *whenIdle || *force || *prefix != "" {
 				return errors.New("use --cancel-when-idle on its own")
 			}
 			dir, err := config.DefaultDir()
@@ -95,10 +96,20 @@ func run(args []string) error {
 			fmt.Println("No TMatrix update is scheduled.")
 			return nil
 		}
+		if *force {
+			if *whenIdle {
+				return errors.New("choose either --force or --when-idle")
+			}
+			return update.RunForce(*prefix, os.Stdin, os.Stdout, os.Stderr)
+		}
 		if *whenIdle {
 			return update.RunWhenIdle(*prefix, os.Stdin, os.Stdout, os.Stderr)
 		}
-		return update.Run(*prefix, os.Stdin, os.Stdout, os.Stderr)
+		if err := update.Run(*prefix, os.Stdin, os.Stdout, os.Stderr); errors.Is(err, backend.ErrUpgradeBusy) {
+			return fmt.Errorf("%w; run tmatrix update --when-idle to schedule it, or tmatrix update --force to stop all workers and update now", err)
+		} else {
+			return err
+		}
 	}
 	portable, profile, err := terminalSettings(*terminal, *color, os.Getenv)
 	if err != nil {

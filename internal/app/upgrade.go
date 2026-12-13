@@ -73,11 +73,13 @@ func upgradeConnection(ctx context.Context, dir string) (*backend.HTTP, error) {
 	}
 	snapshot, err := client.Snapshot(ctx)
 	if err != nil {
+		// A crash or SIGKILL leaves the record behind. Its PID may since have
+		// been reused by an unrelated process, which is not an active worker.
 		var record struct {
 			PID int `json:"pid"`
 		}
 		data, readErr := os.ReadFile(path)
-		if readErr == nil && json.Unmarshal(data, &record) == nil && record.PID > 0 && !processExists(record.PID) {
+		if readErr == nil && json.Unmarshal(data, &record) == nil && record.PID > 0 && !engineProcessAlive(record.PID) {
 			return nil, ctx.Err()
 		}
 		return nil, errors.New("cannot verify whether workers are active; upgrade deferred")
