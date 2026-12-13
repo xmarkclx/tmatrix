@@ -74,7 +74,7 @@ export interface RuntimeThreadOptions {
   editTask?: (action: TaskActionInput) => Promise<TaskEditResult>;
   /** Asks the person for one batch permission and waits for the decision. */
   requestPermission?: (request: PermissionRequestInput) => Promise<PermissionResult>;
-  /** Sends a live chat reply or waits for the person's next messages (Executive Officer turns). */
+  /** Sends a live chat reply, waits for the person's next messages or searches tasks (Executive Officer turns). */
   chat?: (input: ChatInput) => Promise<ChatResult>;
   /** Set only after the task lease was safely recovered from a dead owner. */
   rebuildOnResumeRejection?: boolean;
