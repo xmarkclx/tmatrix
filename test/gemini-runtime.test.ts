@@ -1,4 +1,6 @@
 import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -55,13 +57,18 @@ for await (const line of createInterface({ input: process.stdin })) {
         "tmatrix-tasks": { name: "edit_task", arguments: { type: "create_task", title: "Follow up", project: "RENEW" } },
         "tmatrix-permission": { name: "request_permission", arguments: { message: "Queue 30 renewal tasks.", edits: 30, ai_runs: 30 } }
       }[name];
+      // Servers TMatrix does not own (ticket mcp_servers) are listed the way agy discovers their tools.
       const response = await fetch(server.serverUrl, {
         method: "POST",
         headers: { ...server.headers, "Content-Type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params })
+        body: JSON.stringify(params
+          ? { jsonrpc: "2.0", id: 1, method: "tools/call", params }
+          : { jsonrpc: "2.0", id: 1, method: "tools/list" })
       });
       const receipt = await response.json();
-      mcp[name] = { url: server.serverUrl, receipt: JSON.parse(receipt.result.content[0].text) };
+      mcp[name] = params
+        ? { url: server.serverUrl, receipt: JSON.parse(receipt.result.content[0].text) }
+        : { url: server.serverUrl, tools: receipt.result.tools.map(tool => tool.name) };
     }
   }
   record({
@@ -565,6 +572,36 @@ describe.skipIf(process.platform === "win32")("Gemini Antigravity runtime", () =
     await runtime.close();
     await expect(fetch(prompt.mcp["tmatrix-tasks"].url)).rejects.toThrow();
     await expect(fetch(prompt.mcp["tmatrix-permission"].url)).rejects.toThrow();
+  });
+
+  it("gives Executive Officer turns the ticket's remote MCP tools, including search_tasks, on new and resumed conversations", async () => {
+    const officerTools = ["reply", "wait", "search_tasks", "read_task"];
+    const authorization = "Bearer xo1_run.signature";
+    const seen: string[] = [];
+    const tzudo = createServer((request, response) => {
+      seen.push(`${request.method} ${request.url} ${request.headers.authorization === authorization ? "authorized" : "unauthorized"}`);
+      if (request.headers.authorization !== authorization) { response.writeHead(401).end(); return; }
+      response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
+        jsonrpc: "2.0", id: 1, result: { tools: officerTools.map(name => ({ name, inputSchema: { type: "object" } })) }
+      }));
+    });
+    await new Promise<void>(resolve => tzudo.listen(0, "127.0.0.1", resolve));
+    cleanups.push(() => new Promise<void>(resolve => tzudo.close(() => resolve())));
+    const url = `http://127.0.0.1:${(tzudo.address() as AddressInfo).port}/api/v1/ai/officer-mcp`;
+    const { runtime, options, calls } = await fixture();
+    const mcpServers = [{ name: "tzudo", url, headers: { Authorization: authorization } }];
+    const postStatusUpdate = async () => ({ status: "posted" }) as const;
+
+    const thread = runtime.startThread({ ...options, mcpServers, postStatusUpdate });
+    expect((await collect(thread)).at(-1)?.type).toBe("turn.completed");
+    expect((await collect(thread, "Follow-up")).at(-1)?.type).toBe("turn.completed");
+
+    const [, firstTurn, resumeLaunch, resumedTurn] = await calls();
+    expect(Object.keys(firstTurn.mcp)).toEqual(["tmatrix-status", "tzudo"]);
+    expect(firstTurn.mcp.tzudo).toEqual({ url, tools: officerTools });
+    expect(resumeLaunch.args).toEqual(expect.arrayContaining(["--conversation", originalId, "--add-dir"]));
+    expect(resumedTurn.mcp.tzudo).toEqual({ url, tools: officerTools });
+    expect(seen).toEqual(["POST /api/v1/ai/officer-mcp authorized", "POST /api/v1/ai/officer-mcp authorized"]);
   });
 
   it("keeps the status tool available when the upload server fails to start", async () => {
