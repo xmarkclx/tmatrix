@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Logger } from "pino";
 import type { TicketApi } from "./api-client.js";
-import { toError, WorkerError } from "./errors.js";
+import { httpStatus, toError } from "./errors.js";
 import { redactSecrets } from "./helpers/redact-secrets.js";
 import type { PermissionRequestInput, PermissionStatus, Ticket } from "./types.js";
 
@@ -138,8 +138,4 @@ export class PermissionRequester {
 function refused(cause: unknown): boolean {
   const status = httpStatus(cause);
   return typeof status === "number" && status >= 400 && status < 500 && status !== 408 && status !== 429;
-}
-
-function httpStatus(cause: unknown): unknown {
-  return cause instanceof WorkerError && cause.code === "HTTP_STATUS_ERROR" ? cause.details.status : undefined;
 }

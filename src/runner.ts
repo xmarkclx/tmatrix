@@ -24,6 +24,7 @@ import type { TicketApi } from "./api-client.js";
 import {
   cancellationReason,
   errorContext,
+  httpStatus,
   toError,
   WorkerError
 } from "./errors.js";
@@ -136,7 +137,8 @@ type Handoff = Omit<z.infer<typeof handoffSchema>, "preserve_previous_handoff"> 
   Omit<Extract<ParsedHandoff, { outcome: "AI_RECHECK" }>, "preserve_previous_handoff">;
 
 export interface RunOutcome {
-  status: "completed" | "failed" | "cancelled";
+  /** `skipped` means Tzu Do refused the claim, so nothing ran and nothing was reported. */
+  status: "completed" | "failed" | "cancelled" | "skipped";
   threadId?: string;
 }
 
@@ -383,7 +385,12 @@ export class TicketRunner {
       log.info({ event: "worker.run_started", stage: "claim" }, "Ticket run started");
 
       try {
-        await this.stage(log, "claim", () => this.api.markTaken(ticket, options.signal));
+        const claimed = await this.stage(log, "claim", () => this.claim(ticket, options.signal));
+        if (!claimed) {
+          log.info({ event: "worker.claim_lost", stage: "claim", duration_ms: Date.now() - startedAtMs },
+            "Ticket was already finished, changed or claimed elsewhere; run skipped");
+          return { status: "skipped" };
+        }
         const history = await this.stage(log, "history", () => this.api.getHistory(ticket, options.signal));
         releaseConversation = await this.conversationStore?.acquire(ticket, options.signal);
         const recoveredAttempt = releaseConversation?.recoveredAttempt;
@@ -975,6 +982,17 @@ export class TicketRunner {
       ...(threadId ? { threadId } : {}),
       ...(usage ? { usage } : {})
     };
+  }
+
+  /** Returns false when Tzu Do refuses the claim. If the ticket is still owned here, the next poll returns it. */
+  private async claim(ticket: Ticket, signal?: AbortSignal): Promise<boolean> {
+    try {
+      await this.api.markTaken(ticket, signal);
+      return true;
+    } catch (cause) {
+      if (httpStatus(cause) === 409) return false;
+      throw cause;
+    }
   }
 
   private async stage<T>(log: Logger, name: string, operation: () => Promise<T>): Promise<T> {

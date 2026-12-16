@@ -14,6 +14,7 @@ export type CounterName =
   | "workers_completed"
   | "workers_failed"
   | "workers_cancelled"
+  | "workers_skipped"
   | "workers_cancellation_aborted"
   | "workers_ownership_revoked"
   | "recovery_payload_missing"
@@ -53,6 +54,7 @@ const COUNTERS: CounterName[] = [
   "workers_completed",
   "workers_failed",
   "workers_cancelled",
+  "workers_skipped",
   "workers_cancellation_aborted",
   "workers_ownership_revoked",
   "recovery_payload_missing",

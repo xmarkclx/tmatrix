@@ -99,6 +99,8 @@ export class Supervisor {
   private wakeController?: AbortController;
   // Retain a poll after an ambiguous timeout: the server may already have claimed work.
   private pendingPoll?: PollRequest;
+  /** Claims whose result was reported since the current poll began. Its response may still list them as owned. */
+  private readonly reportedDuringPoll = new Set<string>();
   private idleCycles = 0;
   private startupReconciled = false;
 
@@ -272,6 +274,7 @@ export class Supervisor {
     availableSlots: number,
     startupReconciliation: boolean
   ): Promise<PollCycleResult> {
+    if (!this.pendingPoll) this.reportedDuringPoll.clear();
     const request = this.pendingPoll ?? {
       poll_id: randomUUID(),
       instance_id: this.config.instance_id,
@@ -360,6 +363,15 @@ export class Supervisor {
       if (this.intakePaused || this.localStops.has(`${owned.ticket_id}:${owned.worker_id}`)) continue;
       if (this.isCancelledClaim(owned.ticket_id, owned.worker_id, pollId)) continue;
       if (this.running.has(owned.worker_id)) continue;
+      if (this.reportedDuringPoll.has(owned.worker_id)) {
+        this.logger.info({
+          event: "recovery.stale_ownership_ignored",
+          poll_id: pollId,
+          ticket_id: owned.ticket_id,
+          worker_id: owned.worker_id
+        }, "Ticket finished while this poll was in flight; not recovering it");
+        continue;
+      }
 
       const sameTicket = [...this.running.values()].find((worker) => worker.ticketId === owned.ticket_id);
       if (sameTicket) {
@@ -623,13 +635,17 @@ export class Supervisor {
       signal: controller.signal
     }).then((outcome) => {
       running.settledCleanly = true;
-      this.localState?.status(ticket.worker_id, outcome.status === "cancelled" ? "stopped" : outcome.status);
+      if (outcome.status === "completed" || outcome.status === "failed") this.reportedDuringPoll.add(ticket.worker_id);
+      this.localState?.status(ticket.worker_id,
+        outcome.status === "cancelled" || outcome.status === "skipped" ? "stopped" : outcome.status);
       this.metrics.increment(
         outcome.status === "completed"
           ? "workers_completed"
           : outcome.status === "cancelled"
             ? "workers_cancelled"
-            : "workers_failed"
+            : outcome.status === "skipped"
+              ? "workers_skipped"
+              : "workers_failed"
       );
       this.metrics.observeDuration("worker.run", Date.now() - running.startedAt);
       this.logger.info({
