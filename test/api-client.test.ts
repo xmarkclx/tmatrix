@@ -143,15 +143,15 @@ describe("ApiClient", () => {
   };
   const envelope = { ticket_id: "T-1001", worker_id: "w-1001", instance_id: "test-instance", swarm_id: "test-swarm", input_revision: 9 };
   const action = { id: "57a2a78b-74cc-4b85-b9f5-012b3e1ac620", type: "add_comment", target: "RENEW-39", text: "Renewal sent." } as const;
-  const permission = { id: "0b8f6c1e-3c57-4d0a-8a2e-5f1c9a7d4e21", message: "Queue 30 renewal tasks.", edits: 30, ai_runs: 30 };
+  const permission = { id: "0b8f6c1e-3c57-4d0a-8a2e-5f1c9a7d4e21", message: "Queue 30 renewal tasks.", ai_runs: 30 };
   const actionClient = (fetch: typeof globalThis.fetch) =>
     new ApiClient({ config: makeConfig(), logger: nullLogger(), metrics: new Metrics(), fetch, sleep: async () => undefined });
   const sent = (fetch: ReturnType<typeof vi.fn<typeof globalThis.fetch>>) =>
     fetch.mock.calls.map(([url, init]) => [url, init?.method, JSON.parse(String(init?.body))]);
 
   it("posts a task action with the same ID on retry and returns each kind of answer", async () => {
-    const applied = { status: "applied", task_id: "task-39", task_label: null, edits_used: 3, edits_free_limit: 20 };
-    const needsPermission = { status: "permission_required", reason: "edit_limit", message: "Ask the person first." };
+    const applied = { status: "applied", task_id: "task-39", task_label: null, edits_used: 3 };
+    const needsPermission = { status: "permission_required", reason: "ai_run", message: "Ask the person first." };
     const blocked = { status: "blocked", reason: "other_workspace", message: "That task is in another workspace." };
     const fetch = vi.fn<typeof globalThis.fetch>()
       .mockResolvedValueOnce(new Response(null, { status: 503 }))

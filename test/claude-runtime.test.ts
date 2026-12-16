@@ -80,7 +80,7 @@ appendFileSync("calls", JSON.stringify({
   ...(status ? { statusMcp: await callTool(status, "post_status_update", { text: input.message.content }) } : {}),
   ...(upload ? { uploadMcp: await callTool(upload, "upload_image", { path: input.message.content }) } : {}),
   ...(tasks ? { taskMcp: await callTool(tasks, "edit_task", { type: "add_comment", target: "RENEW-39", text: input.message.content }) } : {}),
-  ...(permission ? { permissionMcp: await callTool(permission, "request_permission", { message: input.message.content, edits: 30 }) } : {})
+  ...(permission ? { permissionMcp: await callTool(permission, "request_permission", { message: input.message.content, ai_runs: 30 }) } : {})
 }) + "\n");
 if (resume && !existsSync(session)) {
   output({ type: "result", subtype: "error_during_execution", is_error: true,
@@ -290,7 +290,7 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
 
   it("passes working task edit and permission tools to Claude, reuses both servers across turns and closes them", async () => {
     const { runtime, options, calls } = await fixture();
-    const applied = { status: "applied", task_id: "task-39", task_label: "RENEW-39", edits_used: 1, edits_free_limit: 20 } as const;
+    const applied = { status: "applied", task_id: "task-39", task_label: "RENEW-39", edits_used: 1 } as const;
     const editTask = vi.fn<NonNullable<RuntimeThreadOptions["editTask"]>>().mockResolvedValue(applied);
     const requestPermission = vi.fn<NonNullable<RuntimeThreadOptions["requestPermission"]>>().mockResolvedValue({ status: "approved" });
     const serverSchema = z.object({ url: z.url() });
@@ -312,7 +312,7 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
         [{ type: "add_comment", target: "RENEW-39", text: "First note." }],
         [{ type: "add_comment", target: "RENEW-39", text: "Second note." }]
       ]);
-      expect(requestPermission.mock.calls).toEqual([[{ message: "First note.", edits: 30 }], [{ message: "Second note.", edits: 30 }]]);
+      expect(requestPermission.mock.calls).toEqual([[{ message: "First note.", ai_runs: 30 }], [{ message: "Second note.", ai_runs: 30 }]]);
     } finally {
       await runtime.close();
     }

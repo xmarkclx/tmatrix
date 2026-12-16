@@ -325,7 +325,7 @@ describe("AppServerCodex", () => {
   it.each(["fresh", "resumed"] as const)("connects the task edit and permission tools for a %s conversation and closes them", async mode => {
     const server = resumeServer();
     const codex = new AppServerCodex({ environment: {}, spawnProcess: () => server.asProcess(), closeTimeoutMs: 20 });
-    const applied = { status: "applied", task_id: "task-39", task_label: "RENEW-39", edits_used: 1, edits_free_limit: 20 } as const;
+    const applied = { status: "applied", task_id: "task-39", task_label: "RENEW-39", edits_used: 1 } as const;
     const editTask = vi.fn(async () => applied);
     const requestPermission = vi.fn(async () => ({ status: "approved" }) as const);
     const options = { ...threadOptions, editTask, requestPermission };

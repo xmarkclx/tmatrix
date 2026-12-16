@@ -8,7 +8,7 @@ import { deferred, makeTicket } from "./helpers.js";
 type Apply = NonNullable<TicketApi["applyTaskAction"]>;
 const ticket = makeTicket({ input_revision: 3 });
 ticket.endpoints.task_action = "POST https://tasks.example.test/api/v1/ai/tickets/T-1001/task-actions";
-const applied = { status: "applied", task_id: "task-39", task_label: "RENEW-39", edits_used: 1, edits_free_limit: 20 } as const;
+const applied = { status: "applied", task_id: "task-39", task_label: "RENEW-39", edits_used: 1 } as const;
 
 function editor(applyTaskAction: Apply, signal?: AbortSignal) {
   return new TaskEditor({ api: { applyTaskAction }, ticket, logger: nullLogger(), inputRevision: 3, ...(signal ? { signal } : {}) });

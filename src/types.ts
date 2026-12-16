@@ -208,22 +208,20 @@ export type TaskAction = TaskActionInput & { id: string };
 export const taskActionResponseSchema = z.discriminatedUnion("status", [
   z.object({
     status: z.literal("applied"), task_id: z.string(), task_label: z.string().nullable(),
-    edits_used: z.number(), edits_free_limit: z.number()
+    edits_used: z.number()
   }),
-  z.object({ status: z.literal("permission_required"), reason: z.enum(["edit_limit", "ai_run"]), message: z.string() }),
+  z.object({ status: z.literal("permission_required"), reason: z.literal("ai_run"), message: z.string() }),
   z.object({ status: z.literal("blocked"), reason: z.string(), message: z.string() })
 ]);
 export type TaskActionResponse = z.infer<typeof taskActionResponseSchema>;
 
 export const PERMISSION_MESSAGE_LIMIT = 1_000;
-export const PERMISSION_EDITS_LIMIT = 1_000;
 export const PERMISSION_AI_RUNS_LIMIT = 500;
 
 /** One batch permission request; TMatrix adds the idempotency `id`. */
 export const permissionRequestInputSchema = z.object({
   message: z.string().min(1).max(PERMISSION_MESSAGE_LIMIT),
-  edits: z.number().int().min(1).max(PERMISSION_EDITS_LIMIT).optional(),
-  ai_runs: z.number().int().min(1).max(PERMISSION_AI_RUNS_LIMIT).optional()
+  ai_runs: z.number().int().min(1).max(PERMISSION_AI_RUNS_LIMIT)
 }).strict();
 export type PermissionRequestInput = z.infer<typeof permissionRequestInputSchema>;
 export type PermissionRequest = PermissionRequestInput & { id: string };
