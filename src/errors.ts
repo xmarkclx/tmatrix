@@ -23,6 +23,11 @@ export class WorkerError extends Error {
   }
 }
 
+/** The status of a rejected API request, if that is what failed. */
+export function httpStatus(cause: unknown): unknown {
+  return cause instanceof WorkerError && cause.code === "HTTP_STATUS_ERROR" ? cause.details.status : undefined;
+}
+
 export type RunCancellationKind = "user" | "ownership_revoked";
 
 /**

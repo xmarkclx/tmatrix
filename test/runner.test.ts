@@ -5,7 +5,7 @@ import type { Input } from "@openai/codex-sdk";
 import { describe, expect, it, vi } from "vitest";
 import { ApiClient, type TicketApi } from "../src/api-client.js";
 import { ConversationStore } from "../src/conversation-store.js";
-import { RunCancellationError } from "../src/errors.js";
+import { RunCancellationError, WorkerError } from "../src/errors.js";
 import { nullLogger } from "../src/logger.js";
 import { Metrics } from "../src/metrics.js";
 import type { CodexLike } from "../src/runner.js";
@@ -735,6 +735,25 @@ describe("TicketRunner", () => {
       user_message: "The branch A follow-up is ready for review.",
       final_response: "The branch A follow-up is ready for review."
     });
+  });
+
+  it.each([
+    { status: 409, outcome: "skipped", reports: 0 },
+    { status: 500, outcome: "failed", reports: 1 }
+  ])("ends as $outcome with $reports failure reports when the claim returns HTTP $status", async ({ status, outcome, reports }) => {
+    const api = apiMock();
+    api.markTaken.mockRejectedValue(new WorkerError({
+      message: `API returned HTTP ${status} for mark_taken`, code: "HTTP_STATUS_ERROR", stage: "http.mark_taken", details: { status }
+    }));
+    const capture: CodexCapture = {};
+    const runner = new TicketRunner({
+      codexFactory: () => codexMock([], capture), api, logger: nullLogger(), metrics: new Metrics()
+    });
+
+    expect(await runner.run(makeTicket(), { runId: "run-lost-claim", recovered: true })).toEqual({ status: outcome });
+    expect(api.reportResult).toHaveBeenCalledTimes(reports);
+    expect(api.getHistory).not.toHaveBeenCalled();
+    expect(capture.startThreadCalls).toBeUndefined();
   });
 
   it("reports a failed result when Codex emits turn.failed", async () => {

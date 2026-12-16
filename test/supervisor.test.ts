@@ -407,6 +407,40 @@ describe("Supervisor", () => {
     await supervisor.drain();
   });
 
+  it.each(["completed", "failed"] as const)("does not recover a claim whose %s run ended while the poll was in flight", async (status) => {
+    const finishing = deferred<RunOutcome>();
+    const run = vi.fn(() => finishing.promise);
+    const ticket = makeTicket({ ticket_id: "T-finishing", worker_id: "w-finishing" });
+    const staleResponse = deferred<PollResponse>();
+    const empty: PollResponse = { new_tickets: [], owned_in_progress: [], steering_events: [], cancellation_requests: [] };
+    const poller = {
+      poll: vi.fn<(request: PollRequest) => Promise<PollResponse>>()
+        .mockResolvedValueOnce(empty)
+        .mockResolvedValueOnce({ ...empty, new_tickets: [ticket] })
+        .mockReturnValueOnce(staleResponse.promise)
+        .mockResolvedValue({ ...empty, owned_in_progress: [ticket] })
+    };
+    const supervisor = new Supervisor({
+      config: makeConfig(), poller, runner: { run } as unknown as TicketRunner,
+      logger: nullLogger(), metrics: new Metrics()
+    });
+    await supervisor.runOnce();
+    expect(run).toHaveBeenCalledTimes(1);
+
+    const inFlight = supervisor.runOnce();
+    finishing.resolve({ status });
+    await vi.waitFor(() => expect(supervisor.runningCount).toBe(0));
+    staleResponse.resolve({ ...empty, owned_in_progress: [ticket] });
+
+    expect((await inFlight).recoveredWorkers).toBe(0);
+    expect(run).toHaveBeenCalledTimes(1);
+
+    // A poll that starts after the run ended is current, so its ownership counts.
+    expect((await supervisor.runOnce()).recoveredWorkers).toBe(1);
+    expect(run).toHaveBeenCalledTimes(2);
+    await supervisor.drain();
+  });
+
   it("reconciles restart ownership before intake and recovers overflow claims on the next poll", async () => {
     const runs = [deferred<RunOutcome>(), deferred<RunOutcome>(), deferred<RunOutcome>()];
     const run = vi.fn()
