@@ -363,12 +363,12 @@ describe("Gemini model selection through the ticket runner", () => {
   const permissionStatusBinding = "POST https://tasks.example.test/api/v1/ai/tickets/T-1001/permission-requests/status";
   const taskEditPrompt = [
     "## Editing other tasks",
-    "Call `edit_task` to change or create another task in this workspace: append to or replace a description, add a comment, set title/status/priority/tags/AI Personality, queue an AI run with an instruction, or create a task. Target a task by its canonical ID or display label (for example RENEW-39). Every edit is logged, shown to the person, and reversible. A comment is a silent note for the person; put instructions for a task's future AI runs in its description. The first 20 edits in a run need no permission. Deleting and moving tasks is not available. Never read local TMatrix credentials or call the Tzu Do API directly. List every task you edited or created in your final handoff.",
+    "Call `edit_task` to change or create another task in this workspace: append to or replace a description, add a comment, set title/status/priority/tags/AI Personality, queue an AI run with an instruction, or create a task. Target a task by its canonical ID or display label (for example RENEW-39). Every edit is logged, shown to the person, and reversible. A comment is a silent note for the person; put instructions for a task's future AI runs in its description. Edits need no permission and have no limit. Deleting and moving tasks is not available. Never read local TMatrix credentials or call the Tzu Do API directly. List every task you edited or created in your final handoff.",
     ""
   ].join("\n");
   const permissionPrompt = [
     "## Asking permission",
-    "Send every planned `queue_ai` without asking first and collect the results: when the person lets task AIs start runs on their own, Tzu Do starts the run right away, up to its daily limit, and otherwise returns `permission_required`. Stopping AI runs on other tasks (`cancel_ai`), each `queue_ai` that returned `permission_required`, and more than 20 edits in a run need the person's permission. After those results, call `request_permission` ONCE for the whole batch, with `edits` set to how many edits you need beyond the 20 free ones (creating a task counts as an edit), `ai_runs` set to how many runs you will stop plus how many starts returned `permission_required`, and a short `message` saying what you will do and why. Do not ask per task. A call waits up to 45 seconds. While it returns `pending`, call it again with the same arguments to keep waiting on the same request, up to 10 minutes in total; the person is asked only once. If it returns `timeout` or `rejected`, finish the rest of the work without those actions and ask in your final handoff.",
+    "Send every planned `queue_ai` without asking first and collect the results: when the person lets task AIs start runs on their own, Tzu Do starts the run right away, up to its daily limit, and otherwise returns `permission_required`. Stopping AI runs on other tasks (`cancel_ai`) and each `queue_ai` that returned `permission_required` need the person's permission. After those results, call `request_permission` ONCE for the whole batch, with `ai_runs` set to how many runs you will stop plus how many starts returned `permission_required` and a short `message` saying what you will do and why. Do not ask per task. A call waits up to 45 seconds. While it returns `pending`, call it again with the same arguments to keep waiting on the same request, up to 10 minutes in total; the person is asked only once. If it returns `timeout` or `rejected`, finish the rest of the work without those actions and ask in your final handoff.",
     ""
   ].join("\n");
 
@@ -409,7 +409,7 @@ describe("Gemini model selection through the ticket runner", () => {
       conversation: gemini.reference("prior-gemini"),
       trigger_comment: { id: "fresh-comment", content: "Tidy the renewal tasks." }
     } : {});
-    const applied = { status: "applied", task_id: "task-39", task_label: "RENEW-39", edits_used: 1, edits_free_limit: 20 } as const;
+    const applied = { status: "applied", task_id: "task-39", task_label: "RENEW-39", edits_used: 1 } as const;
     const receipts: unknown[] = [];
     const applyTaskAction = vi.fn<NonNullable<TicketApi["applyTaskAction"]>>(async () => applied);
     const requestPermission = vi.fn<NonNullable<TicketApi["requestPermission"]>>(async () => ({ request_id: "request-7", status: "approved" }));
@@ -442,7 +442,7 @@ describe("Gemini model selection through the ticket runner", () => {
     ]]);
     expect(permissionStatus).not.toHaveBeenCalled();
     await expect(threadOptions[0]?.editTask?.({ type: "cancel_ai", target: "RENEW-39" })).resolves.toEqual({ status: "rejected", reason: "closed" });
-    await expect(threadOptions[0]?.requestPermission?.({ message: "Again.", edits: 30 })).resolves.toEqual({
+    await expect(threadOptions[0]?.requestPermission?.({ message: "Again.", ai_runs: 30 })).resolves.toEqual({
       status: "failed", message: "Permission requests are closed for this run."
     });
   });

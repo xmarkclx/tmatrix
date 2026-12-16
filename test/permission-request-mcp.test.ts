@@ -44,21 +44,20 @@ describe("permission request MCP tool", () => {
           type: "object",
           properties: {
             message: { type: "string", minLength: 1, maxLength: 1000 },
-            edits: { type: "integer", minimum: 1, maximum: 1000 },
             ai_runs: { type: "integer", minimum: 1, maximum: 500 }
           },
-          required: ["message"], additionalProperties: false
+          required: ["message", "ai_runs"], additionalProperties: false
         }
       }] } });
       for (const args of [
-        {}, { edits: 30 }, { message: "", edits: 30 }, { message: "x".repeat(1001), edits: 30 }, { message: "Why", edits: 0 },
-        { message: "Why", edits: 1001 }, { message: "Why", edits: 1.5 }, { message: "Why", ai_runs: 501 },
-        { message: "Why", edits: 30, id: "f6a7a3a2-52d0-4c3b-9c0f-6f3a3a1d2b10" }
+        {}, { ai_runs: 30 }, { message: "Why" }, { message: "", ai_runs: 30 }, { message: "x".repeat(1001), ai_runs: 30 }, { message: "Why", ai_runs: 0 },
+        { message: "Why", ai_runs: 1.5 }, { message: "Why", ai_runs: 501 }, { message: "Why", edits: 30, ai_runs: 1 },
+        { message: "Why", ai_runs: 30, id: "f6a7a3a2-52d0-4c3b-9c0f-6f3a3a1d2b10" }
       ]) {
         expect(await call(args)).toMatchObject({ error: { code: -32602, message: "Invalid permission request arguments" } });
       }
       const inputs = [
-        { message: "Queue 30 renewal tasks.", edits: 30, ai_runs: 30 }, { message: "Edit 1000 tasks.", edits: 1000 },
+        { message: "Queue 30 renewal tasks.", ai_runs: 30 }, { message: "Stop 1 run.", ai_runs: 1 },
         { message: "Stop 500 runs.", ai_runs: 500 }
       ];
       const receipts = [{ status: "approved" }, { status: "rejected" }, timeout];

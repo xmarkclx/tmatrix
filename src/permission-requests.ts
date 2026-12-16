@@ -79,9 +79,6 @@ export class PermissionRequester {
     const run = this.controller.signal;
     const closed: PermissionResult = { status: "failed", message: "Permission requests are closed for this run." };
     if (run.aborted) return closed;
-    if (input.edits === undefined && input.ai_runs === undefined) {
-      return { status: "failed", message: "Set `edits`, `ai_runs`, or both." };
-    }
 
     // One slow request must not hold the tool call open past what the agent runtime allows.
     const call = new AbortController();

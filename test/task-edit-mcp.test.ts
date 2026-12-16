@@ -19,7 +19,7 @@ describe("task edit MCP tool", () => {
   });
 
   it("requires local authorization, lists the tool, validates arguments, and returns receipts", async () => {
-    const applied = { status: "applied", task_id: "task-39", task_label: "RENEW-39", edits_used: 1, edits_free_limit: 20 } as const;
+    const applied = { status: "applied", task_id: "task-39", task_label: "RENEW-39", edits_used: 1 } as const;
     const edit = vi.fn<NonNullable<RuntimeThreadOptions["editTask"]>>()
       .mockResolvedValueOnce(applied)
       .mockResolvedValueOnce({ status: "permission_required", reason: "ai_run", message: "Ask the person first." })
