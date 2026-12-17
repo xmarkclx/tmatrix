@@ -61,11 +61,12 @@ const imageTypes = new Map([
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const MAX_IMAGE_TOTAL_BYTES = 7 * 1024 * 1024;
 /**
- * Claude Code waits for its background shells before exiting, so a background
- * command blocked on input nothing will send (`codex exec` without `< /dev/null`)
- * would keep a finished run open and hold every later message in the queue. After
- * a reply, the background processes are checked at this interval; working ones
- * are waited on however long they take.
+ * A handoff that answers every message ends the process at once. After a reply that
+ * may still owe a mid-turn message its answer, Claude Code waits for its background
+ * shells before exiting, so a background command blocked on input nothing will send
+ * (`codex exec` without `< /dev/null`) would keep the run open and hold every later
+ * message in the queue. The background processes are then checked at this interval;
+ * working ones are waited on however long they take.
  */
 export const AFTER_REPLY_CHECK_MS = 60_000;
 
@@ -113,6 +114,12 @@ export function createClaudeRuntime(context: AdapterContext, executable: string,
      * everything it has already received and exits once it has nothing left to do.
      */
     let inbox: RuntimeProcess | undefined;
+    /**
+     * Messages the running process has received but not yet answered with a reply. A
+     * folded mid-turn message never gets its own reply, so this can stay above zero;
+     * the run then falls back to waiting for Claude Code to exit.
+     */
+    let unanswered = 0;
 
     async function steer(input: Input, turn: { signal?: AbortSignal } = {}): Promise<boolean> {
       if (!inbox) return false;
@@ -120,6 +127,7 @@ export function createClaudeRuntime(context: AdapterContext, executable: string,
       const target = inbox;
       if (!target || closePromise) return false;
       target.write(payload);
+      unanswered += 1;
       return true;
     }
 
@@ -166,11 +174,12 @@ export function createClaudeRuntime(context: AdapterContext, executable: string,
       turn.signal?.addEventListener("abort", abort, { once: true });
       let connected = false;
       let result: ClaudeResult | undefined;
-      /** Set when the process was stopped because it stayed open after its last reply. */
+      /** Set when the process was stopped after a complete reply: its handoff, or a stay-open reply. */
       let reaped = false;
       /** True between a reply and the next sign of a new turn (init, assistant or tool result). */
       let replied = false;
       let reaper: { cancel(): void } | undefined;
+      unanswered = 1;
       const usage = { input_tokens: 0, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0 };
       try {
         ensureOpen(turn.signal);
@@ -214,6 +223,10 @@ export function createClaudeRuntime(context: AdapterContext, executable: string,
             if (inbox === child) inbox = undefined;
             child.endInput();
             replied = true;
+            // Once every message has its reply, this reply is the run's handoff. Anything
+            // later comes from background tasks waking the session, not the person.
+            unanswered = Math.max(0, unanswered - 1);
+            const answeredEverything = unanswered === 0;
             const pid = child.pid;
             // One watcher per process. While Claude Code is answering a message it had
             // already received, it is never treated as idle.
@@ -240,6 +253,15 @@ export function createClaudeRuntime(context: AdapterContext, executable: string,
             const text = result.is_error || result.subtype !== "success" ? undefined : replyText(result, turn);
             if (text !== undefined) {
               yield { type: "item.completed", item: { id: randomUUID(), type: "agent_message", text } };
+              if (answeredEverything) {
+                reaped = true;
+                context.logger.warn({ event: "claude.stopped_after_handoff" },
+                  "Claude Code delivered its handoff; stopping it and its background tasks so they cannot start another reply");
+                await child.stop();
+                // stop() confirms only the CLI's exit for a leased process; end the rest of its group too.
+                if (pid !== undefined) try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ }
+                break;
+              }
             }
           }
         }
