@@ -1,3 +1,4 @@
+import { readLocalMcpServers } from "./local-mcp-servers.js";
 import { startLocalControlServer, type LocalControlServer } from "./local-control-server.js";
 import { LocalWorkerState } from "./local-worker-state.js";
 import { ApiClient } from "./api-client.js";
@@ -150,7 +151,9 @@ async function main(): Promise<void> {
       };
       const runner = new TicketRunner({ runtimeFactory: primary.runtimeFactory, api, logger: sourceLogger, metrics, conversationStore,
         ...(isProvider(adapter.id) || adapter.accounts ? { selectRuntime } : {}),
-        alertSecurityWarning: (alert, signal) => api.alertUserEmergency(alert, signal) });
+        alertSecurityWarning: (alert, signal) => api.alertUserEmergency(alert, signal),
+        localMcpServers: () => readLocalMcpServers({ settingsFile: resolve(configDirectory, "config.json"),
+          definitionsFile: resolve(homedir(), ".claude.json"), environment: process.env }) });
       let child!: Supervisor;
       const control = new ControlClient({ config: sourceConfig, logger: sourceLogger, metrics,
         onCancellation: request => { child.handleCancellation(request, "push"); } });

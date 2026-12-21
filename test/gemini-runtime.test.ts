@@ -51,6 +51,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     const config = JSON.parse(readFileSync(join(addedDir, ".agents", "mcp_config.json"), "utf8"));
     mcp = {};
     for (const [name, server] of Object.entries(config.mcpServers)) {
+      if (server.command) { mcp[name] = { stdio: server }; continue; }
       const params = {
         "tmatrix-status": { name: "post_status_update", arguments: { text: "Uploading screenshot" } },
         "tmatrix-upload": { name: "upload_image", arguments: { path: join(addedDir, "image-1.png") } },
@@ -602,6 +603,31 @@ describe.skipIf(process.platform === "win32")("Gemini Antigravity runtime", () =
     expect(resumeLaunch.args).toEqual(expect.arrayContaining(["--conversation", originalId, "--add-dir"]));
     expect(resumedTurn.mcp.tzudo).toEqual({ url, tools: officerTools });
     expect(seen).toEqual(["POST /api/v1/ai/officer-mcp authorized", "POST /api/v1/ai/officer-mcp authorized"]);
+  });
+
+  it("adds allowlisted local MCP servers next to the ticket's servers, with serverUrl for HTTP and a command for stdio", async () => {
+    const token = "Bearer ntn_static_integration_token";
+    const notion = createServer((request, response) => {
+      if (request.headers.authorization !== token) { response.writeHead(401).end(); return; }
+      response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
+        jsonrpc: "2.0", id: 1, result: { tools: [{ name: "notion-search", inputSchema: { type: "object" } }] }
+      }));
+    });
+    await new Promise<void>(resolve => notion.listen(0, "127.0.0.1", resolve));
+    cleanups.push(() => new Promise<void>(resolve => notion.close(() => resolve())));
+    const url = `http://127.0.0.1:${(notion.address() as AddressInfo).port}/mcp`;
+    const { runtime, options, calls } = await fixture();
+    const figma = { name: "figma", command: "/usr/local/bin/figma-readonly", args: ["mcp"], env: { FIGMA_TOKEN_FILE: "/private/figma" } };
+    const mcpServers = [{ name: "notion", url, headers: { Authorization: token } }, figma];
+
+    const thread = runtime.startThread({ ...options, mcpServers });
+    expect((await collect(thread)).at(-1)?.type).toBe("turn.completed");
+
+    const [, firstTurn] = await calls();
+    expect(firstTurn.mcp).toEqual({
+      notion: { url, tools: ["notion-search"] },
+      figma: { stdio: { command: figma.command, args: figma.args, env: figma.env } }
+    });
   });
 
   it("keeps the status tool available when the upload server fails to start", async () => {

@@ -7,7 +7,7 @@ import type { StatusUpdateResult } from "./status-updates.js";
 import type { ImageUploadResult } from "./image-uploads.js";
 import type { TaskEditResult } from "./task-edits.js";
 import type { PermissionResult } from "./permission-requests.js";
-import type { ExecutionProfile, PermissionRequestInput, ReasoningEffort, RemoteMcpServer, ServiceTier, TaskActionInput } from "./types.js";
+import type { ExecutionProfile, PermissionRequestInput, McpServer, ReasoningEffort, ServiceTier, TaskActionInput } from "./types.js";
 
 export type UserInput = { type: "text"; text: string } | { type: "local_image"; path: string };
 export type Input = string | UserInput[];
@@ -73,8 +73,8 @@ export interface RuntimeThreadOptions {
   editTask?: (action: TaskActionInput) => Promise<TaskEditResult>;
   /** Asks the person for one batch permission and waits for the decision. */
   requestPermission?: (request: PermissionRequestInput) => Promise<PermissionResult>;
-  /** Remote MCP servers from the ticket, added to the agent's MCP client as given. */
-  mcpServers?: RemoteMcpServer[];
+  /** The ticket's remote MCP servers plus allowlisted local ones, added to the agent's MCP client as given. */
+  mcpServers?: McpServer[];
   /** Set only after the task lease was safely recovered from a dead owner. */
   rebuildOnResumeRejection?: boolean;
 }

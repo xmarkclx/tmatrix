@@ -49,6 +49,9 @@ type Config struct {
 	InstanceID           string          `json:"instance_id"`
 	UpdateOrigin         string          `json:"update_origin"`
 	Sources              []Source        `json:"sources"`
+	// LocalMCPServers names the machine's MCP servers (from Claude Code's user
+	// config) that agent sessions may use. Servers not named here stay out.
+	LocalMCPServers []string `json:"local_mcp_servers,omitempty"`
 }
 
 func Default() Config {
@@ -133,6 +136,31 @@ func ValidatePollURL(raw string) error {
 	return nil
 }
 
+var mcpServerName = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+
+// MaxLocalMCPServers matches the engine's limit on the allowlist.
+const MaxLocalMCPServers = 16
+
+func ValidateLocalMCPServers(names []string) error {
+	if len(names) > MaxLocalMCPServers {
+		return fmt.Errorf("at most %d local MCP servers can be allowed", MaxLocalMCPServers)
+	}
+	seen := make(map[string]bool)
+	for _, name := range names {
+		if !mcpServerName.MatchString(name) {
+			return fmt.Errorf("local MCP server name %q must be 1 to 32 lowercase letters, digits, - or _, starting with a letter", name)
+		}
+		if strings.HasPrefix(name, "tmatrix") {
+			return fmt.Errorf("local MCP server name %q is reserved for TMatrix tools", name)
+		}
+		if seen[name] {
+			return fmt.Errorf("local MCP server %q is listed twice", name)
+		}
+		seen[name] = true
+	}
+	return nil
+}
+
 func Validate(c Config) error {
 	if c.Version != 2 {
 		return errors.New("unsupported settings version")
@@ -179,6 +207,9 @@ func Validate(c Config) error {
 			return errors.New("duplicate source credential reference")
 		}
 		credentials[source.CredentialID] = true
+	}
+	if err := ValidateLocalMCPServers(c.LocalMCPServers); err != nil {
+		return err
 	}
 	if len(c.EngineDir) > 4096 || strings.ContainsRune(c.EngineDir, '\x00') {
 		return errors.New("invalid engine directory")

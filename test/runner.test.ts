@@ -562,6 +562,33 @@ describe("TicketRunner", () => {
     expect(String(capture.prompts?.[0])).not.toContain("mcp_servers");
   });
 
+  it("adds allowlisted local MCP servers to the ticket's servers, and a broken allowlist does not fail the ticket", async () => {
+    const tzudo = { name: "tzudo", url: "https://tasks.example.test/api/v1/ai/officer-mcp", headers: { Authorization: "Bearer xo1_run.secret-signature" } };
+    const notion = { name: "notion", command: "npx", args: ["-y", "@notionhq/notion-mcp-server"], env: { NOTION_TOKEN: "ntn_secret" } };
+    const shadow = { name: "tzudo", url: "https://local.example.test/mcp", headers: {} };
+    const runWith = async (localMcpServers: () => Promise<{ servers: typeof notion[] | typeof shadow[]; skipped: [] }>) => {
+      const capture: CodexCapture = {};
+      const runner = new TicketRunner({
+        codexFactory: () => codexMock([[
+          { type: "item.completed", item: { id: "message", type: "agent_message", text: handoffText("AI_DONE", "Replied.", "Done.") } },
+          { type: "turn.completed", usage }
+        ]], capture),
+        api: apiMock(), logger: nullLogger(), metrics: new Metrics(), localMcpServers
+      });
+      const outcome = await runner.run(makeTicket({ mcp_servers: [tzudo] }), { runId: "run-with-local-mcp", recovered: false });
+      return { capture, outcome };
+    };
+
+    const { capture } = await runWith(async () => ({ servers: [notion], skipped: [] }));
+    expect(capture.threadOptions).toMatchObject({ mcpServers: [notion, tzudo] });
+    expect(String(capture.prompts?.[0])).not.toContain("ntn_secret");
+
+    expect((await runWith(async () => ({ servers: [shadow], skipped: [] }))).capture.threadOptions).toMatchObject({ mcpServers: [tzudo] });
+
+    const broken = await runWith(async () => { throw new SyntaxError("Unexpected token"); });
+    expect(broken.capture.threadOptions).toMatchObject({ mcpServers: [tzudo] });
+  });
+
   it("does not append file inventories or hunks to the authored result", async () => {
     const api = apiMock();
     const runner = new TicketRunner({

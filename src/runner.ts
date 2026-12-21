@@ -8,6 +8,7 @@ import { handoffShaped } from "./helpers/handoff-shaped.js";
 import { workerTitle } from "./helpers/worker-title.js";
 import { boundContext, stripConversationReference, type ConversationLease, type ConversationStore } from "./conversation-store.js";
 import type { WorkerObservation } from "./local-worker-state.js";
+import { mergeMcpServers, type LocalMcpSelection } from "./local-mcp-servers.js";
 import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
@@ -36,7 +37,7 @@ import { TaskEditor } from "./task-edits.js";
 import { PermissionRequester } from "./permission-requests.js";
 import { deliverResult } from "./result-delivery.js";
 import { withImageLinkNote } from "./helpers/image-links.js";
-import { conversationReferenceSchema } from "./types.js";
+import { conversationReferenceSchema, type McpServer } from "./types.js";
 import { isProvider, providers, type Provider } from "./runtime-routing.js";
 import type {
   ConversationReference,
@@ -246,6 +247,7 @@ export class TicketRunner {
   private readonly metrics: Metrics;
   private readonly fallbackWorkingDirectory: string;
   private readonly conversationStore: ConversationStore | undefined;
+  private readonly localMcpServers: (() => Promise<LocalMcpSelection>) | undefined;
 
   constructor(options: {
     alertSecurityWarning?: AlertSecurityWarning;
@@ -258,6 +260,8 @@ export class TicketRunner {
     metrics: Metrics;
     workingDirectory?: string;
     conversationStore?: ConversationStore;
+    /** Reads the local MCP servers the person allowlisted in TMatrix settings. */
+    localMcpServers?: () => Promise<LocalMcpSelection>;
   }) {
     const factory = options.runtimeFactory ?? options.codexFactory;
     if (!factory) throw new Error("A runtime factory is required");
@@ -270,6 +274,20 @@ export class TicketRunner {
     this.metrics = options.metrics;
     this.fallbackWorkingDirectory = options.workingDirectory ?? DEFAULT_WORKING_DIRECTORY;
     this.conversationStore = options.conversationStore;
+    this.localMcpServers = options.localMcpServers;
+  }
+
+  /** A broken allowlist or definitions file must not fail the ticket; the agent runs without those servers. */
+  private async readLocalMcpServers(log: Logger): Promise<McpServer[]> {
+    if (!this.localMcpServers) return [];
+    try {
+      const { servers, skipped } = await this.localMcpServers();
+      if (skipped.length) log.warn({ event: "local_mcp.skipped", servers: skipped }, "Some allowlisted local MCP servers were not passed to the agent");
+      return servers;
+    } catch {
+      log.warn({ event: "local_mcp.unavailable" }, "Allowlisted local MCP servers unavailable; execution continues");
+      return [];
+    }
   }
 
   async run(ticket: Ticket, options: {
@@ -295,6 +313,7 @@ export class TicketRunner {
       reasoning_effort: profile.reasoning_effort,
       service_tier: profile.service_tier
     });
+    const mcpServers = mergeMcpServers(await this.readLocalMcpServers(log), ticket.mcp_servers);
     const warning = this.alertSecurityWarning ? createSecurityWarningReporter({
       ticket, alert: this.alertSecurityWarning, logger: log,
       ...(options.signal ? { signal: options.signal } : {})
@@ -523,7 +542,7 @@ export class TicketRunner {
             if (imageUploads) threadOptions.uploadImage = (path) => imageUploads.upload(path);
             if (taskEdits) threadOptions.editTask = (action) => taskEdits.edit(action);
             if (permissions) threadOptions.requestPermission = (request) => permissions.request(request);
-            if (ticket.mcp_servers?.length) threadOptions.mcpServers = ticket.mcp_servers;
+            if (mcpServers.length) threadOptions.mcpServers = mcpServers;
             if (!switching && !previousAttempt && releaseConversation?.recovered) threadOptions.rebuildOnResumeRejection = true;
             if (previousAttempt && !runtime.resumeThread) throw unverifiedRuntimeRecovery();
             if (resumeId && !runtime.resumeThread && !providerChanged) {

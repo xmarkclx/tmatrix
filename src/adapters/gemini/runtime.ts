@@ -8,6 +8,7 @@ import { LEASE_ENV } from "../../conversation-recovery.js";
 import { WorkerError } from "../../errors.js";
 import { startImageUploadMcp } from "../../image-upload-mcp.js";
 import type { LocalMcpServer } from "../../local-mcp.js";
+import type { StdioMcpServer } from "../../types.js";
 import { startPermissionRequestMcp } from "../../permission-request-mcp.js";
 import type {
   AdapterContext, Input, RuntimeCreator, RuntimeThreadOptions, ThreadLike, WorkerThreadEvent
@@ -311,7 +312,8 @@ function argumentsFor(
 }
 
 async function prepareMcpDirectory(
-  servers: Record<string, Pick<LocalMcpServer, "url"> & { headers: Record<string, string> } | undefined>, existing: string | undefined
+  servers: Record<string, Pick<LocalMcpServer, "url"> & { headers: Record<string, string> } | Omit<StdioMcpServer, "name"> | undefined>,
+  existing: string | undefined
 ): Promise<string> {
   const directory = existing ?? await mkdtemp(join(tmpdir(), "tmatrix-agy-mcp-"));
   const configDirectory = join(directory, ".agents");
@@ -320,7 +322,9 @@ async function prepareMcpDirectory(
     await mkdir(configDirectory);
     await writeFile(join(configDirectory, "mcp_config.json"), JSON.stringify({
       mcpServers: Object.fromEntries(Object.entries(servers).flatMap(([name, server]) =>
-        server ? [[name, { serverUrl: server.url, headers: server.headers }]] : []))
+        // agy reads HTTP servers from serverUrl, not url.
+        !server ? [] : [[name, "url" in server ? { serverUrl: server.url, headers: server.headers }
+          : { command: server.command, args: server.args, env: server.env }]]))
     }), { mode: 0o600 });
     return directory;
   } catch (error) {
