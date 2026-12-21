@@ -93,7 +93,7 @@ func TestDownloadInstaller(t *testing.T) {
 				io.WriteString(w, tc.body)
 			}))
 			defer server.Close()
-			got, err := downloadInstaller(server.Client(), server.URL)
+			got, err := download(server.Client(), server.URL, maxInstallerSize, "update installer")
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("download error = %v, wantErr %v", err, tc.wantErr)
 			}
@@ -113,7 +113,7 @@ func TestDownloadInstallerRejectsTruncatedBody(t *testing.T) {
 		io.WriteString(w, "partial installer")
 	}))
 	defer server.Close()
-	if script, err := downloadInstaller(server.Client(), server.URL); err == nil || script != nil {
+	if script, err := download(server.Client(), server.URL, maxInstallerSize, "update installer"); err == nil || script != nil {
 		t.Fatalf("partial download accepted: %q, %v", script, err)
 	}
 }
@@ -130,7 +130,7 @@ func TestInstallerRedirectRequiresHTTPS(t *testing.T) {
 	defer secure.Close()
 	client := installerClient()
 	client.Transport = secure.Client().Transport
-	if script, err := downloadInstaller(client, secure.URL); err == nil || script != nil {
+	if script, err := download(client, secure.URL, maxInstallerSize, "update installer"); err == nil || script != nil {
 		t.Fatalf("insecure redirect accepted: %q, %v", script, err)
 	}
 	if requested {
@@ -147,13 +147,16 @@ func TestRunInstallerPassesLiteralArgumentsAndStreams(t *testing.T) {
 	t.Setenv("TMATRIX_REPO", "example/other")
 	t.Setenv("TMATRIX_VERSION", "v0.0.1")
 	prefix := filepath.Join(t.TempDir(), "spaces 'quotes' $(touch INJECTED); &")
-	script := []byte("printf '%s\\n' \"$0\" \"$@\"\nread -r value\nprintf 'input: %s\\n' \"$value\"\nprintf 'installer progress\\n' >&2\n")
+	// The installer sees the verified checksums and signature beside it.
+	script := []byte("printf '%s\\n' \"$0\" \"$@\"\ncat \"$6\" \"$6.sig\"\nread -r value\nprintf 'input: %s\\n' \"$value\"\nprintf 'installer progress\\n' >&2\n")
+	release := verifiedRelease{tag: "v1.2.3", installer: script, checksums: []byte("fixture checksums\n"), signature: []byte("fixture signature\n")}
 	var stdout, stderr bytes.Buffer
-	if err := runInstaller(script, prefix, strings.NewReader("fixture\n"), &stdout, &stderr); err != nil {
+	if err := runInstaller(release, prefix, strings.NewReader("fixture\n"), &stdout, &stderr); err != nil {
 		t.Fatal(err)
 	}
 	lines := strings.SplitN(stdout.String(), "\n", 2)
-	if len(lines) != 2 || lines[1] != fmt.Sprintf("--repo\nxmarkclx/tmatrix\n--version\nlatest\n--prefix\n%s\ninput: fixture\n", prefix) {
+	checksums := filepath.Join(filepath.Dir(lines[0]), "checksums.txt")
+	if len(lines) != 2 || lines[1] != fmt.Sprintf("--repo\nxmarkclx/tmatrix\n--version\nv1.2.3\n--checksums\n%s\n--prefix\n%s\nfixture checksums\nfixture signature\ninput: fixture\n", checksums, prefix) {
 		t.Fatalf("unexpected installer arguments or input: %q", stdout.String())
 	}
 	if stderr.String() != "installer progress\n" {
@@ -169,7 +172,7 @@ func TestRunInstallerReportsFailureAndCleansUp(t *testing.T) {
 		t.Skip("sh unavailable")
 	}
 	var stdout, stderr bytes.Buffer
-	err := runInstaller([]byte("printf '%s' \"$0\"\necho 'setup incomplete' >&2\nexit 42\n"), t.TempDir(), nil, &stdout, &stderr)
+	err := runInstaller(verifiedRelease{tag: "v1.2.3", installer: []byte("printf '%s' \"$0\"\necho 'setup incomplete' >&2\nexit 42\n")}, t.TempDir(), nil, &stdout, &stderr)
 	if err == nil || !strings.Contains(err.Error(), "exit status 42") || !strings.Contains(err.Error(), "failed or was deferred") {
 		t.Fatalf("installer failure lost: %v", err)
 	}
@@ -201,9 +204,9 @@ func TestRunForceStopsWorkersAfterDownloadAndClearsSchedule(t *testing.T) {
 		t.Fatal(err)
 	}
 	var steps []string
-	fetch := func(io.Writer) ([]byte, error) {
+	fetch := func(io.Writer) (verifiedRelease, error) {
 		steps = append(steps, "fetch")
-		return []byte("echo installed \"$6\"\n"), nil
+		return verifiedRelease{tag: "v1.2.3", installer: []byte("echo installed \"$8\"\n")}, nil
 	}
 	stop := func(stopDir string, _ io.Writer) error {
 		if stopDir != dir {
@@ -237,7 +240,9 @@ func TestRunForceKeepsWorkersWhenDownloadFails(t *testing.T) {
 	dir := t.TempDir()
 	stopped := false
 	err := runForce(dir, filepath.Join(dir, "install"), func(string, io.Writer) error { stopped = true; return nil },
-		func(io.Writer) ([]byte, error) { return nil, errors.New("fictional network failure") }, nil, io.Discard, io.Discard)
+		func(io.Writer) (verifiedRelease, error) {
+			return verifiedRelease{}, errors.New("fictional network failure")
+		}, nil, io.Discard, io.Discard)
 	if err == nil || stopped {
 		t.Fatalf("err = %v, stopped = %v", err, stopped)
 	}

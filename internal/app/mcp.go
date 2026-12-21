@@ -1,6 +1,9 @@
 package app
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 
 	"tmatrix/internal/config"
 )
@@ -19,7 +23,8 @@ const mcpUsage = `Usage: tmatrix mcp list | tmatrix mcp {allow|remove} <name>...
 
 Agent sessions get only the local MCP servers allowed here. Definitions come
 from Claude Code's user config (~/.claude.json, "claude mcp add --scope user").
-Changes apply to the next task without restarting the engine.
+Changes apply to the next task without restarting the engine. If a definition
+changes later, agents stop getting it until you allow it again.
 
 Unattended runs cannot finish a browser sign-in. A hosted OAuth server such as
 https://mcp.notion.com/mcp stops working once its sign-in expires. Prefer a
@@ -34,6 +39,8 @@ type localMCPServer struct {
 	URL     string            `json:"url"`
 	Command string            `json:"command"`
 	Headers map[string]string `json:"headers"`
+	// Pin is the definition's hash; the engine passes the server on only while it matches the saved pin.
+	Pin string `json:"-"`
 }
 
 func (s localMCPServer) transport() string {
@@ -73,7 +80,7 @@ func RunMCP(dir string, args []string, output io.Writer) error {
 	}
 	switch {
 	case len(args) == 1 && args[0] == "list":
-		return listMCP(output, machine, cfg.LocalMCPServers)
+		return listMCP(output, machine, cfg)
 	case len(args) > 1 && args[0] == "allow":
 		for _, name := range args[1:] {
 			server, ok := machine[name]
@@ -86,19 +93,47 @@ func RunMCP(dir string, args []string, output io.Writer) error {
 			if !slices.Contains(cfg.LocalMCPServers, name) {
 				cfg.LocalMCPServers = append(cfg.LocalMCPServers, name)
 			}
+			// Allowing again approves the current definition.
+			if cfg.LocalMCPServerPins == nil {
+				cfg.LocalMCPServerPins = map[string]string{}
+			}
+			cfg.LocalMCPServerPins[name] = server.Pin
 		}
 	case len(args) > 1 && args[0] == "remove":
 		cfg.LocalMCPServers = slices.DeleteFunc(cfg.LocalMCPServers, func(name string) bool { return slices.Contains(args[1:], name) })
+		for _, name := range args[1:] {
+			delete(cfg.LocalMCPServerPins, name)
+		}
 	default:
 		return errors.New(mcpUsage)
 	}
 	if len(cfg.LocalMCPServers) == 0 {
 		cfg.LocalMCPServers = nil
 	}
+	if len(cfg.LocalMCPServerPins) == 0 {
+		cfg.LocalMCPServerPins = nil
+	}
 	if err := config.Save(dir, cfg); err != nil {
 		return err
 	}
-	return listMCP(output, machine, cfg.LocalMCPServers)
+	return listMCP(output, machine, cfg)
+}
+
+// mcpDefinitionPin must match mcpDefinitionPin in src/local-mcp-servers.ts:
+// SHA-256 of the definition as compact JSON with sorted keys and no HTML escaping.
+func mcpDefinitionPin(raw json.RawMessage) string {
+	var value any
+	if json.Unmarshal(raw, &value) != nil {
+		return ""
+	}
+	var buffer bytes.Buffer
+	encoder := json.NewEncoder(&buffer)
+	encoder.SetEscapeHTML(false)
+	if encoder.Encode(value) != nil {
+		return ""
+	}
+	sum := sha256.Sum256(bytes.TrimSuffix(buffer.Bytes(), []byte("\n")))
+	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
 func readLocalMCPServers(path string) (map[string]localMCPServer, error) {
@@ -122,13 +157,15 @@ func readLocalMCPServers(path string) (map[string]localMCPServer, error) {
 		var server localMCPServer
 		// An entry TMatrix cannot read is listed as unsupported rather than hiding the rest.
 		_ = json.Unmarshal(raw, &server)
+		server.Pin = mcpDefinitionPin(raw)
 		servers[name] = server
 	}
 	return servers, nil
 }
 
 // listMCP prints names and transports only; URLs, headers and environment values can hold tokens.
-func listMCP(output io.Writer, machine map[string]localMCPServer, allowed []string) error {
+func listMCP(output io.Writer, machine map[string]localMCPServer, cfg config.Config) error {
+	allowed := cfg.LocalMCPServers
 	names := make([]string, 0, len(machine))
 	for name := range machine {
 		names = append(names, name)
@@ -145,6 +182,10 @@ func listMCP(output io.Writer, machine map[string]localMCPServer, allowed []stri
 		switch {
 		case transport == "":
 			transport = "unsupported"
+		case mark == "✓" && cfg.LocalMCPServerPins[name] != server.Pin:
+			note = "  changed since allowed; agents skip it until you run: tmatrix mcp allow " + name
+		case transport == "http" && !server.loopback() && !strings.HasPrefix(server.URL, "https://"):
+			note = "  plain http; agents skip it (use https)"
 		case transport == "http" && len(server.Headers) == 0 && !server.loopback():
 			note = "  browser sign-in; can expire in unattended runs"
 		}

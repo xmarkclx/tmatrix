@@ -156,6 +156,12 @@ export class AppServerCodex implements RuntimeLike {
     const tasks = await this.taskServerPromise;
     const permission = await this.permissionServerPromise;
     return {
+      // Remote tools such as Tzu Do's chat "wait" can listen for up to 40 seconds per call.
+      ...Object.fromEntries(remote.filter(server => !server.name.startsWith("tmatrix")).map(server => [server.name, {
+        ...("url" in server ? { url: server.url, http_headers: server.headers } : { command: server.command, args: server.args, env: server.env }),
+        enabled: true, tool_timeout_sec: PERMISSION_TOOL_TIMEOUT_SECONDS
+      }])),
+      // TMatrix's own tools come last so no other entry can replace them.
       ...(warning ? { tmatrix_security_warning: {
         url: warning.url, http_headers: warning.headers, enabled: true
       } } : {}),
@@ -174,12 +180,7 @@ export class AppServerCodex implements RuntimeLike {
       // request_permission waits up to ten minutes for the person; Codex stops tool calls after 60 seconds by default.
       ...(permission ? { tmatrix_permission: {
         url: permission.url, http_headers: permission.headers, enabled: true, tool_timeout_sec: PERMISSION_TOOL_TIMEOUT_SECONDS
-      } } : {}),
-      // Remote tools such as Tzu Do's chat "wait" can listen for up to 40 seconds per call.
-      ...Object.fromEntries(remote.map(server => [server.name, {
-        ...("url" in server ? { url: server.url, http_headers: server.headers } : { command: server.command, args: server.args, env: server.env }),
-        enabled: true, tool_timeout_sec: PERMISSION_TOOL_TIMEOUT_SECONDS
-      }]))
+      } } : {})
     };
   }
 

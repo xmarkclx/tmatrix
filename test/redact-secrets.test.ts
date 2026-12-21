@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { redactSecrets } from "../src/helpers/redact-secrets.js";
+import { redactPayload, redactSecrets } from "../src/helpers/redact-secrets.js";
 
 describe("redactSecrets", () => {
   it.each([
@@ -32,7 +32,31 @@ describe("redactSecrets", () => {
     ["https://demo:fictional@example.test/", "https://[redacted]@example.test/"],
     ["mytoken=ordinary; source=reply\nkey=\nBuild complete.", "mytoken=ordinary; source=reply\nkey=\nBuild complete."],
     ["Key: the six flagged URLs need review.", "Key: the six flagged URLs need review."],
+    ["postgres://app:fictional@db.internal/app and redis://:fictional@cache:6379", "postgres://[redacted]@db.internal/app and redis://[redacted]@cache:6379"],
+    [`Notion ntn_${"a1".repeat(23)} and secret_${"b".repeat(43)}`, "Notion [redacted] and [redacted]"],
+    [`Figma figd_${"c-".repeat(20)} npm npm_${"d".repeat(36)} GitLab glpat-${"e".repeat(20)}`, "Figma [redacted] npm [redacted] GitLab [redacted]"],
+    [`HF hf_${"f".repeat(34)} Stripe sk_live_${"g".repeat(24)}`, "HF [redacted] Stripe [redacted]"],
+    ["npm_config_cache and secret_manager_key stay readable.", "npm_config_cache and secret_manager_key stay readable."],
   ])("redacts secrets in case %#", (input, expected) => {
     expect(redactSecrets(input)).toBe(expected);
+  });
+});
+
+describe("redactPayload", () => {
+  it("redacts every string in a nested payload and keeps TMatrix's conversation marker intact", () => {
+    const marker = `<!-- tmatrix-conversation:v1:eyJ2ZXJzaW9uIjoxfQ.${"a".repeat(64)} -->`;
+    expect(redactPayload({
+      ticket_id: "ticket-1", input_revision: 3, close_task: false,
+      user_message: "Done. The key was tzu_live_fictional1.",
+      context_summary: `Used password=fictional\n\n${marker}`,
+      error: { message: "Bearer fictional-token rejected" },
+      action: { type: "add_comment", tags: ["ghp_fakeExample1234567890"] }
+    })).toEqual({
+      ticket_id: "ticket-1", input_revision: 3, close_task: false,
+      user_message: "Done. The key was [redacted].",
+      context_summary: `Used password=[redacted]\n\n${marker}`,
+      error: { message: "Bearer [redacted] rejected" },
+      action: { type: "add_comment", tags: ["[redacted]"] }
+    });
   });
 });

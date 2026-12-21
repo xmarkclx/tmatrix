@@ -7,6 +7,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   codexPlatform, installCodexRelease, isStableCodexVersion, latestStableCodexRelease, type CodexRelease
 } from "../src/adapters/codex/release.js";
+import { registrySignatures } from "./fixtures/npm-registry.js";
+
+// Trust a throwaway registry key in place of npm's pinned key.
+vi.mock("../src/adapters/npm-registry-signature.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../src/adapters/npm-registry-signature.js")>(),
+  NPM_REGISTRY_KEYS: (await import("./fixtures/npm-registry.js")).testRegistryKeys
+}));
 
 const target = codexPlatform();
 const version = "1.2.3";
@@ -83,13 +90,31 @@ describe("stable Codex release resolution", () => {
         name: "@openai/codex", version,
         optionalDependencies: { [target.packageName]: `npm:@openai/codex@${packageVersion}` }
       }))
-      .mockResolvedValueOnce(Response.json({ ...packageManifest, dist: { tarball: tarballUrl, integrity: expected.integrity } }));
+      .mockResolvedValueOnce(Response.json({ ...packageManifest, dist: {
+        tarball: tarballUrl, integrity: expected.integrity,
+        signatures: registrySignatures("@openai/codex", packageVersion, expected.integrity)
+      } }));
     vi.stubGlobal("fetch", fetchMock);
     await expect(latestStableCodexRelease()).resolves.toEqual(expected);
     expect(fetchMock.mock.calls.map((call) => String(call[0]))).toEqual([
       "https://registry.npmjs.org/@openai/codex/latest", `https://registry.npmjs.org/@openai/codex/${packageVersion}`
     ]);
     expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({ redirect: "error" });
+  });
+
+  it.each([
+    ["missing", undefined],
+    ["signed for another integrity", registrySignatures("@openai/codex", packageVersion, `sha512-${Buffer.alloc(64, 2).toString("base64")}`)],
+    ["signed for another version", registrySignatures("@openai/codex", `1.2.2-${target.suffix}`, `sha512-${Buffer.alloc(64, 1).toString("base64")}`)]
+  ])("refuses a native package whose registry signature is %s", async (_name, signatures) => {
+    vi.stubGlobal("fetch", vi.fn()
+      .mockResolvedValueOnce(Response.json({
+        name: "@openai/codex", version, optionalDependencies: { [target.packageName]: `npm:@openai/codex@${packageVersion}` }
+      }))
+      .mockResolvedValueOnce(Response.json({ ...packageManifest, dist: {
+        tarball: tarballUrl, integrity: `sha512-${Buffer.alloc(64, 1).toString("base64")}`, signatures
+      } })));
+    await expect(latestStableCodexRelease()).rejects.toThrow("no valid npm registry signature");
   });
 
   it.each(["1.2.3-beta.1", "1.2.3-alpha", "1.2.3+local", "v1.2.3", "01.2.3", "latest"])("rejects non-stable tag %s", async (invalid) => {

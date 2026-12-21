@@ -103,13 +103,50 @@ class ReleaseTests(unittest.TestCase):
                             info.type = tarfile.SYMTYPE
                             info.linkname = "/tmp/outside"
                         bundle.addfile(info, io.BytesIO())
+        names = [path.name for path in sorted(dist.glob("tmatrix_*"))] + list(verify.SCRIPTS)
+        (dist / "checksums.txt").write_text("".join("0" * 64 + "  " + name + "\n" for name in names))
+
+    def signature_check(self, returncode=0):
+        """Stand in for the Go signature verifier, recording its arguments."""
+        self.verifier_calls = []
+
+        def run(args, **kwargs):
+            self.verifier_calls.append(args)
+            return subprocess.CompletedProcess(args, returncode, "", "fixture signature mismatch")
+        return patch.object(verify.subprocess, "run", side_effect=run)
 
     def test_archive_allowlist(self):
         self.archives()
-        verify.verify(self.root)
+        with self.signature_check():
+            verify.verify(self.root)
         self.archives(extra=True)
         with self.assertRaisesRegex(RuntimeError, "allowlist"):
             verify.verify(self.root)
+
+    def test_signed_checksums_cover_every_archive_and_script(self):
+        self.archives()
+        with self.signature_check():
+            verify.verify(self.root)
+        args = self.verifier_calls[0]
+        self.assertEqual(args[:5], ["go", "run", "./cmd/tmatrix-sign", "verify", str(self.root / "dist/checksums.txt")])
+        self.assertIn(f"install.sh={self.root / 'scripts/install.sh'}", args)
+        self.assertEqual(sum(arg.startswith("tmatrix_test_") for arg in args), 6)
+
+    def test_bad_signature_rejected(self):
+        self.archives()
+        with self.signature_check(returncode=1), self.assertRaisesRegex(RuntimeError, "fixture signature mismatch"):
+            verify.verify(self.root)
+
+    def test_checksums_missing_installer_or_with_extra_entries_rejected(self):
+        for change in (lambda text: text.replace("install.sh", "renamed.sh"),
+                       lambda text: text + "0" * 64 + "  unexpected.bin\n"):
+            with self.subTest(change=change):
+                self.archives()
+                checksums = self.root / "dist/checksums.txt"
+                checksums.write_text(change(checksums.read_text()))
+                with self.signature_check(), self.assertRaisesRegex(RuntimeError, "exactly the release archives"):
+                    verify.verify(self.root)
+                self.assertEqual(self.verifier_calls, [])
 
     def test_archive_symlink_rejected(self):
         self.archives(symlink=True)

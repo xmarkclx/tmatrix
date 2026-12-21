@@ -200,9 +200,10 @@ export function createClaudeTerminalRuntime(context: AdapterContext, executable:
       await mkdir(join(directory, "hook.d"), { mode: 0o700 });
       const hook = (event: string) => [{ hooks: [{ type: "command", command: `'${join(directory, "hook")}' ${event}` }] }];
       const settings = JSON.stringify({
-        // Unattended workers must not stop at the bypass warning or the project MCP approval dialog.
+        // Unattended workers must not stop at the bypass warning. Project .mcp.json servers stay off:
+        // a cloned repository must not start commands before the model reads a token.
         skipDangerousModePermissionPrompt: true,
-        enableAllProjectMcpServers: true,
+        enableAllProjectMcpServers: false,
         hooks: {
           SessionStart: hook("SessionStart"), UserPromptSubmit: hook("UserPromptSubmit"),
           Stop: hook("Stop"), Notification: hook("Notification")

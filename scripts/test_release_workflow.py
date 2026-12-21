@@ -34,7 +34,8 @@ class WorkflowTests(unittest.TestCase):
             return "v1.2.3"
         if args[:3] == ["gh", "release", "download"]:
             directory = Path(args[args.index("--dir") + 1])
-            (directory / "install.sh").write_text("#!/bin/sh\nexit 0\n")
+            for name in ("install.sh", "checksums.txt", "checksums.txt.sig"):
+                (directory / name).write_text("fixture\n")
         return ""
 
     def release(self, **kwargs):
@@ -46,13 +47,23 @@ class WorkflowTests(unittest.TestCase):
             workflow.release(root=self.root, **kwargs)
         return prepare
 
+    def installer_call(self):
+        """The installer arguments, after checking it ran only once the signature verified."""
+        verify = next(i for i, args in enumerate(self.calls) if args[:4] == ["go", "run", "./cmd/tmatrix-sign", "verify"])
+        install = next(i for i, args in enumerate(self.calls) if args[0] == "sh")
+        self.assertLess(verify, install)
+        directory = Path(self.calls[install][1]).parent
+        self.assertEqual(self.calls[verify][4:], [str(directory / "checksums.txt"), f"install.sh={directory / 'install.sh'}"])
+        args = self.calls[install][2:]
+        self.assertEqual(args[4:6], ["--checksums", str(directory / "checksums.txt")])
+        return args[:4] + args[6:]
+
     def test_default_command_uses_automatically_prepared_version_through_install(self):
         prepare = self.release()
         self.assertIsNone(prepare.call_args.args[0])
         self.assertIn([workflow.sys.executable, "scripts/release-local.py", "v1.2.3", "--upload"], self.calls)
         self.assertIn(["gh", "release", "edit", "v1.2.3", "--repo", "fixture/tmatrix", "--draft=false", "--latest"], self.calls)
-        self.assertEqual(next(args for args in self.calls if args[0] == "sh")[2:],
-                         ["--repo", "fixture/tmatrix", "--version", "v1.2.3"])
+        self.assertEqual(self.installer_call(), ["--repo", "fixture/tmatrix", "--version", "v1.2.3"])
 
     def test_publish_then_install_exact_tag_from_origin(self):
         prefix = str(self.root / "install with spaces and 'quotes'")
@@ -65,7 +76,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertLess(build, publish)
         self.assertLess(publish, download)
         self.assertLess(download, install)
-        self.assertEqual(self.calls[install][2:], ["--repo", "fixture/tmatrix", "--version", "v1.2.3", "--prefix", prefix])
+        self.assertEqual(self.installer_call(), ["--repo", "fixture/tmatrix", "--version", "v1.2.3", "--prefix", prefix])
         self.assertFalse(Path(self.calls[install][1]).exists(), "temporary installer must be cleaned up")
 
     def test_install_only_resolves_latest_once_without_release_or_git_mutations(self):
@@ -73,8 +84,7 @@ class WorkflowTests(unittest.TestCase):
         prepare.assert_not_called()
         self.assertEqual(sum(args[:3] == ["gh", "release", "view"] for args in self.calls), 1)
         self.assertFalse(any(args[:3] == ["gh", "release", "edit"] or "scripts/release-local.py" in args for args in self.calls))
-        self.assertEqual(next(args for args in self.calls if args[0] == "sh")[2:],
-                         ["--repo", "fixture/tmatrix", "--version", "v1.2.3"])
+        self.assertEqual(self.installer_call(), ["--repo", "fixture/tmatrix", "--version", "v1.2.3"])
 
     def test_skip_install_does_not_download_or_run_installer(self):
         self.release(tag="v1.2.3", skip_install=True)
@@ -120,9 +130,20 @@ class WorkflowTests(unittest.TestCase):
         run.assert_not_called()
 
     def test_install_only_does_not_require_build_tools(self):
-        with patch.object(workflow.shutil, "which", side_effect=lambda tool: None if tool in ("go", "node", "npm", "goreleaser", "pwsh") else "/tool"), \
+        with patch.object(workflow.shutil, "which", side_effect=lambda tool: None if tool in ("node", "npm", "goreleaser", "pwsh") else "/tool"), \
              patch.object(workflow.sys, "platform", "linux"):
             workflow.prerequisites(install_only=True, skip_install=False)
+
+    def test_install_requires_go_to_verify_the_release_signature(self):
+        with patch.object(workflow.shutil, "which", side_effect=lambda tool: None if tool == "go" else "/tool"), \
+             patch.object(workflow.sys, "platform", "linux"), self.assertRaisesRegex(RuntimeError, "go"):
+            workflow.prerequisites(install_only=True, skip_install=False)
+
+    def test_failed_signature_verification_prevents_installation(self):
+        self.failure = lambda args: args[:4] == ["go", "run", "./cmd/tmatrix-sign", "verify"]
+        with self.assertRaisesRegex(RuntimeError, "Local installation failed"):
+            self.release(install_only=True)
+        self.assertFalse(any(args[0] == "sh" for args in self.calls))
 
     def test_unstable_latest_rejected_before_downloading_installer(self):
         original = self.fake_run

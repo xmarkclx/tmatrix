@@ -4,6 +4,7 @@ import { lstat, mkdir, open, readFile, readdir, rm, stat, type FileHandle } from
 import { dirname, join, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
+import { NPM_REGISTRY_KEYS, verifyNpmRegistrySignature } from "../npm-registry-signature.js";
 
 const REGISTRY = "https://registry.npmjs.org";
 const METADATA_LIMIT = 1024 * 1024;
@@ -127,6 +128,9 @@ export async function latestStableCodexRelease(signal?: AbortSignal): Promise<Co
     throw new Error("Unexpected Codex package archive URL");
   }
   integrityDigest(dist.integrity);
+  // TLS already pins the registry origin; the registry signature additionally
+  // binds this exact package and version to the integrity installCodexRelease checks.
+  verifyNpmRegistrySignature(packageName, packageVersion, dist.integrity, dist.signatures, NPM_REGISTRY_KEYS);
   return {
     version: latest.version, packageName, packageVersion, targetTriple: target.targetTriple,
     tarballUrl: url.href, integrity: dist.integrity

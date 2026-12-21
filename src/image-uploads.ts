@@ -20,6 +20,8 @@ export class ImageUploader {
     api: Pick<TicketApi, "uploadImage">;
     ticket: Ticket;
     logger: Logger;
+    /** Folders the agent may upload from: the run's working directory and its artifact directory. */
+    roots: readonly string[];
     signal?: AbortSignal;
   }) {
     options.signal?.addEventListener("abort", this.close, { once: true });
@@ -32,7 +34,7 @@ export class ImageUploader {
   };
 
   async upload(path: string): Promise<ImageUploadResult> {
-    const { ticket, api, logger } = this.options;
+    const { ticket, api, logger, roots } = this.options;
     const { signal } = this.controller;
     if (signal.aborted) return this.reject("closed", "Image uploads are closed for this run.");
     if (this.occupiedSlots >= MAX_IMAGE_UPLOADS_PER_RUN) {
@@ -42,7 +44,7 @@ export class ImageUploader {
     this.occupiedSlots += 1;
     let uploaded = false;
     try {
-      const result = await readUploadImage(path);
+      const result = await readUploadImage(path, { roots });
       if (signal.aborted) return this.reject("closed", "Image uploads are closed for this run.");
       if (!result.ok) return this.reject(result.reason, result.message);
       if (!api.uploadImage) throw new Error("Image uploads are unavailable.");

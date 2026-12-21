@@ -1,10 +1,11 @@
 import { execFile } from "node:child_process";
 import { constants, copyFileSync, linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
-import { access, mkdir, mkdtemp, readdir, rename, rm } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readdir, readFile, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import type { AdapterUpdates, AdapterUpdateState } from "../../runtime-adapter.js";
 import { environmentPath, hostExecutableCandidates } from "../host-executable.js";
+import { NPM_REGISTRY_KEYS, signedNpmIntegrity } from "../npm-registry-signature.js";
 
 const run = promisify(execFile);
 const packageName = "@anthropic-ai/claude-code";
@@ -194,9 +195,16 @@ export class ClaudeUpdateManager implements AdapterUpdates {
     const stage = await mkdtemp(join(this.directory, ".install-"));
     const destination = join(this.directory, version);
     try {
+      const integrity = await signedNpmIntegrity(platform, version, NPM_REGISTRY_KEYS, AbortSignal.any([signal, AbortSignal.timeout(30_000)]));
       await this.runNpm(npm, ["install", "--prefix", stage, "--no-save", "--no-package-lock", "--no-audit", "--no-fund",
         "--ignore-scripts", "--cache", join(stage, ".npm-cache"), `${platform}@${version}`], 5 * 60_000);
       this.state.status = "verifying";
+      // npm checks the tarball against the integrity it records here; it must be
+      // the integrity the registry signed for this exact package and version.
+      const installed = JSON.parse(await readFile(join(stage, "node_modules", ".package-lock.json"), "utf8")) as
+        { packages?: Record<string, { version?: unknown; integrity?: unknown }> };
+      const entry = installed.packages?.[`node_modules/${platform}`];
+      if (entry?.version !== version || entry.integrity !== integrity) throw new Error("Claude Code package integrity does not match its registry signature");
       const executable = join(stage, "node_modules", platform, executableName);
       if ((await probe(executable, this.environment, signal))?.version !== version) throw new Error("Claude Code version probe failed");
       signal.throwIfAborted();

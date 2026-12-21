@@ -28,7 +28,7 @@ const session = flag(resume ? "--resume" : "--session-id");
 const scenario = process.env.FIXTURE_SCENARIO;
 const transcript = join(process.cwd(), "transcript-" + session + ".jsonl");
 const settings = JSON.parse(flag("--settings"));
-const servers = args.includes("--mcp-config") ? JSON.parse(flag("--mcp-config")).mcpServers : {};
+const servers = args.includes("--mcp-config") ? JSON.parse(readFileSync(flag("--mcp-config"), "utf8")).mcpServers : {};
 async function callTool(server, name, args) {
   const response = await fetch(server.url, {
     method: "POST",
@@ -38,7 +38,8 @@ async function callTool(server, name, args) {
   return { type: server.type, url: server.url, response: await response.json() };
 }
 appendFileSync("calls", JSON.stringify({ session, resume, model: flag("--model"), mode: flag("--permission-mode"),
-  nested: process.env.CLAUDECODE ?? null, queueKey: process.env.API_KEY ?? null }) + "\n");
+  nested: process.env.CLAUDECODE ?? null, queueKey: process.env.API_KEY ?? null,
+  strictMcp: args.includes("--strict-mcp-config"), projectMcp: settings.enableAllProjectMcpServers }) + "\n");
 const hook = (event, payload) => {
   const command = settings.hooks[event][0].hooks[0].command;
   execFileSync("/bin/sh", ["-c", command], { input: JSON.stringify({ session_id: session, transcript_path: transcript, ...payload }) });
@@ -188,7 +189,9 @@ describe.skipIf(process.platform === "win32" || !hasTmux())("Claude Code termina
         text: '{"outcome":"AI_DONE","context_summary":"durable state","user_message":"Done: Also the header."}' } });
       // Follow-up turns reuse the running terminal instead of relaunching Claude.
       expect(await lines("calls")).toEqual([{ session: (started as { thread_id: string }).thread_id, resume: false,
-        model: "sonnet", mode: "bypassPermissions", nested: null, queueKey: null }]);
+        model: "sonnet", mode: "bypassPermissions", nested: null, queueKey: null,
+        // No ~/.claude.json or repository .mcp.json servers start with the worker.
+        strictMcp: true, projectMcp: false }]);
     } finally {
       await runtime.close();
     }

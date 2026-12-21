@@ -1,9 +1,31 @@
-"""Reject release archives with missing, extra or non-regular payload files."""
+"""Reject release archives with missing, extra or non-regular payload files,
+and a checksums.txt that is unsigned or does not cover exactly the release assets."""
 import json
 import re
 from pathlib import Path
+import subprocess
 import tarfile
 import zipfile
+
+# Uploaded beside the archives; installers and the updater trust them only
+# through the signed checksums.txt.
+SCRIPTS = ("install.sh", "install.ps1", "uninstall-daemon.sh", "uninstall-daemon.ps1")
+
+
+def verify_signed_checksums(root, archives):
+    """checksums.txt must list exactly the archives and scripts, signed by the release key."""
+    checksums = root / "dist/checksums.txt"
+    names = [line.split()[-1].lstrip("*") for line in checksums.read_text().splitlines() if line.strip()]
+    expected = {archive.name: archive for archive in archives} | {name: root / "scripts" / name for name in SCRIPTS}
+    if sorted(names) != sorted(expected):
+        raise RuntimeError("checksums.txt does not list exactly the release archives and scripts")
+    # The Go tool checks checksums.txt.sig against the key embedded in the updater,
+    # then every listed file's hash.
+    result = subprocess.run(["go", "run", "./cmd/tmatrix-sign", "verify", str(checksums),
+                             *[f"{name}={path}" for name, path in sorted(expected.items())]],
+                            cwd=root, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError("Release signature verification failed: " + (result.stderr.strip() or result.stdout.strip()))
 
 
 def verify(root):
@@ -45,7 +67,8 @@ def verify(root):
                     files.append(entry.name)
         if len(files) != len(set(files)) or set(files) != expected:
             raise RuntimeError("Archive does not match the release allowlist: " + archive.name)
-    print("Verified all six release archives against the fresh-build allowlist.")
+    verify_signed_checksums(root, archives)
+    print("Verified all six release archives against the fresh-build allowlist and the signed checksums.")
 
 
 if __name__ == "__main__":

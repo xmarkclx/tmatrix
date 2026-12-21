@@ -29,7 +29,8 @@ def prerequisites(install_only, skip_install):
         if sys.platform not in ("linux", "darwin"):
             raise RuntimeError("Local installation requires Linux, macOS or WSL. "
                                "Use --skip-install to publish elsewhere.")
-        tools += ["sh", "curl", "tar", "install", "uname"]
+        # go verifies the published installer's release signature.
+        tools += ["sh", "curl", "tar", "install", "uname", "go"]
     missing = [tool for tool in tools if shutil.which(tool) is None]
     if missing:
         raise RuntimeError("Missing prerequisites: " + ", ".join(missing))
@@ -103,11 +104,17 @@ def prepare(tag, branch, root, env):
 
 def install(repo, tag, prefix, root, env):
     print(f"Installing {tag} locally. Installation is deferred if workers are active.", flush=True)
-    # Use the installer attached to this published release, never a moving branch.
+    # Use the installer attached to this published release, never a moving branch,
+    # and run it only after the release signature authenticates it.
     with tempfile.TemporaryDirectory(prefix="tmatrix-release-install-") as temporary:
+        directory = Path(temporary)
         run(["gh", "release", "download", tag, "--repo", repo, "--pattern", "install.sh",
-             "--dir", temporary], root, env)
-        command = ["sh", str(Path(temporary) / "install.sh"), "--repo", repo, "--version", tag]
+             "--pattern", "checksums.txt", "--pattern", "checksums.txt.sig", "--dir", temporary], root, env)
+        checksums = directory / "checksums.txt"
+        run(["go", "run", "./cmd/tmatrix-sign", "verify", str(checksums),
+             f"install.sh={directory / 'install.sh'}"], root, env)
+        command = ["sh", str(directory / "install.sh"), "--repo", repo, "--version", tag,
+                   "--checksums", str(checksums)]
         if prefix:
             command += ["--prefix", prefix]
         run(command, root, env)

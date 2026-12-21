@@ -1,13 +1,32 @@
 import { mkdtemp, mkdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ClaudeUpdateManager } from "../src/adapters/claude/update-manager.js";
+import { registrySignatures } from "./fixtures/npm-registry.js";
 
+// Trust a throwaway registry key in place of npm's pinned key.
+vi.mock("../src/adapters/npm-registry-signature.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../src/adapters/npm-registry-signature.js")>(),
+  NPM_REGISTRY_KEYS: (await import("./fixtures/npm-registry.js")).testRegistryKeys
+}));
+
+const signedIntegrity = `sha512-${Buffer.alloc(64, 7).toString("base64")}`;
 const roots: string[] = [];
 afterEach(async () => {
+  vi.unstubAllGlobals();
   await Promise.all(roots.splice(0).map(path => rm(path, { recursive: true, force: true })));
 });
+
+/** Registry metadata for the exact platform package, signed unless told otherwise. */
+function stubRegistry(signedFor = signedIntegrity) {
+  const fetchMock = vi.fn(async (url: string | URL) => {
+    const [, name, version] = /^https:\/\/registry\.npmjs\.org\/(@anthropic-ai\/claude-code-[^/]+)\/([^/]+)$/.exec(String(url))!;
+    return Response.json({ name, version, dist: { integrity: signedIntegrity, signatures: registrySignatures(name!, version!, signedFor) } });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  return fetchMock;
+}
 
 async function setup(candidateVersion?: string) {
   const root = await mkdtemp(join(tmpdir(), "tmatrix-claude-updates-"));
@@ -19,6 +38,10 @@ async function setup(candidateVersion?: string) {
   const commandLog = join(root, "npm-commands");
   const stable = join(root, "stable");
   await writeFile(stable, "2.1.221");
+  // The integrity npm records for the package it installed.
+  const installedIntegrity = join(root, "installed-integrity");
+  await writeFile(installedIntegrity, signedIntegrity);
+  stubRegistry();
   const environment = { PATH: bin, TMATRIX_CLAUDE_PATH: original };
   await mkdir(bin);
   await writeFile(original, "#!/bin/sh\nprintf '2.1.220 (Claude Code)\\n'\n", { mode: 0o700 });
@@ -34,13 +57,16 @@ if (args[0] === 'view') {
 } else {
   if (!args.includes('--ignore-scripts') || !args.includes('--@anthropic-ai:registry=https://registry.npmjs.org/')) process.exit(1);
   const candidate = ${candidateVersion ? JSON.stringify(candidateVersion) : 'stable'};
-  const platform = args.find(arg => arg.startsWith('@anthropic-ai/claude-code-')).split('@')[1];
-  const target = join(args[args.indexOf('--prefix') + 1], 'node_modules', '@' + platform);
+  const [, platform, requested] = args.find(arg => arg.startsWith('@anthropic-ai/claude-code-')).split('@');
+  const modules = join(args[args.indexOf('--prefix') + 1], 'node_modules');
+  const target = join(modules, '@' + platform);
   mkdirSync(target, { recursive: true });
+  writeFileSync(join(modules, '.package-lock.json'), JSON.stringify({ packages: { ['node_modules/@' + platform]: {
+    version: requested, integrity: readFileSync(${JSON.stringify(installedIntegrity)}, 'utf8') } } }));
   writeFileSync(join(target, 'claude'), "#!/bin/sh\\nprintf '"+ candidate +" (Claude Code)\\\\n'\\n", { mode: 0o700 });
 }
 `, { mode: 0o700 });
-  return { manager: new ClaudeUpdateManager(store, environment), original, store, environment, commandLog, stable };
+  return { manager: new ClaudeUpdateManager(store, environment), original, store, environment, commandLog, stable, installedIntegrity };
 }
 
 describe.skipIf(process.platform === "win32" || !["arm64", "x64"].includes(process.arch))("Claude runtime updates", () => {
@@ -61,6 +87,27 @@ describe.skipIf(process.platform === "win32" || !["arm64", "x64"].includes(proce
     await restarted.initialize();
     expect(restarted.executable()).toBe(join(store, "2.1.221", "claude"));
     await restarted.close();
+  });
+
+  it("refuses a release without a valid registry signature before running npm install", async () => {
+    const { manager, original, commandLog } = await setup("2.1.221");
+    stubRegistry(`sha512-${Buffer.alloc(64, 8).toString("base64")}`);
+    await manager.initialize();
+    await manager.checkNow();
+    expect(manager.snapshot()).toMatchObject({ status: "failed", current_version: "2.1.220" });
+    expect(await readFile(commandLog, "utf8")).toBe("view\n");
+    expect(manager.executable()).toBe(original);
+    await manager.close();
+  });
+
+  it("refuses a package whose installed integrity differs from the signed integrity", async () => {
+    const { manager, original, installedIntegrity } = await setup("2.1.221");
+    await writeFile(installedIntegrity, `sha512-${Buffer.alloc(64, 9).toString("base64")}`);
+    await manager.initialize();
+    await manager.checkNow();
+    expect(manager.snapshot()).toMatchObject({ status: "failed", current_version: "2.1.220" });
+    expect(manager.executable()).toBe(original);
+    await manager.close();
   });
 
   it("holds the native executable after its launcher switches to a newer version", async () => {

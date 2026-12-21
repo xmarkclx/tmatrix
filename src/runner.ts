@@ -9,9 +9,9 @@ import { workerTitle } from "./helpers/worker-title.js";
 import { boundContext, stripConversationReference, type ConversationLease, type ConversationStore } from "./conversation-store.js";
 import type { WorkerObservation } from "./local-worker-state.js";
 import { mergeMcpServers, type LocalMcpSelection } from "./local-mcp-servers.js";
-import { stat } from "node:fs/promises";
+import { mkdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import type { Input, Usage, RuntimeFactory, RuntimeLike, RuntimeThreadOptions,
   ThreadLike, WorkerThreadEvent, WorkerThreadItem } from "./runtime-adapter.js";
 // Compatibility aliases for existing embedders. New adapters use runtime-adapter.ts.
@@ -328,8 +328,10 @@ export class TicketRunner {
     };
     const reporter = new ProgressReporter(reporterOptions);
     const statusUpdates = ticket.endpoints.status_update === undefined ? undefined : new StatusUpdateReporter(reporterOptions);
+    /** Filled once the working directory is known; until then no path can be uploaded. */
+    const uploadRoots: string[] = [];
     const imageUploads = ticket.endpoints.image_upload !== undefined && typeof this.api.uploadImage === "function"
-      ? new ImageUploader({ api: this.api, ticket, logger: log, ...(options.signal ? { signal: options.signal } : {}) })
+      ? new ImageUploader({ api: this.api, ticket, logger: log, roots: uploadRoots, ...(options.signal ? { signal: options.signal } : {}) })
       : undefined;
     const taskEdits = ticket.endpoints.task_action !== undefined && typeof this.api.applyTaskAction === "function"
       ? new TaskEditor(reporterOptions)
@@ -420,6 +422,10 @@ export class TicketRunner {
           options.observe?.({ kind: "conversation.recovered", text });
         }
         const workingDirectory = await resolveWorkingDirectory(ticket.project_path, this.fallbackWorkingDirectory);
+        if (imageUploads) {
+          await mkdir(UPLOAD_IMAGE_DIRECTORY, { recursive: true, mode: 0o700 });
+          uploadRoots.push(workingDirectory, UPLOAD_IMAGE_DIRECTORY);
+        }
         const context = conversationContext(history);
         const recoveredReference = options.recovered ? savedConversation(ticket, history) : undefined;
         const recoveredRuntime = recoveredAttempt?.runtime ?? recoveredReference?.runtime;
@@ -1090,9 +1096,12 @@ const STATUS_UPDATE_PROMPT = [
   ""
 ];
 
+/** Owner-only folder where agents save images to upload when the working directory is not suitable. */
+const UPLOAD_IMAGE_DIRECTORY = resolve(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "tmatrix", "images");
+
 const IMAGE_UPLOAD_PROMPT = [
   "## Image uploads",
-  'Call `upload_image` with an absolute path to upload a local or generated PNG, JPEG, GIF, or WebP image up to 10 MB to this ticket source. Embed the returned `url` in your reply as `![Useful alt text](url)`. Never read local TMatrix credentials or call the upload endpoint directly.',
+  `Call \`upload_image\` with an absolute path to upload a local or generated PNG, JPEG, GIF, or WebP image up to 10 MB to this ticket source. The file must be inside the task's working directory or \`${UPLOAD_IMAGE_DIRECTORY}\`; save generated images there or copy them there first. Embed the returned \`url\` in your reply as \`![Useful alt text](url)\`. Never read local TMatrix credentials or call the upload endpoint directly.`,
   ""
 ];
 
