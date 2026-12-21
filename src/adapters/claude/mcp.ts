@@ -23,12 +23,17 @@ export function createClaudeMcp(logger: AdapterContext["logger"]) {
       if (uploadImage) start("tmatrix-upload", "image.upload", () => startImageUploadMcp(uploadImage));
       if (editTask) start("tmatrix-tasks", "task_edit", () => startTaskEditMcp(editTask));
       if (requestPermission) start("tmatrix-permission", "permission", () => startPermissionRequestMcp(requestPermission));
-      const mcpServers: Record<string, { type: "http"; url: string; headers: Record<string, string> }> = {};
+      const mcpServers: Record<string, { type: "http"; url: string; headers: Record<string, string> }
+        | { type: "stdio"; command: string; args: string[]; env: Record<string, string> }> = {};
       await Promise.all([...servers].map(async ([name, { pending }]) => {
         const server = await pending;
         if (server) mcpServers[name] = { type: "http", url: server.url, headers: server.headers };
       }));
-      for (const server of remote) mcpServers[server.name] = { type: "http", url: server.url, headers: server.headers };
+      for (const server of remote) {
+        mcpServers[server.name] = "url" in server
+          ? { type: "http", url: server.url, headers: server.headers }
+          : { type: "stdio", command: server.command, args: server.args, env: server.env };
+      }
       return Object.keys(mcpServers).length ? ["--mcp-config", JSON.stringify({ mcpServers })] : [];
     },
     async close(): Promise<void> {

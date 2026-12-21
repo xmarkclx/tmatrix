@@ -62,7 +62,9 @@ describe("private ticket history lookup", () => {
       expect(await second.prepareTicketHistory(readSecond)).toBe(true);
       const firstConfiguration = (await first.mcpServers()).tmatrix_ticket_history;
       const secondConfiguration = (await second.mcpServers()).tmatrix_ticket_history;
-      if (!firstConfiguration || !secondConfiguration) throw new Error("Fixture history server was not prepared");
+      if (!firstConfiguration || !secondConfiguration || !("url" in firstConfiguration) || !("url" in secondConfiguration)) {
+        throw new Error("Fixture history server was not prepared");
+      }
       expect(firstConfiguration.required).toBe(true);
       const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "read_ticket_history", arguments: {} } });
       const rejected = await fetch(firstConfiguration.url, { method: "POST", headers: { ...secondConfiguration.http_headers, "Content-Type": "application/json" }, body });

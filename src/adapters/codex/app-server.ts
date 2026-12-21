@@ -127,9 +127,8 @@ export class AppServerCodex implements RuntimeLike {
     editTask?: RuntimeThreadOptions["editTask"],
     requestPermission?: RuntimeThreadOptions["requestPermission"],
     remote: RuntimeThreadOptions["mcpServers"] = []
-  ): Promise<Record<string, {
-    url: string; http_headers: Record<string, string>; enabled: boolean; required?: boolean; tool_timeout_sec?: number;
-  }>> {
+  ): Promise<Record<string, ({ url: string; http_headers: Record<string, string> }
+    | { command: string; args: string[]; env: Record<string, string> }) & { enabled: boolean; required?: boolean; tool_timeout_sec?: number }>> {
     if (report) this.warningServerPromise ??= startSecurityWarningMcp(report).catch(() => {
       this.logger?.warn({ event: "security.warning_action_unavailable" }, "Worker warning action unavailable; execution continues");
       return undefined;
@@ -178,7 +177,8 @@ export class AppServerCodex implements RuntimeLike {
       } } : {}),
       // Remote tools such as Tzu Do's chat "wait" can listen for up to 40 seconds per call.
       ...Object.fromEntries(remote.map(server => [server.name, {
-        url: server.url, http_headers: server.headers, enabled: true, tool_timeout_sec: PERMISSION_TOOL_TIMEOUT_SECONDS
+        ...("url" in server ? { url: server.url, http_headers: server.headers } : { command: server.command, args: server.args, env: server.env }),
+        enabled: true, tool_timeout_sec: PERMISSION_TOOL_TIMEOUT_SECONDS
       }]))
     };
   }

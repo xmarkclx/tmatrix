@@ -79,12 +79,18 @@ function isAllowedMcpUrl(value: string): boolean {
  * Executive Officer tools. TMatrix adds it to the agent's MCP client with the
  * URL and headers as given; the server owns the tools and their permissions.
  */
+export const MCP_SERVER_NAME = /^[a-z][a-z0-9_-]{0,31}$/;
+
 export const remoteMcpServerSchema = z.object({
-  name: z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/),
+  name: z.string().regex(MCP_SERVER_NAME),
   url: z.string().url().refine(isAllowedMcpUrl, "MCP servers must use https"),
   headers: z.record(z.string(), z.string())
 });
 export type RemoteMcpServer = z.infer<typeof remoteMcpServerSchema>;
+/** A local command-line MCP server the person allowlisted in TMatrix settings. */
+export interface StdioMcpServer { name: string; command: string; args: string[]; env: Record<string, string> }
+/** An MCP server handed to the agent: remote (HTTP) or a local command. */
+export type McpServer = RemoteMcpServer | StdioMcpServer;
 /** A malformed list is dropped rather than failing the whole ticket. */
 const mcpServersSchema = z.array(remoteMcpServerSchema).max(4).optional().catch(undefined);
 
