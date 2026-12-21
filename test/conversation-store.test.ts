@@ -190,9 +190,23 @@ describe("ConversationStore", () => {
     expect(await store.resolve(reply, { comments: [{ id: "102", replyToCommentId: "102" }] })).toBeUndefined();
   });
 
+  it("refuses a server route to a conversation this task never had, such as another task's session", async () => {
+    const { store } = await setup();
+    const other = makeTicket({ ...ticket, ticket_id: "other-ticket", task_id: "other-task" });
+    await store.remember(other, "other-task-thread");
+    await store.remember(ticket, "own-thread");
+    const reply = makeTicket({ ...ticket, ticket_id: "new", conversation: store.reference("other-task-thread") });
+    expect(await store.resolve(reply, {})).toBeUndefined();
+    expect(await store.resolve({ ...reply, conversation: store.reference("never-seen") }, {})).toBeUndefined();
+    expect(await store.resolve({ ...reply, conversation: store.reference("own-thread") }, {})).toBe("own-thread");
+  });
+
   it("prefers the server task route and rejects foreign stores or runtimes", async () => {
     const { store, directory } = await setup();
     await store.remember(ticket, "local-old");
+    for (const [thread, comment] of [["server-current", "100"], ["history-newer", "200"]]) {
+      await store.bindResult(ticket, thread!, { success: true, comment_id: comment });
+    }
     const conversation = store.reference("server-current");
     const reply = makeTicket({ ...ticket, ticket_id: "new", conversation });
     expect(await store.resolve(reply, {})).toBe("server-current");

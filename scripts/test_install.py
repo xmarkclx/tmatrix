@@ -8,6 +8,7 @@ import sys
 import threading
 import os
 from pathlib import Path
+import re
 import subprocess
 import tarfile
 import tempfile
@@ -15,6 +16,22 @@ import unittest
 
 
 INSTALLER = Path(__file__).with_name("install.sh")
+EMBEDDED_KEY = re.compile(r"^release_public_key='([A-Za-z0-9+/=]{44})'$", re.M)
+# Ed25519 signing helper: argv = private key PEM path, file to sign.
+SIGNER = """const fs=require('fs'),crypto=require('crypto');
+const [key,file]=process.argv.slice(2);
+process.stdout.write(crypto.sign(null,fs.readFileSync(file),crypto.createPrivateKey(fs.readFileSync(key))).toString('base64')+'\\n');
+"""
+
+
+def test_keypair():
+    """Generate a throwaway release key; the real private key never enters tests."""
+    output = subprocess.run(["node", "-e", """const crypto=require('crypto');
+const {publicKey,privateKey}=crypto.generateKeyPairSync('ed25519');
+process.stdout.write(JSON.stringify({pem:privateKey.export({type:'pkcs8',format:'pem'}),
+  raw:publicKey.export({type:'spki',format:'der'}).subarray(12).toString('base64')}));"""],
+                            check=True, capture_output=True, text=True).stdout
+    return json.loads(output)
 
 
 class PrerequisiteTests(unittest.TestCase):
@@ -159,20 +176,35 @@ if [ -f "$INSTALL_FIXTURE/fail-setup" ]; then exit 1; fi
                 archive.addfile(info, io.BytesIO(data))
         self.checksum = self.root / "checksums.txt"
         self.checksum.write_text(hashlib.sha256(self.archive.read_bytes()).hexdigest() + "  " + self.archive.name + "\n")
+        # The installer under test trusts a throwaway key instead of the release key.
+        key = test_keypair()
+        (self.root / "signing.pem").write_text(key["pem"])
+        (self.root / "sign.js").write_text(SIGNER)
+        self.installer = self.root / "install.sh"
+        self.installer.write_text(EMBEDDED_KEY.sub(f"release_public_key='{key['raw']}'", INSTALLER.read_text()))
         self.tool("uname", '#!/bin/sh\ncase "$1" in -s) echo Linux;; -m) echo x86_64;; esac\n')
-        self.tool("npm", '#!/bin/sh\n[ "$1" = --version ] && exit 0\ntouch "$INSTALL_FIXTURE/npm-called"\n')
+        self.tool("npm", '#!/bin/sh\n[ "$1" = --version ] && exit 0\nprintf "%s\\n" "$@" > "$INSTALL_FIXTURE/npm-called"\n')
         self.tool("curl", f'#!{sys.executable}\n' + '''
-import os,sys,shutil
+import os,sys,shutil,subprocess
 from pathlib import Path
 args=sys.argv[1:]
 url=next(x for x in args if x.startswith('https://'))
 name=url.rsplit('/',1)[-1]
+root=Path(os.environ['INSTALL_FIXTURE'])
+with (root/'curl-log').open('a') as log: log.write(name+'\\n')
 if name == 'latest':
     Path(args[args.index('-o')+1]).write_text('{"tag_name":"v1.2.3"}')
     sys.exit(0)
-assert name in ('tmatrix_1.2.3_linux_amd64.tar.gz','tmatrix_1.2.3_darwin_arm64.tar.gz','tmatrix_1.2.3_darwin_amd64.tar.gz','checksums.txt')
+assert name in ('tmatrix_1.2.3_linux_amd64.tar.gz','tmatrix_1.2.3_darwin_arm64.tar.gz','tmatrix_1.2.3_darwin_amd64.tar.gz','checksums.txt','checksums.txt.sig')
 assert any(url.startswith('https://github.com/'+repo+'/releases/download/v1.2.3/') for repo in ('fixture/tmatrix', 'xmarkclx/tmatrix'))
-shutil.copyfile(Path(os.environ['INSTALL_FIXTURE'])/name,args[args.index('-o')+1])
+if name == 'checksums.txt.sig':
+    if (root/'missing-signature').exists(): sys.exit(22)
+    # A signature over different bytes models a tampered checksums.txt.
+    signed = root/('other-checksums' if (root/'bad-signature').exists() else 'checksums.txt')
+    if signed.name == 'other-checksums': signed.write_text('tampered\\n')
+    Path(args[args.index('-o')+1]).write_text(subprocess.run(['node',str(root/'sign.js'),str(root/'signing.pem'),str(signed)],check=True,capture_output=True,text=True).stdout)
+    sys.exit(0)
+shutil.copyfile(root/name,args[args.index('-o')+1])
 ''')
 
     def tool(self, name, text):
@@ -180,9 +212,64 @@ shutil.copyfile(Path(os.environ['INSTALL_FIXTURE'])/name,args[args.index('-o')+1
         path.write_text(text)
         path.chmod(0o755)
 
-    def run_installer(self, version="1.2.3"):
+    def run_installer(self, version="1.2.3", *extra):
         env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ["PATH"], INSTALL_FIXTURE=str(self.root), HOME=str(self.home), XDG_CONFIG_HOME=str(self.home / ".config"))
-        return subprocess.run(["sh", str(INSTALLER), "--repo", "fixture/tmatrix", "--version", version, "--prefix", str(self.prefix)], env=env, capture_output=True, text=True)
+        return subprocess.run(["sh", str(self.installer), "--repo", "fixture/tmatrix", "--version", version, *extra, "--prefix", str(self.prefix)], env=env, capture_output=True, text=True)
+
+    def assert_rejected_before_install(self, result, message):
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(message, result.stderr)
+        self.assertFalse(self.prefix.exists())
+        self.assertFalse((self.root / "npm-called").exists())
+
+    def test_engine_dependencies_install_without_package_scripts(self):
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / "npm-called").read_text().splitlines(),
+                         ["ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"])
+
+    def test_signature_from_another_key_rejects_before_execution(self):
+        (self.root / "bad-signature").touch()
+        self.assert_rejected_before_install(self.run_installer(), "Release signature verification failed")
+
+    def test_missing_signature_rejects_before_execution(self):
+        (self.root / "missing-signature").touch()
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 22)
+        self.assert_rejected_before_install(result, "")
+
+    def test_tampered_checksums_reject_before_execution(self):
+        signature = self.root / "verified.txt.sig"
+        signature.write_text(subprocess.run(["node", str(self.root / "sign.js"), str(self.root / "signing.pem"),
+                                             str(self.checksum)], check=True, capture_output=True, text=True).stdout)
+        tampered = self.root / "verified.txt"
+        tampered.write_text(self.checksum.read_text() + "0" * 64 + "  extra\n")
+        self.assert_rejected_before_install(self.run_installer("v1.2.3", "--checksums", str(tampered)),
+                                            "Release signature verification failed")
+
+    def test_verified_checksums_from_updater_are_not_refetched(self):
+        verified = self.root / "verified" / "checksums.txt"
+        verified.parent.mkdir()
+        verified.write_text(self.checksum.read_text())
+        Path(str(verified) + ".sig").write_text(subprocess.run(
+            ["node", str(self.root / "sign.js"), str(self.root / "signing.pem"), str(verified)],
+            check=True, capture_output=True, text=True).stdout)
+        # Swapping the published checksums after verification has no effect.
+        self.checksum.write_text("0" * 64 + "  " + self.archive.name + "\n")
+        result = self.run_installer("v1.2.3", "--checksums", str(verified))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / "curl-log").read_text().splitlines(), [self.archive.name])
+
+    def test_checksums_option_requires_signature_file(self):
+        verified = self.root / "unsigned.txt"
+        verified.write_text(self.checksum.read_text())
+        self.assert_rejected_before_install(self.run_installer("v1.2.3", "--checksums", str(verified)),
+                                            "must both exist")
+
+    def test_embedded_key_matches_go_updater(self):
+        go_source = (INSTALLER.parent.parent / "internal/update/releasesig/releasesig.go").read_text()
+        go_key = re.search(r'^const PublicKey = "([^"]+)"$', go_source, re.M).group(1)
+        self.assertEqual(EMBEDDED_KEY.search(INSTALLER.read_text()).group(1), go_key)
 
     def test_valid_archive_installs_binary_and_engine(self):
         result = self.run_installer()
@@ -202,7 +289,7 @@ shutil.copyfile(Path(os.environ['INSTALL_FIXTURE'])/name,args[args.index('-o')+1
     def test_official_repository_default(self):
         env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ["PATH"], INSTALL_FIXTURE=str(self.root), HOME=str(self.home), XDG_CONFIG_HOME=str(self.home / ".config"))
         env.pop("TMATRIX_REPO", None)
-        result = subprocess.run(["sh", str(INSTALLER), "--version", "1.2.3", "--prefix", str(self.prefix)], env=env, capture_output=True, text=True)
+        result = subprocess.run(["sh", str(self.installer), "--version", "1.2.3", "--prefix", str(self.prefix)], env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_macos_archives(self):

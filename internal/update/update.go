@@ -1,9 +1,12 @@
 // Package update delegates release installation to the published installer so
 // checksum verification, immutable bundles and idle-only upgrades share one path.
+// The installer runs only after the release's signed checksums authenticate it.
 package update
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -11,16 +14,23 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"time"
 
 	"tmatrix/internal/app"
 	"tmatrix/internal/backend"
 	"tmatrix/internal/config"
+	"tmatrix/internal/update/releasesig"
 )
 
-const installerURL = "https://github.com/xmarkclx/tmatrix/releases/latest/download/install.sh"
+const releaseRepo = "xmarkclx/tmatrix"
 const maxInstallerSize = 1024 * 1024
+const maxChecksumsSize = 64 * 1024
+const maxSignatureSize = 1024
+const maxReleaseInfoSize = 4 * 1024 * 1024
+
+var releaseTag = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+(?:[-.][A-Za-z0-9.-]+)?$`)
 
 // BusyExitCode is passed from upgrade prepare through the release installer.
 const BusyExitCode = 75
@@ -99,21 +109,81 @@ func installLatest(prefix string, stdin io.Reader, stdout, stderr io.Writer) err
 	if _, err := exec.LookPath("sh"); err != nil {
 		return errors.New("tmatrix update requires sh on PATH")
 	}
-	script, err := installerFetch(stdout)
+	release, err := installerFetch(stdout)
 	if err != nil {
 		return err
 	}
-	announceInstall(stdout, prefix)
-	return runInstaller(script, prefix, stdin, stdout, stderr)
+	announceInstall(stdout, prefix, release.tag)
+	return runInstaller(release, prefix, stdin, stdout, stderr)
 }
 
-func announceInstall(stdout io.Writer, prefix string) {
-	fmt.Fprintf(stdout, "Installing the latest release into %s. Downloading the release and its dependencies can take a minute; keep this command open.\n", prefix)
+func announceInstall(stdout io.Writer, prefix, tag string) {
+	fmt.Fprintf(stdout, "Installing release %s into %s. Downloading the release and its dependencies can take a minute; keep this command open.\n", tag, prefix)
 }
 
-func installerFetch(stdout io.Writer) ([]byte, error) {
-	fmt.Fprintln(stdout, "Downloading the TMatrix installer…")
-	return downloadInstaller(installerClient(), installerURL)
+func installerFetch(stdout io.Writer) (verifiedRelease, error) {
+	fmt.Fprintln(stdout, "Downloading and verifying the TMatrix installer…")
+	return officialSource().fetch()
+}
+
+// releaseSource names where releases come from and which key signs them.
+// Tests substitute a local server and a test key.
+type releaseSource struct {
+	client       *http.Client
+	latestURL    string // GitHub API document naming the latest published tag
+	downloadBase string // assets are at <downloadBase>/<tag>/<name>
+	publicKey    ed25519.PublicKey
+}
+
+func officialSource() releaseSource {
+	return releaseSource{
+		client:       installerClient(),
+		latestURL:    "https://api.github.com/repos/" + releaseRepo + "/releases/latest",
+		downloadBase: "https://github.com/" + releaseRepo + "/releases/download",
+		publicKey:    releasesig.Official(),
+	}
+}
+
+// verifiedRelease holds one tag's installer and the signed checksums that
+// authenticate it. install.sh reuses these checksums instead of refetching.
+type verifiedRelease struct {
+	tag       string
+	installer []byte
+	checksums []byte
+	signature []byte
+}
+
+// fetch resolves "latest" once, then downloads every asset from that tag, so a
+// release published mid-update cannot mix files from two versions.
+func (s releaseSource) fetch() (verifiedRelease, error) {
+	info, err := downloadAccepting(s.client, s.latestURL, "application/vnd.github+json", maxReleaseInfoSize, "latest release information")
+	if err != nil {
+		return verifiedRelease{}, err
+	}
+	var latest struct {
+		TagName string `json:"tag_name"`
+	}
+	if err := json.Unmarshal(info, &latest); err != nil || !releaseTag.MatchString(latest.TagName) {
+		return verifiedRelease{}, errors.New("latest release has no valid version tag")
+	}
+	release := verifiedRelease{tag: latest.TagName}
+	base := s.downloadBase + "/" + release.tag + "/"
+	if release.installer, err = download(s.client, base+"install.sh", maxInstallerSize, "update installer"); err != nil {
+		return verifiedRelease{}, err
+	}
+	if release.checksums, err = download(s.client, base+"checksums.txt", maxChecksumsSize, "release checksums"); err != nil {
+		return verifiedRelease{}, err
+	}
+	if release.signature, err = download(s.client, base+"checksums.txt"+releasesig.SignatureSuffix, maxSignatureSize, "release signature"); err != nil {
+		return verifiedRelease{}, err
+	}
+	if err := releasesig.Verify(s.publicKey, release.checksums, release.signature); err != nil {
+		return verifiedRelease{}, fmt.Errorf("release %s failed verification; refusing to run its installer: %w", release.tag, err)
+	}
+	if err := releasesig.VerifyFile(release.checksums, "install.sh", release.installer); err != nil {
+		return verifiedRelease{}, fmt.Errorf("release %s failed verification; refusing to run its installer: %w", release.tag, err)
+	}
+	return release, nil
 }
 
 func forceStop(dir string, stdout io.Writer) error {
@@ -124,11 +194,11 @@ func forceStop(dir string, stdout io.Writer) error {
 
 // runForce downloads the installer before stopping anything, so a network
 // failure leaves workers running. A failed install restarts the old service.
-func runForce(dir, prefix string, stop func(string, io.Writer) error, fetch func(io.Writer) ([]byte, error), stdin io.Reader, stdout, stderr io.Writer) error {
+func runForce(dir, prefix string, stop func(string, io.Writer) error, fetch func(io.Writer) (verifiedRelease, error), stdin io.Reader, stdout, stderr io.Writer) error {
 	if _, err := exec.LookPath("sh"); err != nil {
 		return errors.New("tmatrix update requires sh on PATH")
 	}
-	script, err := fetch(stdout)
+	release, err := fetch(stdout)
 	if err != nil {
 		return err
 	}
@@ -139,8 +209,8 @@ func runForce(dir, prefix string, stop func(string, io.Writer) error, fetch func
 	if err := stop(dir, stdout); err != nil {
 		return fmt.Errorf("force stop: %w", err)
 	}
-	announceInstall(stdout, prefix)
-	err = runInstaller(script, prefix, stdin, stdout, stderr)
+	announceInstall(stdout, prefix, release.tag)
+	err = runInstaller(release, prefix, stdin, stdout, stderr)
 	if err == nil {
 		return nil
 	}
@@ -184,38 +254,57 @@ func installPrefix(executable, override, home string) string {
 	return filepath.Join(home, ".local")
 }
 
-func downloadInstaller(client *http.Client, url string) ([]byte, error) {
-	response, err := client.Get(url)
+func download(client *http.Client, url string, limit int64, what string) ([]byte, error) {
+	return downloadAccepting(client, url, "", limit, what)
+}
+
+func downloadAccepting(client *http.Client, url, accept string, limit int64, what string) ([]byte, error) {
+	request, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
-		return nil, fmt.Errorf("download update installer: %w", err)
+		return nil, fmt.Errorf("download %s: %w", what, err)
+	}
+	if accept != "" {
+		request.Header.Set("Accept", accept)
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return nil, fmt.Errorf("download %s: %w", what, err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("download update installer: HTTP %d", response.StatusCode)
+		return nil, fmt.Errorf("download %s: HTTP %d", what, response.StatusCode)
 	}
-	script, err := io.ReadAll(io.LimitReader(response.Body, maxInstallerSize+1))
+	body, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
 	if err != nil {
-		return nil, fmt.Errorf("read update installer: %w", err)
+		return nil, fmt.Errorf("read %s: %w", what, err)
 	}
-	if len(script) == 0 || len(script) > maxInstallerSize {
-		return nil, errors.New("update installer is empty or exceeds 1 MiB")
+	if len(body) == 0 || int64(len(body)) > limit {
+		return nil, fmt.Errorf("%s is empty or exceeds %d bytes", what, limit)
 	}
-	return script, nil
+	return body, nil
 }
 
-func runInstaller(script []byte, prefix string, stdin io.Reader, stdout, stderr io.Writer) error {
+func runInstaller(release verifiedRelease, prefix string, stdin io.Reader, stdout, stderr io.Writer) error {
 	dir, err := os.MkdirTemp("", "tmatrix-update-")
 	if err != nil {
 		return fmt.Errorf("create update directory: %w", err)
 	}
 	defer os.RemoveAll(dir)
 	path := filepath.Join(dir, "install.sh")
-	if err := os.WriteFile(path, script, 0600); err != nil {
-		return fmt.Errorf("save update installer: %w", err)
+	checksums := filepath.Join(dir, "checksums.txt")
+	for name, content := range map[string][]byte{
+		path:                                   release.installer,
+		checksums:                              release.checksums,
+		checksums + releasesig.SignatureSuffix: release.signature,
+	} {
+		if err := os.WriteFile(name, content, 0600); err != nil {
+			return fmt.Errorf("save update installer: %w", err)
+		}
 	}
 	// Pass literal arguments rather than interpolating paths into shell source.
-	// The installer rechecks idle state before replacing the installation.
-	command := exec.Command("sh", path, "--repo", "xmarkclx/tmatrix", "--version", "latest", "--prefix", prefix)
+	// The installer verifies the archive against these signed checksums and
+	// rechecks idle state before replacing the installation.
+	command := exec.Command("sh", path, "--repo", releaseRepo, "--version", release.tag, "--checksums", checksums, "--prefix", prefix)
 	command.Stdin, command.Stdout, command.Stderr = stdin, stdout, stderr
 	if err := command.Run(); err != nil {
 		var exit *exec.ExitError

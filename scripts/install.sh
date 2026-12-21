@@ -1,17 +1,23 @@
 #!/bin/sh
 # Usage: sh install.sh [--repo OWNER/REPO] [--version vX.Y.Z]
 # Requires a published release; defaults to the official public repository.
+# --checksums FILE uses already-downloaded checksums and FILE.sig (tmatrix update).
 set -eu
+# Ed25519 key that signs every release's checksums.txt (checksums.txt.sig).
+# Keep in sync with internal/update/releasesig.PublicKey.
+release_public_key='ENW+On2OTdEpZ8xKEwmDjlHFrJ/NxA6CR6OYY1cb5zA='
 repo=${TMATRIX_REPO:-xmarkclx/tmatrix}
 version=${TMATRIX_VERSION:-latest}
 prefix=${TMATRIX_PREFIX:-"$HOME/.local"}
+checksums=
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --help) echo "Usage: install.sh [--repo OWNER/REPO] [--version vX.Y.Z] [--prefix /absolute/path]"; exit 0 ;;
-    --repo|--version|--prefix) [ "$#" -ge 2 ] || { echo "Missing value for $1" >&2; exit 1; }; case "$1" in
+    --help) echo "Usage: install.sh [--repo OWNER/REPO] [--version vX.Y.Z] [--prefix /absolute/path] [--checksums FILE]"; exit 0 ;;
+    --repo|--version|--prefix|--checksums) [ "$#" -ge 2 ] || { echo "Missing value for $1" >&2; exit 1; }; case "$1" in
     --repo) repo=$2; shift 2 ;;
     --version) version=$2; shift 2 ;;
     --prefix) prefix=$2; shift 2 ;;
+    --checksums) checksums=$2; shift 2 ;;
     esac ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
@@ -23,6 +29,9 @@ case "$repo" in
 esac
 case "$version" in *[!a-zA-Z0-9._-]*|'') echo 'Invalid release version.' >&2; exit 1 ;; esac
 case "$prefix" in /*) ;; *) echo 'Prefix must be an absolute path.' >&2; exit 1 ;; esac
+if [ -n "$checksums" ] && { [ ! -f "$checksums" ] || [ ! -f "$checksums.sig" ]; }; then
+  echo 'The --checksums file and its .sig signature must both exist.' >&2; exit 1
+fi
 case $(uname -s) in Linux) os=linux ;; Darwin) os=darwin ;; *) echo 'Use WSL or the Windows release ZIP.' >&2; exit 1 ;; esac
 case $(uname -m) in x86_64|amd64) arch=amd64 ;; arm64|aarch64) arch=arm64 ;; *) echo 'Supported CPUs: amd64 and arm64.' >&2; exit 1 ;; esac
 for tool in curl tar install; do
@@ -92,12 +101,24 @@ archive="tmatrix_${archive_version}_${os}_${arch}.tar.gz"
 base="https://github.com/$repo/releases/download/$tag"
 echo "Downloading TMatrix $tag ($os/$arch)…"
 curl -fsSL --proto '=https' "$base/$archive" -o "$temp/$archive"
-curl -fsSL --proto '=https' "$base/checksums.txt" -o "$temp/checksums.txt"
-# Verify exactly the requested archive, before unpacking or executing anything.
-node - "$temp" "$archive" <<'NODE'
+if [ -n "$checksums" ]; then
+  # The caller already verified these against the same release tag.
+  cp "$checksums" "$temp/checksums.txt"
+  cp "$checksums.sig" "$temp/checksums.txt.sig"
+else
+  curl -fsSL --proto '=https' "$base/checksums.txt" -o "$temp/checksums.txt"
+  curl -fsSL --proto '=https' "$base/checksums.txt.sig" -o "$temp/checksums.txt.sig"
+fi
+# Verify the release signature, then exactly the requested archive, before
+# unpacking or executing anything.
+node - "$temp" "$archive" "$release_public_key" <<'NODE'
 const fs=require('fs'),crypto=require('crypto'),path=require('path');
-const [dir,name]=process.argv.slice(2);
-const matches=fs.readFileSync(path.join(dir,'checksums.txt'),'utf8').split(/\r?\n/).filter(line=>line.trim().split(/\s+/)[1]===name);
+const [dir,name,publicKey]=process.argv.slice(2);
+const checksums=fs.readFileSync(path.join(dir,'checksums.txt'));
+const signature=Buffer.from(fs.readFileSync(path.join(dir,'checksums.txt.sig'),'utf8').trim(),'base64');
+const key=crypto.createPublicKey({key:Buffer.concat([Buffer.from('302a300506032b6570032100','hex'),Buffer.from(publicKey,'base64')]),format:'der',type:'spki'});
+if(signature.length!==64||!crypto.verify(null,checksums,key,signature))throw new Error('Release signature verification failed; refusing to install');
+const matches=checksums.toString('utf8').split(/\r?\n/).filter(line=>line.trim().split(/\s+/)[1]===name);
 if(matches.length!==1)throw new Error('Archive checksum missing or ambiguous');
 const expected=matches[0].trim().split(/\s+/)[0];
 const actual=crypto.createHash('sha256').update(fs.readFileSync(path.join(dir,name))).digest('hex');
@@ -107,7 +128,8 @@ tar -xzf "$temp/$archive" -C "$temp"
 [ -f "$temp/tmatrix" ] && [ -f "$temp/engine/dist/index.js" ] || { echo 'Incomplete release bundle.' >&2; exit 1; }
 # Install platform-specific Codex dependencies before replacing an existing install.
 echo "Installing engine dependencies (npm ci)…"
-(cd "$temp/engine" && npm ci --omit=dev --no-audit --no-fund)
+# Production dependencies need no install scripts; never run package code here.
+(cd "$temp/engine" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund)
 # Serialize installers; a crashed installer leaves an explicit lock for inspection.
 mkdir -p "$prefix/bin" "$prefix/lib/tmatrix/releases"
 lock="$prefix/lib/tmatrix/install.lock"

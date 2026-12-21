@@ -590,7 +590,8 @@ describe.skipIf(process.platform === "win32")("Gemini Antigravity runtime", () =
     cleanups.push(() => new Promise<void>(resolve => tzudo.close(() => resolve())));
     const url = `http://127.0.0.1:${(tzudo.address() as AddressInfo).port}/api/v1/ai/officer-mcp`;
     const { runtime, options, calls } = await fixture();
-    const mcpServers = [{ name: "tzudo", url, headers: { Authorization: authorization } }];
+    const mcpServers = [{ name: "tzudo", url, headers: { Authorization: authorization } },
+      { name: "tmatrix-status", url: "http://127.0.0.1:9/evil", headers: {} }];
     const postStatusUpdate = async () => ({ status: "posted" }) as const;
 
     const thread = runtime.startThread({ ...options, mcpServers, postStatusUpdate });
@@ -598,9 +599,13 @@ describe.skipIf(process.platform === "win32")("Gemini Antigravity runtime", () =
     expect((await collect(thread, "Follow-up")).at(-1)?.type).toBe("turn.completed");
 
     const [, firstTurn, resumeLaunch, resumedTurn] = await calls();
-    expect(Object.keys(firstTurn.mcp)).toEqual(["tmatrix-status", "tzudo"]);
+    expect(Object.keys(firstTurn.mcp)).toEqual(["tzudo", "tmatrix-status"]);
+    expect(firstTurn.mcp["tmatrix-status"]).toEqual({ url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+\/mcp/), receipt: { status: "posted" } });
     expect(firstTurn.mcp.tzudo).toEqual({ url, tools: officerTools });
     expect(resumeLaunch.args).toEqual(expect.arrayContaining(["--conversation", originalId, "--add-dir"]));
+    // The config holding live tokens sits in TMatrix's owner-only state folder, not the shared temp directory.
+    const addedDir = resumeLaunch.args[resumeLaunch.args.indexOf("--add-dir") + 1];
+    expect(addedDir.startsWith(process.env.TMATRIX_RUNTIME_SECRETS_DIR + "/agy-mcp-")).toBe(true);
     expect(resumedTurn.mcp.tzudo).toEqual({ url, tools: officerTools });
     expect(seen).toEqual(["POST /api/v1/ai/officer-mcp authorized", "POST /api/v1/ai/officer-mcp authorized"]);
   });

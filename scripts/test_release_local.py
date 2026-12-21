@@ -82,10 +82,22 @@ class LocalReleaseTests(unittest.TestCase):
         self.assertIn("TMatrix v1.2.3 (build 42, 0123456789ab)", args)
         self.assertEqual(sum(arg.endswith((".tar.gz", ".zip")) for arg in args), 6)
         self.assertIn("scripts/install.sh", args)
+        self.assertIn("dist/checksums.txt", args)
+        self.assertIn("dist/checksums.txt.sig", args)
         self.assertNotIn("--clobber", args)
+        sign = self.calls.index(["go", "run", "./cmd/tmatrix-sign", "sign", "dist/checksums.txt"])
+        build = self.calls.index(["goreleaser", "release", "--clean", "--skip=publish,announce"])
+        self.assertLess(build, sign)
+        self.assertLess(sign, verify)
+
+    def test_unusable_signing_key_stops_before_checks_or_build(self):
+        self.failure = "check"
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.release(upload=True)
+        self.assertEqual(self.calls, [["go", "run", "./cmd/tmatrix-sign", "check"]])
 
     def test_failed_checks_or_archive_verification_prevent_remote_writes(self):
-        for failure in ("check", "scripts/test_install.py", "audit", "scripts/verify-release.py"):
+        for failure in ("vet", "scripts/test_install.py", "audit", "sign", "scripts/verify-release.py"):
             with self.subTest(failure=failure):
                 self.calls = []
                 self.failure = failure

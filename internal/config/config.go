@@ -52,6 +52,9 @@ type Config struct {
 	// LocalMCPServers names the machine's MCP servers (from Claude Code's user
 	// config) that agent sessions may use. Servers not named here stay out.
 	LocalMCPServers []string `json:"local_mcp_servers,omitempty"`
+	// LocalMCPServerPins holds a hash of each allowed definition, taken at
+	// allow time. The engine skips a definition that no longer matches.
+	LocalMCPServerPins map[string]string `json:"local_mcp_server_pins,omitempty"`
 }
 
 func Default() Config {

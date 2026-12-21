@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { copyFile, mkdir, rm, writeFile } from "node:fs/promises";
+import { createSecretDirectory } from "../../runtime-secrets.js";
 import { extname, join } from "node:path";
 import { z } from "zod";
 import { CGROUP_ENV } from "../../conversation-cgroup.js";
@@ -147,11 +147,13 @@ export function createGeminiRuntime(
           return undefined;
         });
         const servers = {
+          ...Object.fromEntries((options.mcpServers ?? []).filter(server => !server.name.startsWith("tmatrix"))
+            .map(server => [server.name, server])),
+          // TMatrix's own tools come last so no other entry can replace them.
           "tmatrix-status": await statusServerPromise,
           "tmatrix-upload": await uploadServerPromise,
           "tmatrix-tasks": await taskServerPromise,
-          "tmatrix-permission": await permissionServerPromise,
-          ...Object.fromEntries((options.mcpServers ?? []).map(server => [server.name, server]))
+          "tmatrix-permission": await permissionServerPromise
         };
         if (Object.values(servers).some(Boolean)) {
           directory = await prepareMcpDirectory(servers, directory).catch(() => {
@@ -315,7 +317,7 @@ async function prepareMcpDirectory(
   servers: Record<string, Pick<LocalMcpServer, "url"> & { headers: Record<string, string> } | Omit<StdioMcpServer, "name"> | undefined>,
   existing: string | undefined
 ): Promise<string> {
-  const directory = existing ?? await mkdtemp(join(tmpdir(), "tmatrix-agy-mcp-"));
+  const directory = existing ?? await createSecretDirectory("agy-mcp");
   const configDirectory = join(directory, ".agents");
   try {
     // agy discovers workspace MCP configs in directories passed with --add-dir.
@@ -345,7 +347,7 @@ async function prepareInput(input: Input, signal?: AbortSignal): Promise<Prepare
 
   let directory: string | undefined;
   try {
-    directory = await mkdtemp(join(tmpdir(), "tmatrix-agy-images-"));
+    directory = await createSecretDirectory("agy-images");
     const mentions: string[] = [];
     for (const [index, image] of images.entries()) {
       signal?.throwIfAborted();

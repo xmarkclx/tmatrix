@@ -27,6 +27,13 @@ archives:
         dst: engine
 checksum:
   name_template: checksums.txt
+  # checksums.txt is signed (checksums.txt.sig), so it must cover every asset
+  # an installer or updater fetches, including the installers themselves.
+  extra_files:
+    - glob: scripts/install.sh
+    - glob: scripts/install.ps1
+    - glob: scripts/uninstall-daemon.sh
+    - glob: scripts/uninstall-daemon.ps1
 changelog:
   disable: true
 release:

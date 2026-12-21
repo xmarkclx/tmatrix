@@ -1,3 +1,4 @@
+import { PNG } from "./fixtures/images.js";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -49,6 +50,12 @@ async function fixture() {
   const imageReceipts: ImageUploadResult[] = [];
   const steering = new SteeringMailbox();
   const ticket = makeTicket({ task_id: "fixture-task", input_revision: 3, instructions: "Read the release requirements." });
+  // Earlier runs of this task created the conversations the server routes back to;
+  // a store resumes only conversations its own task record holds.
+  const earlier = { ...ticket, ticket_id: "earlier-ticket" };
+  for (const [runtime, thread] of [[codex, "prior-codex"], [gemini, "prior-gemini"]] as const) {
+    await runtime.bindResult(earlier, thread, { success: true, comment_id: `earlier-${thread}` });
+  }
   const api: TicketApi = {
     markTaken: vi.fn(async () => undefined),
     getHistory: vi.fn(async () => ({
@@ -451,13 +458,15 @@ describe("Gemini model selection through the ticket runner", () => {
     const { directory, gemini, ticket, api, inputs, imageReceipts, route, run, threadOptions } = await fixture();
     ticket.model = "gemini-4-neon-high";
     ticket.endpoints.image_upload = "POST https://tasks.example.test/v2/media/upload";
+    // Uploads are confined to the working directory and TMatrix's image folder.
+    ticket.project_path = directory;
     if (resumed) ticket.trigger_comment_id = "fresh-comment";
     vi.mocked(api.getHistory).mockResolvedValue(resumed ? {
       conversation: gemini.reference("prior-gemini"),
       trigger_comment: { id: "fresh-comment", content: "Show a screenshot." }
     } : {});
     const path = join(directory, "fixture.png");
-    const bytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jZ3sAAAAASUVORK5CYII=", "base64");
+    const bytes = PNG;
     await writeFile(path, bytes);
     const url = "/media/screenshots/fixture.png?size=full";
     const uploadImage = vi.fn(async () => url);
@@ -489,6 +498,7 @@ describe("Gemini model selection through the ticket runner", () => {
     const { claude, ticket, api, calls, inputs, outputSchemas, route, run } = await fixture();
     ticket.supports_recheck = supportsRecheck;
     ticket.endpoints.status_update = statusUpdateBinding;
+    await claude.bindResult({ ...ticket, ticket_id: "earlier-ticket" }, "prior-claude", { success: true, comment_id: "earlier-claude" });
     vi.mocked(api.getHistory).mockResolvedValue({ conversation: claude.reference("prior-claude") });
     const gemini = route("gemini");
     const { result } = run([

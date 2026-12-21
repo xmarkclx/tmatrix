@@ -1,8 +1,10 @@
 import { constants } from "node:fs";
-import { open, realpath } from "node:fs/promises";
-import { basename, extname, isAbsolute } from "node:path";
+import { lstat, open, readlink, realpath } from "node:fs/promises";
+import { basename, dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
+import { sanitizeImage } from "./sanitize-image.js";
 
 export const MAX_UPLOAD_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_SYMLINK_HOPS = 40;
 
 export interface UploadImagePayload {
   bytes: Uint8Array<ArrayBuffer>;
@@ -12,26 +14,112 @@ export interface UploadImagePayload {
 
 export type ReadUploadImageResult =
   | { ok: true; image: UploadImagePayload }
-  | { ok: false; reason: "invalid_path" | "not_found" | "not_a_file" | "empty" | "too_large" | "unsupported_type"; message: string };
+  | {
+    ok: false;
+    reason: "invalid_path" | "outside_roots" | "not_found" | "not_a_file" | "empty" | "too_large" | "unsupported_type";
+    message: string;
+  };
 
-const formats = [
-  { contentType: "image/png", extension: ".png", signature: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) },
-  { contentType: "image/jpeg", extension: ".jpg", signature: Buffer.from([0xff, 0xd8, 0xff]) },
-  { contentType: "image/gif", extension: ".gif", signature: Buffer.from("GIF87a") },
-  { contentType: "image/gif", extension: ".gif", signature: Buffer.from("GIF89a") },
-  { contentType: "image/webp", extension: ".webp", signature: Buffer.from("RIFF"), suffix: Buffer.from("WEBP") }
-] as const;
+type Rejection = Extract<ReadUploadImageResult, { ok: false }>;
 
-export async function readUploadImage(path: string): Promise<ReadUploadImageResult> {
+function isWithin(path: string, root: string): boolean {
+  return path === root || path.startsWith(root.endsWith(sep) ? root : root + sep);
+}
+
+function errorCode(cause: unknown): unknown {
+  return cause instanceof Error && "code" in cause ? cause.code : undefined;
+}
+
+/**
+ * Resolves `path` one component at a time, following symlinks the way realpath
+ * does, but stops as soon as a step leaves the roots. Nothing outside the roots
+ * (other than the roots' own ancestors) is ever stat'ed, so an outside path
+ * cannot be probed for existence, type, or permissions.
+ */
+async function resolveWithinRoots(path: string, roots: readonly string[]): Promise<{ path: string } | "outside" | "missing" | "loop"> {
+  const allowed = (candidate: string) => roots.some(root => isWithin(candidate, root));
+  const ancestor = (candidate: string) => roots.some(root => isWithin(root, candidate));
+  const pending = path.split(sep);
+  let current: string = sep;
+  let hops = 0;
+  for (let part = pending.shift(); part !== undefined; part = pending.shift()) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      current = dirname(current);
+      continue;
+    }
+    const next = join(current, part);
+    if (!allowed(next) && !ancestor(next)) return "outside";
+    let info;
+    try {
+      info = await lstat(next);
+    } catch (cause) {
+      const code = errorCode(cause);
+      if (code === "ENOENT" || code === "ENOTDIR") return "missing";
+      throw cause;
+    }
+    if (info.isSymbolicLink()) {
+      hops += 1;
+      if (hops > MAX_SYMLINK_HOPS) return "loop";
+      const target = await readlink(next);
+      pending.unshift(...target.split(sep));
+      if (isAbsolute(target)) current = sep;
+      continue;
+    }
+    current = next;
+  }
+  return allowed(current) ? { path: current } : "outside";
+}
+
+async function resolveRoots(roots: readonly string[]): Promise<{ given: string; real: string }[]> {
+  const resolved = await Promise.all(roots.filter(isAbsolute).map(async root => {
+    try {
+      return { given: resolve(root), real: await realpath(root) };
+    } catch {
+      return undefined;
+    }
+  }));
+  return resolved.filter(root => root !== undefined);
+}
+
+/**
+ * Reads an image from inside one of `roots` and returns it rebuilt from its
+ * rendering structures only. Paths outside every root, including symlinks that
+ * lead out, get one identical rejection whether or not the target exists.
+ */
+export async function readUploadImage(path: string, options: { roots: readonly string[] }): Promise<ReadUploadImageResult> {
   if (!isAbsolute(path) || path.includes("\0")) {
     return { ok: false, reason: "invalid_path", message: "Provide an absolute path to an image." };
   }
 
+  const roots = await resolveRoots(options.roots);
+  const outside: Rejection = {
+    ok: false,
+    reason: "outside_roots",
+    message: roots.length === 0
+      ? "Image uploads have no allowed folder in this run."
+      : `Only images inside these folders can be uploaded: ${roots.map(root => root.given).join(", ")}. Copy the image into one of them first.`
+  };
+  const lexical = resolve(path);
+  const root = roots.find(entry => isWithin(lexical, entry.given) || isWithin(lexical, entry.real));
+  if (!root) return outside;
+  const mapped = isWithin(lexical, root.given) ? root.real + lexical.slice(root.given.length) : lexical;
+
   try {
-    const resolved = await realpath(path);
+    const resolved = await resolveWithinRoots(mapped, roots.map(entry => entry.real));
+    if (resolved === "outside") return outside;
+    if (resolved === "missing") return { ok: false, reason: "not_found", message: "The image file was not found." };
+    if (resolved === "loop") return { ok: false, reason: "invalid_path", message: "The image path could not be resolved safely." };
+
     const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
-    const file = await open(resolved, flags);
+    const file = await open(resolved.path, flags);
     try {
+      // Linux reports the real path of the open descriptor; this closes the
+      // window where a directory component is swapped for a symlink after
+      // resolution. Other platforms skip the check.
+      const opened = await readlink(`/proc/self/fd/${file.fd}`).catch(() => undefined);
+      if (opened !== undefined && !roots.some(entry => isWithin(opened, entry.real))) return outside;
+
       const info = await file.stat();
       if (!info.isFile()) return { ok: false, reason: "not_a_file", message: "The image path must point to a regular file." };
       if (info.size === 0) return { ok: false, reason: "empty", message: "The image file is empty." };
@@ -47,24 +135,18 @@ export async function readUploadImage(path: string): Promise<ReadUploadImageResu
       if (length === 0) return { ok: false, reason: "empty", message: "The image file is empty." };
       if (length > MAX_UPLOAD_IMAGE_BYTES) return { ok: false, reason: "too_large", message: "The image exceeds 10 MiB." };
 
-      const header = Buffer.from(buffer.subarray(0, Math.min(length, 12)));
-      const format = formats.find(entry => header.subarray(0, entry.signature.length).equals(entry.signature)
-        && (!("suffix" in entry) || header.subarray(8, 12).equals(entry.suffix)));
-      if (!format) {
-        return { ok: false, reason: "unsupported_type", message: "Choose a PNG, JPEG, GIF, or WebP image." };
+      const image = sanitizeImage(buffer.subarray(0, length));
+      if (!image) {
+        return { ok: false, reason: "unsupported_type", message: "Choose a complete, valid PNG, JPEG, GIF, or WebP image." };
       }
 
-      const stem = basename(resolved, extname(resolved)).replace(/[^a-z0-9_-]+/gi, "-").slice(0, 120);
-      return { ok: true, image: {
-        bytes: buffer.slice(0, length),
-        contentType: format.contentType,
-        filename: `${stem || "image"}${format.extension}`
-      } };
+      const stem = basename(resolved.path, extname(resolved.path)).replace(/[^a-z0-9_-]+/gi, "-").slice(0, 120);
+      return { ok: true, image: { bytes: image.bytes, contentType: image.contentType, filename: `${stem || "image"}${image.extension}` } };
     } finally {
       await file.close();
     }
   } catch (cause) {
-    const code = cause instanceof Error && "code" in cause ? cause.code : undefined;
+    const code = errorCode(cause);
     if (code === "ENOENT" || code === "ENOTDIR") {
       return { ok: false, reason: "not_found", message: "The image file was not found." };
     }

@@ -17,4 +17,16 @@ describe("withImageLinkNote", () => {
     expect(note).toContain("This text links 22 uploaded images; none are attached.");
     expect(note).toContain("served by https://tasks.example.test without sign-in");
   });
+
+  it("reads escaped brackets in alt text", () => {
+    const note = withImageLinkNote(`![a \\] b](${upload("x.png")})`, "https://tasks.example.test");
+    expect(note).toContain("This text links 1 uploaded image; none are attached.");
+  });
+
+  it("scans backslash-heavy text in linear time", () => {
+    const text = `![${"\\\\".repeat(5_000)}x and more text`;
+    const started = performance.now();
+    expect(withImageLinkNote(text, "https://tasks.example.test")).toBe(text);
+    expect(performance.now() - started).toBeLessThan(200);
+  });
 });

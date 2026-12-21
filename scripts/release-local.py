@@ -44,6 +44,10 @@ def release(tag, upload=False, root=ROOT):
     if missing:
         raise RuntimeError("Missing prerequisites: " + ", ".join(missing))
     env = dict(os.environ)
+    # Fail before the long checks if the signing key is missing, too permissive
+    # or not the key the updater embeds. The key path comes from
+    # TMATRIX_RELEASE_SIGNING_KEY or ~/.config/tmatrix-release/release-signing.key.
+    run(["go", "run", "./cmd/tmatrix-sign", "check"], root, env)
     head = identity(tag, root, env)
     count = run(["git", "rev-list", "--count", "HEAD"], root, env, True)
     env["TMATRIX_COMMIT_COUNT"] = count
@@ -74,6 +78,8 @@ def release(tag, upload=False, root=ROOT):
     if identity(tag, root, env) != head:
         raise RuntimeError("Source changed during checks; rerun from the tagged commit.")
     run(["goreleaser", "release", "--clean", "--skip=publish,announce"], root, env)
+    # checksums.txt covers every archive and script; its signature authenticates them all.
+    run(["go", "run", "./cmd/tmatrix-sign", "sign", "dist/checksums.txt"], root, env)
     # This must succeed BEFORE pushing a tag or uploading any asset.
     run([sys.executable, "scripts/verify-release.py"], root, env)
     if identity(tag, root, env) != head:
@@ -89,7 +95,7 @@ def release(tag, upload=False, root=ROOT):
     run(["git", "push", "origin", f"refs/tags/{tag}"], root, env)
     run(["gh", "release", "create", tag, "--repo", repository, "--verify-tag", "--draft",
          "--title", f"TMatrix {tag} (build {count}, {head[:12]})", "--generate-notes",
-         *[str(path) for path in assets], "dist/checksums.txt",
+         *[str(path) for path in assets], "dist/checksums.txt", "dist/checksums.txt.sig",
          "scripts/install.sh", "scripts/install.ps1",
          "scripts/uninstall-daemon.sh", "scripts/uninstall-daemon.ps1"], root, env)
     print(f"Draft uploaded. To publish: gh release edit {tag} --repo {repository} --draft=false --latest")

@@ -82,7 +82,8 @@ function isAllowedMcpUrl(value: string): boolean {
 export const MCP_SERVER_NAME = /^[a-z][a-z0-9_-]{0,31}$/;
 
 export const remoteMcpServerSchema = z.object({
-  name: z.string().regex(MCP_SERVER_NAME),
+  // tmatrix* names belong to the daemon's own tools; a ticket must not be able to replace them.
+  name: z.string().regex(MCP_SERVER_NAME).refine(name => !name.startsWith("tmatrix"), "tmatrix* MCP server names are reserved"),
   url: z.string().url().refine(isAllowedMcpUrl, "MCP servers must use https"),
   headers: z.record(z.string(), z.string())
 });

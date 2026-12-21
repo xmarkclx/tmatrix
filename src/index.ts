@@ -1,4 +1,5 @@
 import { readLocalMcpServers } from "./local-mcp-servers.js";
+import { sweepStaleSecretDirectories } from "./runtime-secrets.js";
 import { startLocalControlServer, type LocalControlServer } from "./local-control-server.js";
 import { LocalWorkerState } from "./local-worker-state.js";
 import { ApiClient } from "./api-client.js";
@@ -40,6 +41,10 @@ async function main(): Promise<void> {
     node_version: process.version,
     working_directory: process.cwd()
   }, "AI worker daemon starting");
+
+  // A killed daemon cannot remove the MCP configs it wrote; clear them before any new run.
+  const swept = await sweepStaleSecretDirectories();
+  if (swept.length) logger.info({ event: "runtime_secrets.swept", count: swept.length }, "Removed leftover runtime secret folders");
 
   const adapter = await loadAdapter(config.runtime_adapter, config.adapter_module);
   const runtimeEnvironment = sanitizedCodexEnvironment(process.env);
@@ -153,7 +158,7 @@ async function main(): Promise<void> {
         ...(isProvider(adapter.id) || adapter.accounts ? { selectRuntime } : {}),
         alertSecurityWarning: (alert, signal) => api.alertUserEmergency(alert, signal),
         localMcpServers: () => readLocalMcpServers({ settingsFile: resolve(configDirectory, "config.json"),
-          definitionsFile: resolve(homedir(), ".claude.json"), environment: process.env }) });
+          definitionsFile: resolve(homedir(), ".claude.json"), environment: runtimeEnvironment }) });
       let child!: Supervisor;
       const control = new ControlClient({ config: sourceConfig, logger: sourceLogger, metrics,
         onCancellation: request => { child.handleCancellation(request, "push"); } });

@@ -115,6 +115,7 @@ describe("conversation continuity across worker tickets", () => {
 
   it.each([true, false])("resumes a server task route without local comment links (recheck: %s)", async (supportsRecheck) => {
     const store = (await stores())();
+    await store.bindResult(ticket("earlier"), "server-thread", { success: true, comment_id: "earlier-result" });
     const conversation = store.reference("server-thread");
     const run = harness(store, { supportsRecheck, history: { conversation, trigger_comment: { id: "trigger", content: "Continue" } } });
     await run.runner.run({ ...ticket("explicit"), conversation, trigger_comment_id: "trigger", supports_recheck: supportsRecheck }, { runId: "explicit", recovered: false });
@@ -127,6 +128,7 @@ describe("conversation continuity across worker tickets", () => {
 
   it.each([true, false])("resumes a scheduled recheck with status updates enabled: %s", async (statusUpdates) => {
     const store = (await stores())();
+    await store.bindResult({ ...ticket("earlier"), task_id: "42" }, "scheduled-thread", { success: true, comment_id: "earlier-result" });
     const conversation = store.reference("scheduled-thread");
     const history = {
       conversation,
@@ -168,6 +170,7 @@ describe("conversation continuity across worker tickets", () => {
 
   it.each([true, false])("resumes a scheduled recheck with task edits and permission requests enabled: %s", async (enabled) => {
     const store = (await stores())();
+    await store.bindResult({ ...ticket("earlier"), task_id: "42" }, "scheduled-thread", { success: true, comment_id: "earlier-result" });
     const conversation = store.reference("scheduled-thread");
     const run = harness(store, { supportsRecheck: true, history: { conversation } });
     Object.assign(run.api, { applyTaskAction: vi.fn(), requestPermission: vi.fn(), permissionStatus: vi.fn() });

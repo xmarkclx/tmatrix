@@ -202,7 +202,7 @@ func TestCancelDoesNotLetRunningAttemptClearNewRequest(t *testing.T) {
 }
 
 func TestInstallerBusyExitCanRetryNextTick(t *testing.T) {
-	if err := runInstaller([]byte("exit 75\n"), t.TempDir(), nil, io.Discard, io.Discard); !errors.Is(err, backend.ErrUpgradeBusy) {
+	if err := runInstaller(verifiedRelease{tag: "v1.2.3", installer: []byte("exit 75\n")}, t.TempDir(), nil, io.Discard, io.Discard); !errors.Is(err, backend.ErrUpgradeBusy) {
 		t.Fatalf("exit 75 mapped to %v", err)
 	}
 }

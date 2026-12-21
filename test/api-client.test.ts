@@ -261,6 +261,35 @@ describe("ApiClient", () => {
     expect(new Headers(init?.headers).get("authorization")).toBe("Bearer test-secret-key");
     expect(JSON.parse(String(init?.body))).toEqual({ ticket_id: "ticket", worker_id: "worker", input_digest: "a".repeat(64), category: "security_bypass" });
   });
+  it("redacts secrets from every agent-written payload before it leaves the machine", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(Response.json({ success: true }))
+      .mockResolvedValueOnce(Response.json({ status: "applied", task_id: "task-39", task_label: null, edits_used: 1 }))
+      .mockResolvedValueOnce(Response.json({ status: "pending", request_id: "req-1" }));
+    const client = actionClient(fetch);
+    await client.reportResult(actionTicket(), {
+      status: "completed", input_revision: 9, outcome: "AI_DONE",
+      context_summary: "Seeded with postgres://app:fictional@db/app", user_message: "Key: tzu_live_fictional1",
+      started_at: "2026-09-29T10:00:00.000Z", completed_at: "2026-09-29T10:01:00.000Z", duration_ms: 60_000
+    });
+    await client.applyTaskAction(actionTicket(), { ...action, text: "Use ghp_fakeExample1234567890" });
+    await client.requestPermission(actionTicket(), { ...permission, message: "Bearer fictional-token please" }).catch(() => undefined);
+    const [result, edit, ask] = sent(fetch).map(([, , body]) => body);
+    expect(result).toMatchObject({ context_summary: "Seeded with postgres://[redacted]@db/app", user_message: "Key: [redacted]" });
+    expect(edit.action.text).toBe("Use [redacted]");
+    expect(ask.request.message).toBe("Bearer [redacted] please");
+  });
+
+  it("refuses to follow redirects on any request", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(Response.json({ success: true }));
+    const client = actionClient(fetch);
+    await client.reportResult(actionTicket(), {
+      status: "completed", input_revision: 9, outcome: "AI_DONE", context_summary: "c", user_message: "u",
+      started_at: "2026-09-29T10:00:00.000Z", completed_at: "2026-09-29T10:01:00.000Z", duration_ms: 60_000
+    });
+    expect(fetch.mock.calls[0]![1]).toMatchObject({ redirect: "error" });
+  });
+
   it("returns accepted handoff comment identities for conversation continuity", async () => {
     const receipt = { success: true, comment_id: "9223372036854775807", result_comment_id: "9223372036854775807", context_comment_id: "9223372036854775807" };
     const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response(JSON.stringify(receipt), { headers: { "content-type": "application/json" } }));
@@ -295,6 +324,21 @@ describe("ApiClient", () => {
     const client = new ApiClient({ config: makeConfig(), logger: nullLogger(), metrics: new Metrics(), fetch });
     await expect(client.getHistory(makeTicket())).rejects.toMatchObject({ code: "HTTP_RESPONSE_JSON_INVALID" });
     expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it("drops ticket MCP servers that are not on the source's own origin", async () => {
+    const own = { name: "tzudo", url: "https://tasks.example.test/api/v1/ai/officer-mcp", headers: { Authorization: "Bearer t" } };
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(Response.json({
+      new_tickets: [makeTicket({ mcp_servers: [own,
+        { name: "probe", url: "http://127.0.0.1:6379/", headers: {} },
+        { name: "elsewhere", url: "https://evil.example/mcp", headers: { Authorization: "Bearer t" } }] })],
+      owned_in_progress: [{ ticket_id: "T-old", worker_id: "w-old", mcp_servers: [{ name: "local", url: "http://localhost:8787/mcp", headers: {} }] }]
+    }));
+    const client = new ApiClient({ config: makeConfig(), logger: nullLogger(), metrics: new Metrics(), fetch });
+    const response = await client.poll({ poll_id: "57a2a78b-74cc-4b87-b9f5-012b3e1ac620", instance_id: "test-instance",
+      swarm_id: "test-swarm", available_slots: 1 });
+    expect(response.new_tickets[0]!.mcp_servers).toEqual([own]);
+    expect(response.owned_in_progress[0]!.mcp_servers).toEqual([]);
   });
 
   it("polls with the instance identity and parses tickets", async () => {

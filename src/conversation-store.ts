@@ -136,6 +136,9 @@ export class ConversationStore {
     const explicit = conversationReferenceSchema.safeParse(serverRoute);
     // An explicit foreign route must not fall back to an obsolete local branch.
     if (explicit.success && !this.matches(explicit.data)) return undefined;
+    // A route names a local session only if this task's own record holds it, so a
+    // source cannot point one task at another task's conversation.
+    if (explicit.success && !this.owns(record, explicit.data.thread_id)) return undefined;
     // Explicit null means the server has no current route (for example after
     // an old worker completed). Recover its legacy handoff, not a stale task pointer.
     let found = explicit.success ? explicit.data.thread_id : serverRoute === null ? undefined : record.activeThread;
@@ -187,6 +190,12 @@ export class ConversationStore {
       found = record.replacements[found];
     }
     return found;
+  }
+
+  private owns(record: ThreadRecord & { activeThread?: string | undefined }, id: string): boolean {
+    return record.activeThread === id || Object.values(record.tickets).includes(id) || Object.values(record.comments).includes(id)
+      || Object.hasOwn(record.replacements, id) || Object.values(record.replacements).includes(id)
+      || Object.hasOwn(record.contextHashes, id);
   }
 
   /** Persist before turn/start so a daemon crash cannot lose the new thread ID. */

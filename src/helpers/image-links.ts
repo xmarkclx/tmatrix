@@ -1,4 +1,4 @@
-const MARKDOWN_IMAGE_PATTERN = /!\[(?:\\.|[^\]])*\]\(\s*<?([^\s)>]+)/g;
+const MARKDOWN_IMAGE_PATTERN = /!\[(?:\\.|[^\\\]])*\]\(\s*<?([^\s)>]+)/g;
 const UPLOAD_PATH_PREFIX = "/api/uploads/images/";
 
 /**

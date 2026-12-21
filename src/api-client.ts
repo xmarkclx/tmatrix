@@ -7,6 +7,7 @@ import { IDENTITY_CONTRACT_HEADERS, parseIdentityJson, stringifyIdentityJson } f
 import type { Logger } from "pino";
 import type { WorkerConfig } from "./config.js";
 import { errorContext, WorkerError } from "./errors.js";
+import { redactPayload } from "./helpers/redact-secrets.js";
 import type { UploadImagePayload } from "./helpers/read-upload-image.js";
 import type { Metrics } from "./metrics.js";
 import {
@@ -21,6 +22,7 @@ import {
   type PollRequest,
   type PollResponse,
   type ProgressEvent,
+  type RemoteMcpServer,
   type StatusUpdate,
   type TaskAction,
   type TaskActionResponse,
@@ -226,7 +228,18 @@ export class ApiClient implements TicketApi {
         }
       });
     }
-    return parsed.data;
+    // A ticket's MCP servers receive bearer tokens, so they must live on this source's own origin.
+    const pinned = <T extends { ticket_id: string; mcp_servers?: RemoteMcpServer[] | undefined }>(ticket: T): T => {
+      if (!ticket.mcp_servers) return ticket;
+      const kept = ticket.mcp_servers.filter(server => isSourceMcpUrl(server.url, this.config.poll_origin));
+      if (kept.length === ticket.mcp_servers.length) return ticket;
+      this.logger.warn({ event: "ticket.mcp_servers_dropped", ticket_id: ticket.ticket_id,
+        servers: ticket.mcp_servers.filter(server => !kept.includes(server)).map(server => server.name) },
+      "Ticket MCP servers outside the source origin were dropped");
+      return { ...ticket, mcp_servers: kept };
+    };
+    return { ...parsed.data, new_tickets: parsed.data.new_tickets.map(pinned),
+      owned_in_progress: parsed.data.owned_in_progress.map(pinned) };
   }
 
   async markTaken(ticket: Ticket, signal?: AbortSignal): Promise<void> {
@@ -475,6 +488,8 @@ export class ApiClient implements TicketApi {
     let lastError: unknown;
 
     const formData = options.body instanceof FormData ? options.body : undefined;
+    // Text the agent wrote can quote secrets it saw; nothing it sends to the source skips redaction.
+    const body = formData || !REDACTED_OPERATIONS.has(options.operation) ? options.body : redactPayload(options.body);
     // The upload endpoint can save an image before a request times out.
     const maxAttempts = options.optional || formData ? 1 : this.config.max_request_attempts;
     const isPoll = options.operation === "poll";
@@ -514,9 +529,10 @@ export class ApiClient implements TicketApi {
             "x-aiworker-instance": this.config.instance_id,
             "x-request-id": operationId
           },
-          ...(options.body !== undefined && options.method !== "GET" ? { body: formData ?? stringifyIdentityJson(options.body) } : {}),
+          ...(body !== undefined && options.method !== "GET" ? { body: formData ?? stringifyIdentityJson(body) } : {}),
           signal: controller.signal,
-          ...(options.optional || isStatusUpdate || formData ? { redirect: "error" } : {})
+          // A redirect would replay a private body (and possibly the bearer key) to another URL.
+          redirect: "error"
         });
         // Polls must release the source even when the transport ignores abort.
         const pollAborted = isPoll ? new Promise<never>((_, reject) => {
@@ -662,4 +678,12 @@ export class ApiClient implements TicketApi {
     const exponential = Math.min(250 * 2 ** (attempt - 1), 10_000);
     return Math.round(exponential * (0.75 + this.random() * 0.5));
   }
+}
+
+/** Requests that carry agent-written text. */
+const REDACTED_OPERATIONS = new Set(["result", "progress", "status_update", "task_action", "permission_request", "security_alert"]);
+
+function isSourceMcpUrl(value: string, origin: string): boolean {
+  const url = new URL(value);
+  return url.origin === origin && !url.username && !url.password;
 }

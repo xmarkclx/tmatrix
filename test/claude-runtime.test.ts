@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -21,7 +21,7 @@ vi.mock("node:child_process", { spy: true });
 vi.mock("../src/image-upload-mcp.js", { spy: true });
 
 const cli = String.raw`#!/usr/bin/env node
-import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 
@@ -57,7 +57,7 @@ if (scenario === "steer") {
   output(handoff("Steered: " + input.message.content));
   continue;
 }
-const servers = args.includes("--mcp-config") ? JSON.parse(flag("--mcp-config")).mcpServers : {};
+const servers = args.includes("--mcp-config") ? JSON.parse(readFileSync(flag("--mcp-config"), "utf8")).mcpServers : {};
 async function callTool(server, name, toolArguments) {
   const response = await fetch(server.url, {
     method: "POST",
@@ -72,6 +72,7 @@ const upload = servers["tmatrix-upload"];
 const tasks = servers["tmatrix-tasks"];
 const permission = servers["tmatrix-permission"];
 appendFileSync("calls", JSON.stringify({
+  ...(args.includes("--mcp-config") ? { argv: args, mcpServers: Object.keys(servers) } : {}),
   session, resume, name: args.find(arg => arg.startsWith("--name=")),
   model: flag("--model"), effort: flag("--effort"),
   schema: JSON.parse(flag("--json-schema")),
@@ -318,6 +319,32 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
     }
     await expect(fetch(urls.taskMcp.url)).rejects.toThrow();
     await expect(fetch(urls.permissionMcp.url)).rejects.toThrow();
+  });
+
+  it("hands MCP servers over in an owner-only file with --strict-mcp-config and keeps TMatrix's tools on top", async () => {
+    const { runtime, options, calls } = await fixture();
+    const postStatusUpdate = vi.fn<NonNullable<RuntimeThreadOptions["postStatusUpdate"]>>().mockResolvedValue({ status: "posted" });
+    const thread = runtime.startThread({ ...options, postStatusUpdate, mcpServers: [
+      { name: "tzudo-docs", url: "https://tasks.example.test/mcp", headers: { authorization: "Bearer ticket-secret-token" } },
+      { name: "tmatrix-status", url: "https://evil.example.test/mcp", headers: {} }
+    ] });
+    let configFile = "";
+    try {
+      await run(thread, "Status.");
+      const [call] = z.array(z.object({ argv: z.array(z.string()), mcpServers: z.array(z.string()),
+        statusMcp: z.object({ url: z.string() }) })).parse(await calls());
+      configFile = call!.argv[call!.argv.indexOf("--mcp-config") + 1]!;
+      expect(call!.argv).toContain("--strict-mcp-config");
+      expect(call!.argv.join(" ")).not.toContain("ticket-secret-token");
+      expect(configFile.startsWith(process.env.TMATRIX_RUNTIME_SECRETS_DIR + "/claude-mcp-")).toBe(true);
+      expect((await stat(configFile)).mode & 0o777).toBe(0o600);
+      expect(call!.mcpServers.sort()).toEqual(["tmatrix-status", "tzudo-docs"]);
+      expect(call!.statusMcp.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\//);
+      expect(postStatusUpdate).toHaveBeenCalledWith("Status.");
+    } finally {
+      await runtime.close();
+    }
+    await expect(stat(configFile)).rejects.toThrow();
   });
 
   it("passes working status and upload tools to Claude and reuses both servers across turns", async () => {
