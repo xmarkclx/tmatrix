@@ -63,6 +63,7 @@ export const ticketEndpointsSchema = z.object({
   status_update: z.string().min(1).optional(),
   image_upload: z.string().min(1).optional(),
   task_action: z.string().min(1).optional(),
+  goal_status: z.string().min(1).optional(),
   permission_request: z.string().min(1).optional(),
   permission_status: z.string().min(1).optional(),
   history: z.string().min(1),
@@ -221,6 +222,10 @@ export const taskActionResponseSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("blocked"), reason: z.string(), message: z.string() })
 ]);
 export type TaskActionResponse = z.infer<typeof taskActionResponseSchema>;
+
+export const GOAL_STATUS_MARKDOWN_LIMIT = 1_000;
+export const goalStatusResponseSchema = z.object({ success: z.literal(true), goal_status_at: z.string().nullable() });
+export type GoalStatusResponse = z.infer<typeof goalStatusResponseSchema>;
 
 export const PERMISSION_MESSAGE_LIMIT = 1_000;
 export const PERMISSION_AI_RUNS_LIMIT = 500;

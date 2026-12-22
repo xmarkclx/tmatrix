@@ -6,6 +6,7 @@ import { z } from "zod";
 import { CGROUP_ENV } from "../../conversation-cgroup.js";
 import { LEASE_ENV } from "../../conversation-recovery.js";
 import { WorkerError } from "../../errors.js";
+import { startGoalStatusMcp } from "../../goal-status-mcp.js";
 import { startImageUploadMcp } from "../../image-upload-mcp.js";
 import type { LocalMcpServer } from "../../local-mcp.js";
 import type { StdioMcpServer } from "../../types.js";
@@ -65,6 +66,7 @@ export function createGeminiRuntime(
   let statusServerPromise: Promise<LocalMcpServer | undefined> | undefined;
   let uploadServerPromise: Promise<LocalMcpServer | undefined> | undefined;
   let taskServerPromise: Promise<LocalMcpServer | undefined> | undefined;
+  let goalStatusServerPromise: Promise<LocalMcpServer | undefined> | undefined;
   let permissionServerPromise: Promise<LocalMcpServer | undefined> | undefined;
 
   async function close(): Promise<void> {
@@ -77,6 +79,8 @@ export function createGeminiRuntime(
       catch { context.logger.warn({ event: "image.upload_action_shutdown_unconfirmed" }, "Image upload action shutdown unconfirmed"); }
       try { await (await taskServerPromise)?.close(); }
       catch { context.logger.warn({ event: "task_edit.action_shutdown_unconfirmed" }, "Task edit action shutdown unconfirmed"); }
+      try { await (await goalStatusServerPromise)?.close(); }
+      catch { context.logger.warn({ event: "goal_status.action_shutdown_unconfirmed" }, "Goal Status action shutdown unconfirmed"); }
       try { await (await permissionServerPromise)?.close(); }
       catch { context.logger.warn({ event: "permission.action_shutdown_unconfirmed" }, "Permission request action shutdown unconfirmed"); }
       await confirmLeaseStopped(environment[CGROUP_ENV], environment[LEASE_ENV] ?? "", runtimeName);
@@ -148,6 +152,10 @@ export function createGeminiRuntime(
           context.logger.warn({ event: "task_edit.action_unavailable" }, "Task edit action unavailable; execution continues");
           return undefined;
         });
+        if (options.setGoalStatus) goalStatusServerPromise ??= startGoalStatusMcp(options.setGoalStatus).catch(() => {
+          context.logger.warn({ event: "goal_status.action_unavailable" }, "Goal Status action unavailable; execution continues");
+          return undefined;
+        });
         if (options.requestPermission) permissionServerPromise ??= startPermissionRequestMcp(options.requestPermission).catch(() => {
           context.logger.warn({ event: "permission.action_unavailable" }, "Permission request action unavailable; execution continues");
           return undefined;
@@ -159,6 +167,7 @@ export function createGeminiRuntime(
           "tmatrix-status": await statusServerPromise,
           "tmatrix-upload": await uploadServerPromise,
           "tmatrix-tasks": await taskServerPromise,
+          "tmatrix-goal-status": await goalStatusServerPromise,
           "tmatrix-permission": await permissionServerPromise
         };
         if (Object.values(servers).some(Boolean)) {

@@ -9,6 +9,7 @@ import { CGROUP_ENV, stopLeaseCgroup, validLeaseCgroup } from "../../conversatio
 import { LEASE_ENV } from "../../conversation-recovery.js";
 import type { Input } from "../../runtime-adapter.js";
 import type { TicketHistoryReader } from "../../helpers/ticket-history.js";
+import { startGoalStatusMcp } from "../../goal-status-mcp.js";
 import { startImageUploadMcp } from "../../image-upload-mcp.js";
 import type { LocalMcpServer } from "../../local-mcp.js";
 import { startPermissionRequestMcp } from "../../permission-request-mcp.js";
@@ -92,6 +93,7 @@ export class AppServerCodex implements RuntimeLike {
   private statusServerPromise?: Promise<LocalMcpServer | undefined>;
   private uploadServerPromise?: Promise<LocalMcpServer | undefined>;
   private taskServerPromise?: Promise<LocalMcpServer | undefined>;
+  private goalStatusServerPromise?: Promise<LocalMcpServer | undefined>;
   private permissionServerPromise?: Promise<LocalMcpServer | undefined>;
 
   constructor(options: AppServerCodexOptions) {
@@ -126,7 +128,8 @@ export class AppServerCodex implements RuntimeLike {
     uploadImage?: RuntimeThreadOptions["uploadImage"],
     editTask?: RuntimeThreadOptions["editTask"],
     requestPermission?: RuntimeThreadOptions["requestPermission"],
-    remote: RuntimeThreadOptions["mcpServers"] = []
+    remote: RuntimeThreadOptions["mcpServers"] = [],
+    setGoalStatus?: RuntimeThreadOptions["setGoalStatus"]
   ): Promise<Record<string, ({ url: string; http_headers: Record<string, string> }
     | { command: string; args: string[]; env: Record<string, string> }) & { enabled: boolean; required?: boolean; tool_timeout_sec?: number }>> {
     if (report) this.warningServerPromise ??= startSecurityWarningMcp(report).catch(() => {
@@ -145,6 +148,10 @@ export class AppServerCodex implements RuntimeLike {
       this.logger?.warn({ event: "task_edit.action_unavailable" }, "Task edit action unavailable; execution continues");
       return undefined;
     });
+    if (setGoalStatus) this.goalStatusServerPromise ??= startGoalStatusMcp(setGoalStatus).catch(() => {
+      this.logger?.warn({ event: "goal_status.action_unavailable" }, "Goal Status action unavailable; execution continues");
+      return undefined;
+    });
     if (requestPermission) this.permissionServerPromise ??= startPermissionRequestMcp(requestPermission).catch(() => {
       this.logger?.warn({ event: "permission.action_unavailable" }, "Permission request action unavailable; execution continues");
       return undefined;
@@ -154,6 +161,7 @@ export class AppServerCodex implements RuntimeLike {
     const status = await this.statusServerPromise;
     const upload = await this.uploadServerPromise;
     const tasks = await this.taskServerPromise;
+    const goalStatus = await this.goalStatusServerPromise;
     const permission = await this.permissionServerPromise;
     return {
       // Remote tools such as Tzu Do's chat "wait" can listen for up to 40 seconds per call.
@@ -176,6 +184,9 @@ export class AppServerCodex implements RuntimeLike {
       } } : {}),
       ...(tasks ? { tmatrix_tasks: {
         url: tasks.url, http_headers: tasks.headers, enabled: true
+      } } : {}),
+      ...(goalStatus ? { tmatrix_goal_status: {
+        url: goalStatus.url, http_headers: goalStatus.headers, enabled: true
       } } : {}),
       // request_permission waits up to ten minutes for the person; Codex stops tool calls after 60 seconds by default.
       ...(permission ? { tmatrix_permission: {
@@ -240,6 +251,9 @@ export class AppServerCodex implements RuntimeLike {
       try { await (await this.taskServerPromise)?.close(); }
       catch { this.logger?.warn({ event: "task_edit.action_shutdown_unconfirmed" }, "Task edit action shutdown unconfirmed"); }
       delete this.taskServerPromise;
+      try { await (await this.goalStatusServerPromise)?.close(); }
+      catch { this.logger?.warn({ event: "goal_status.action_shutdown_unconfirmed" }, "Goal Status action shutdown unconfirmed"); }
+      delete this.goalStatusServerPromise;
       try { await (await this.permissionServerPromise)?.close(); }
       catch { this.logger?.warn({ event: "permission.action_shutdown_unconfirmed" }, "Permission request action shutdown unconfirmed"); }
       delete this.permissionServerPromise;
@@ -486,7 +500,7 @@ class AppServerThread implements ThreadLike {
   ): Promise<string> {
     if (this.threadId) return this.threadId;
     const mcpServers = await this.codex.mcpServers(this.options.reportSecurityWarning, this.options.postStatusUpdate, this.options.uploadImage,
-      this.options.editTask, this.options.requestPermission, this.options.mcpServers);
+      this.options.editTask, this.options.requestPermission, this.options.mcpServers, this.options.setGoalStatus);
     const configuration = {
       model: this.options.model,
       serviceTier: this.options.serviceTier,

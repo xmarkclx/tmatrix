@@ -14,7 +14,8 @@ terminal/service code is in `cmd/` and `internal/`.
   small and dependencies explicit; do not reorganize unrelated code.
 - Every runtime integration must expose `post_status_update` through
   `options.postStatusUpdate`, `upload_image` through `options.uploadImage`,
-  `edit_task` through `options.editTask`, `request_permission` through
+  `edit_task` through `options.editTask`, `set_goal_status` through
+  `options.setGoalStatus`, `request_permission` through
   `options.requestPermission`, and add the ticket's remote MCP servers
   (`options.mcpServers`) to the agent's MCP client unchanged. Tools a ticket's
   server provides, such as Tzu Do's Executive Officer tools, live on that
