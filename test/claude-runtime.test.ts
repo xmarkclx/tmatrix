@@ -121,7 +121,7 @@ if (resume && !existsSync(session)) {
     { type: "tool_result", tool_use_id: "tool-read", content: [{ type: "text", text: "<footer>\n</footer>" }] },
     { type: "tool_result", tool_use_id: "tool-handoff", content: "Structured output provided" }
   ] } });
-  if (scenario === "background-agent") {
+  if (scenario === "background-agent" || scenario === "finished-agent-lingering") {
     // Agent tool with run_in_background: the subagent runs inside this process, not as a child.
     output({ type: "system", subtype: "task_started", task_id: "agent-task", tool_use_id: "tool-agent",
       task_type: "local_agent", is_backgrounded: true });
@@ -155,6 +155,15 @@ if (resume && !existsSync(session)) {
         structured_output: { outcome: "AI_DONE", context_summary: "durable state", user_message: "Subagent finished." } });
       process.exit(0);
     }, 800);
+  }
+  if (scenario === "finished-agent-lingering") {
+    // The subagent reports back, then Claude Code stays open with nothing left to run.
+    setTimeout(() => {
+      writeFileSync("agent.done", "done");
+      output({ type: "system", subtype: "task_notification", task_id: "agent-task", tool_use_id: "tool-agent", status: "completed" });
+    }, 300);
+    writeFileSync("pids", JSON.stringify([process.pid]));
+    setInterval(() => {}, 1000);
   }
   if (scenario === "silent-background") {
     // A long job that prints nothing while it waits, then finishes; Claude Code exits after it.
@@ -587,6 +596,19 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
         .map(event => event.type === "item.completed" && event.item.type === "agent_message" && JSON.parse(event.item.text).user_message))
         .toEqual(["All set.", "Subagent finished."]);
       expect(events.at(-1)).toMatchObject({ type: "turn.completed" });
+    } finally {
+      await runtime.close();
+    }
+  }, 10_000);
+
+  it.skipIf(process.platform !== "linux")("stops a lingering Claude once its background subagent has reported back", async () => {
+    const { dir, runtime, options } = await fixture("finished-agent-lingering", {}, 100);
+    try {
+      const events = await run(runtime.startThread(options));
+      expect(await readFile(join(dir, "agent.done"), "utf8")).toBe("done");
+      expect(events.at(-1)).toMatchObject({ type: "turn.completed" });
+      const [pid]: number[] = JSON.parse(await readFile(join(dir, "pids"), "utf8"));
+      expect(() => process.kill(pid!, 0)).toThrow(/ESRCH/);
     } finally {
       await runtime.close();
     }
