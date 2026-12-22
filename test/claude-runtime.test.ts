@@ -121,6 +121,11 @@ if (resume && !existsSync(session)) {
     { type: "tool_result", tool_use_id: "tool-read", content: [{ type: "text", text: "<footer>\n</footer>" }] },
     { type: "tool_result", tool_use_id: "tool-handoff", content: "Structured output provided" }
   ] } });
+  if (scenario === "background-agent") {
+    // Agent tool with run_in_background: the subagent runs inside this process, not as a child.
+    output({ type: "system", subtype: "task_started", task_id: "agent-task", tool_use_id: "tool-agent",
+      task_type: "local_agent", is_backgrounded: true });
+  }
   output({ type: "result", subtype: "success", is_error: false, result: "fallback chat",
     ...(scenario === "unstructured" ? {} : { structured_output: {
       outcome: "AI_DONE", context_summary: "durable state", user_message: "All set."
@@ -139,6 +144,17 @@ if (resume && !existsSync(session)) {
     output({ type: "system", subtype: "status" });
     writeFileSync("pids", JSON.stringify([process.pid]));
     setInterval(() => {}, 1000);
+  }
+  if (scenario === "background-agent") {
+    // The subagent finishes later, Claude Code wakes for its report, replies again and exits.
+    setTimeout(() => {
+      writeFileSync("agent.done", "done");
+      output({ type: "system", subtype: "task_notification", task_id: "agent-task", tool_use_id: "tool-agent", status: "completed" });
+      output({ type: "system", subtype: "init" });
+      output({ type: "result", subtype: "success", is_error: false,
+        structured_output: { outcome: "AI_DONE", context_summary: "durable state", user_message: "Subagent finished." } });
+      process.exit(0);
+    }, 800);
   }
   if (scenario === "silent-background") {
     // A long job that prints nothing while it waits, then finishes; Claude Code exits after it.
@@ -556,6 +572,21 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
       expect(events.at(-1)).toMatchObject({ type: "turn.completed" });
       // The job outlasted several checks without output and finished on its own instead of being stopped.
       expect(await readFile(join(dir, "background.done"), "utf8")).toBe("done");
+    } finally {
+      await runtime.close();
+    }
+  }, 10_000);
+
+  it("keeps a finished run open while a background subagent is still running", async () => {
+    const { dir, runtime, options } = await fixture("background-agent", {}, 100);
+    try {
+      const events = await run(runtime.startThread(options));
+      // The subagent outlasted several checks with no child process and reported back instead of being stopped.
+      expect(await readFile(join(dir, "agent.done"), "utf8")).toBe("done");
+      expect(events.filter(event => event.type === "item.completed" && event.item.type === "agent_message")
+        .map(event => event.type === "item.completed" && event.item.type === "agent_message" && JSON.parse(event.item.text).user_message))
+        .toEqual(["All set.", "Subagent finished."]);
+      expect(events.at(-1)).toMatchObject({ type: "turn.completed" });
     } finally {
       await runtime.close();
     }

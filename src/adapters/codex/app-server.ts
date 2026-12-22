@@ -495,6 +495,9 @@ class AppServerThread implements ThreadLike {
       sandbox: this.options.sandboxMode,
       config: {
         model_reasoning_effort: this.options.modelReasoningEffort,
+        // Subagents (spawn_agent, send_input, wait) must not depend on Codex's implicit
+        // default for this deprecated flag. Its "wait" tool is not Tzu Do's wait.
+        features: { multi_agent: true },
         sandbox_workspace_write: {
           network_access: this.options.networkAccessEnabled
         },
