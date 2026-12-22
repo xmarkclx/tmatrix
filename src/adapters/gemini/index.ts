@@ -7,6 +7,7 @@ import type { AdapterContext, RuntimeAdapter } from "../../runtime-adapter.js";
 import { hostExecutableCandidates } from "../host-executable.js";
 import { readGeminiQuota } from "./quota.js";
 import { createGeminiRuntime } from "./runtime.js";
+import { GeminiUpdateManager, type GeminiExecutableLease } from "./update-manager.js";
 
 function geminiExecutable(environment: Record<string, string>): string | undefined {
   const name = process.platform === "win32" ? "agy.exe" : "agy";
@@ -19,14 +20,30 @@ function geminiExecutable(environment: Record<string, string>): string | undefin
   }
 }
 
+const installRequired = () => new WorkerError({
+  code: "GEMINI_INSTALL_REQUIRED",
+  stage: "runtime.route",
+  message: "Install Antigravity CLI (agy) for the worker account, or set TMATRIX_AGY_PATH to the absolute path to its executable."
+});
+
 function create(context: AdapterContext) {
   const executable = geminiExecutable(context.environment);
   if (executable) return createGeminiRuntime(context, executable);
-  throw new WorkerError({
-    code: "GEMINI_INSTALL_REQUIRED",
-    stage: "runtime.route",
-    message: "Install Antigravity CLI (agy) for the worker account, or set TMATRIX_AGY_PATH to the absolute path to its executable."
-  });
+  throw installRequired();
+}
+
+function createPinned(context: AdapterContext, lease: GeminiExecutableLease | undefined) {
+  if (!lease) throw installRequired();
+  try {
+    const runtime = createGeminiRuntime(context, lease.executablePath);
+    const close = runtime.close;
+    // Only confirmed teardown releases the version. Cancellation is not a receipt.
+    runtime.close = async () => { await close(); lease.release(); };
+    return runtime;
+  } catch (error) {
+    lease.release();
+    throw error;
+  }
 }
 
 const geminiHome = (environment: Record<string, string>) =>
@@ -48,6 +65,7 @@ export default {
         : resolve(base.XDG_CONFIG_HOME || resolve(home, ".config"), "git", "config"));
       const environment: Record<string, string> = { ...base, HOME: directory, GIT_CONFIG_GLOBAL: gitConfigGlobal,
         GH_CONFIG_DIR: resolve(base.XDG_CONFIG_HOME || resolve(home, ".config"), "gh"), AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
+        AGY_CLI_DISABLE_AUTO_UPDATE: "1",
         ...(process.platform === "win32" ? { USERPROFILE: directory } : {}),
         ...(executable ? { TMATRIX_AGY_PATH: executable } : {}) };
       for (const key of ["GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_LLM_GATEWAY_API_KEY", "AGY_ADC_AUTH",
@@ -59,16 +77,30 @@ export default {
     loggedIn
   },
   create,
-  setup(context) {
-    return {
-      create,
-      async readQuota(signal, _cwd, _model, accountEnvironment) {
-        signal?.throwIfAborted();
-        if (accountEnvironment && !await loggedIn(accountEnvironment)) return { plan: "unavailable", authenticated: false };
-        const environment = accountEnvironment ?? context.environment;
-        const executable = geminiExecutable(environment);
-        return executable ? readGeminiQuota(executable, environment, signal, { logger: context.logger }) : { plan: "unknown" };
-      }
-    };
+  async setup(context) {
+    const updates = new GeminiUpdateManager({
+      directory: context.updateDirectory,
+      environment: context.environment,
+      host: () => geminiExecutable(context.environment)
+    });
+    try {
+      await updates.initialize();
+      return {
+        updates,
+        create: worker => createPinned(worker, updates.acquire()),
+        async readQuota(signal, _cwd, _model, accountEnvironment) {
+          signal?.throwIfAborted();
+          if (accountEnvironment && !await loggedIn(accountEnvironment)) return { plan: "unavailable", authenticated: false };
+          const lease = updates.acquire();
+          if (!lease) return { plan: "unknown" };
+          try {
+            return await readGeminiQuota(lease.executablePath, accountEnvironment ?? context.environment, signal, { logger: context.logger });
+          } finally { lease.release(); }
+        }
+      };
+    } catch (error) {
+      await updates.close();
+      throw error;
+    }
   }
 } satisfies RuntimeAdapter;

@@ -74,7 +74,10 @@ async function main(): Promise<void> {
   const geminiRuntime = () => geminiSetup ??= loadAdapter("gemini").then(prepare);
   const secondary = multiProvider ? await prepare(await loadAdapter("claude")) : undefined;
   const claudeEngine = secondary?.readQuota ? secondary : undefined;
-  const updaters = [primary.updates, claudeEngine?.updates].filter(updates => updates !== undefined);
+  // Codex mode also routes Gemini models; set agy up now so its updater runs from startup.
+  const geminiEngine = multiProvider ? await geminiRuntime().catch(() => undefined) : undefined;
+  const additionalUpdaters = [claudeEngine?.updates, geminiEngine?.updates].filter(updates => updates !== undefined);
+  const updaters = [primary.updates, ...additionalUpdaters].filter(updates => updates !== undefined);
   const configFile = process.env.TMATRIX_CONTROL_FILE || process.env.CONFIG_PATH;
   const configDirectory = configFile ? dirname(resolve(configFile))
     : resolve(process.env.XDG_CONFIG_HOME || resolve(homedir(), ".config"), "tmatrix");
@@ -199,7 +202,7 @@ async function main(): Promise<void> {
     localControl = await startLocalControlServer({
       supervisor,
       ...(primary.updates ? { adapterUpdates: primary.updates } : {}),
-      ...(claudeEngine?.updates ? { additionalAdapterUpdates: [claudeEngine.updates] } : {}),
+      ...(additionalUpdaters.length ? { additionalAdapterUpdates: additionalUpdaters } : {}),
       ...(managedSources ? { async addSource(id: string) {
         const source = await loadSavedSource({ file: settingsFile, id, engine: config }).catch(() => undefined);
         if (!source) return "invalid";
