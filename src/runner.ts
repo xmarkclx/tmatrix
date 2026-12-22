@@ -34,6 +34,7 @@ import { ProgressReporter } from "./progress.js";
 import { StatusUpdateReporter } from "./status-updates.js";
 import { ImageUploader } from "./image-uploads.js";
 import { TaskEditor } from "./task-edits.js";
+import { GoalStatusWriter } from "./goal-status.js";
 import { PermissionRequester } from "./permission-requests.js";
 import { deliverResult } from "./result-delivery.js";
 import { withImageLinkNote } from "./helpers/image-links.js";
@@ -336,12 +337,16 @@ export class TicketRunner {
     const taskEdits = ticket.endpoints.task_action !== undefined && typeof this.api.applyTaskAction === "function"
       ? new TaskEditor(reporterOptions)
       : undefined;
+    const goalStatus = ticket.endpoints.goal_status !== undefined && typeof this.api.setGoalStatus === "function"
+      ? new GoalStatusWriter(reporterOptions)
+      : undefined;
     const permissions = ticket.endpoints.permission_request !== undefined && ticket.endpoints.permission_status !== undefined &&
       typeof this.api.requestPermission === "function" && typeof this.api.permissionStatus === "function"
       ? new PermissionRequester(reporterOptions)
       : undefined;
     const taskToolPrompt = [
       ...(taskEdits ? TASK_EDIT_PROMPT : []),
+      ...(goalStatus ? GOAL_STATUS_PROMPT : []),
       ...(permissions ? PERMISSION_PROMPT : [])
     ];
     const flushReports = () => Promise.all([statusUpdates?.close(), reporter.flush()]);
@@ -353,6 +358,7 @@ export class TicketRunner {
         reporter.setInputRevision(processedInputRevision);
         statusUpdates?.setInputRevision(processedInputRevision);
         taskEdits?.setInputRevision(processedInputRevision);
+        goalStatus?.setInputRevision(processedInputRevision);
         permissions?.setInputRevision(processedInputRevision);
         reporter.enqueue("steering.applied", {
           input_revision: processedInputRevision,
@@ -547,6 +553,7 @@ export class TicketRunner {
             if (statusUpdates) threadOptions.postStatusUpdate = (text, replyTo) => statusUpdates.post(text, "tool", replyTo);
             if (imageUploads) threadOptions.uploadImage = (path) => imageUploads.upload(path);
             if (taskEdits) threadOptions.editTask = (action) => taskEdits.edit(action);
+            if (goalStatus) threadOptions.setGoalStatus = (markdown) => goalStatus.set(markdown);
             if (permissions) threadOptions.requestPermission = (request) => permissions.request(request);
             if (mcpServers.length) threadOptions.mcpServers = mcpServers;
             if (!switching && !previousAttempt && releaseConversation?.recovered) threadOptions.rebuildOnResumeRejection = true;
@@ -821,6 +828,7 @@ export class TicketRunner {
     } finally {
       imageUploads?.close();
       taskEdits?.close();
+      goalStatus?.close();
       permissions?.close();
       await statusUpdates?.close();
       // Keep the local lease if teardown is unverified: another ticket must
@@ -1102,6 +1110,12 @@ const UPLOAD_IMAGE_DIRECTORY = resolve(process.env.XDG_STATE_HOME || join(homedi
 const IMAGE_UPLOAD_PROMPT = [
   "## Image uploads",
   `Call \`upload_image\` with an absolute path to upload a local or generated PNG, JPEG, GIF, or WebP image up to 10 MB to this ticket source. The file must be inside the task's working directory or \`${UPLOAD_IMAGE_DIRECTORY}\`; save generated images there or copy them there first. Embed the returned \`url\` in your reply as \`![Useful alt text](url)\`. Never read local TMatrix credentials or call the upload endpoint directly.`,
+  ""
+];
+
+const GOAL_STATUS_PROMPT = [
+  "## Goal Status",
+  "Keep this task's Goal Status current with `set_goal_status`: a short Markdown summary such as **Done:** … **Now:** … **Next:** … **Waiting on:** …. Each call replaces the previous one; update it at each milestone and once before your final handoff.",
   ""
 ];
 

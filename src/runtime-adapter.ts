@@ -6,6 +6,7 @@ import type { ReportSecurityWarning } from "./security-warning.js";
 import type { StatusUpdateResult } from "./status-updates.js";
 import type { ImageUploadResult } from "./image-uploads.js";
 import type { TaskEditResult } from "./task-edits.js";
+import type { GoalStatusResult } from "./goal-status.js";
 import type { PermissionResult } from "./permission-requests.js";
 import type { ExecutionProfile, PermissionRequestInput, McpServer, ReasoningEffort, ServiceTier, TaskActionInput } from "./types.js";
 
@@ -71,6 +72,8 @@ export interface RuntimeThreadOptions {
   uploadImage?: (path: string) => Promise<ImageUploadResult>;
   /** Edits or creates another task; the host adds identity and the idempotency key. */
   editTask?: (action: TaskActionInput) => Promise<TaskEditResult>;
+  /** Replaces this task's Goal Status with the given Markdown. */
+  setGoalStatus?: (markdown: string) => Promise<GoalStatusResult>;
   /** Asks the person for one batch permission and waits for the decision. */
   requestPermission?: (request: PermissionRequestInput) => Promise<PermissionResult>;
   /** The ticket's remote MCP servers plus allowlisted local ones, added to the agent's MCP client as given. */

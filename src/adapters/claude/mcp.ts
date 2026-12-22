@@ -1,3 +1,4 @@
+import { startGoalStatusMcp } from "../../goal-status-mcp.js";
 import { startImageUploadMcp } from "../../image-upload-mcp.js";
 import type { LocalMcpServer } from "../../local-mcp.js";
 import { startPermissionRequestMcp } from "../../permission-request-mcp.js";
@@ -23,10 +24,11 @@ export function createClaudeMcp(logger: AdapterContext["logger"]) {
   }
 
   return {
-    async args({ postStatusUpdate, uploadImage, editTask, requestPermission, mcpServers: remote = [] }: RuntimeThreadOptions): Promise<string[]> {
+    async args({ postStatusUpdate, uploadImage, editTask, setGoalStatus, requestPermission, mcpServers: remote = [] }: RuntimeThreadOptions): Promise<string[]> {
       if (postStatusUpdate) start("tmatrix-status", "status_update", () => startStatusUpdateMcp(postStatusUpdate));
       if (uploadImage) start("tmatrix-upload", "image.upload", () => startImageUploadMcp(uploadImage));
       if (editTask) start("tmatrix-tasks", "task_edit", () => startTaskEditMcp(editTask));
+      if (setGoalStatus) start("tmatrix-goal-status", "goal_status", () => startGoalStatusMcp(setGoalStatus));
       if (requestPermission) start("tmatrix-permission", "permission", () => startPermissionRequestMcp(requestPermission));
       const mcpServers: Record<string, { type: "http"; url: string; headers: Record<string, string> }
         | { type: "stdio"; command: string; args: string[]; env: Record<string, string> }> = {};

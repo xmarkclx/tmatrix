@@ -137,6 +137,7 @@ describe("ApiClient", () => {
   const actionTicket = () => {
     const ticket = makeTicket({ input_revision: 9 });
     ticket.endpoints.task_action = `POST ${actionOrigin}/task-actions`;
+    ticket.endpoints.goal_status = `POST ${actionOrigin}/goal-status`;
     ticket.endpoints.permission_request = `POST ${actionOrigin}/permission-requests`;
     ticket.endpoints.permission_status = `POST ${actionOrigin}/permission-requests/status`;
     return ticketSchema.parse(ticket);
@@ -189,9 +190,31 @@ describe("ApiClient", () => {
   const actionCalls = {
     task_action: (client: ApiClient, ticket: ReturnType<typeof actionTicket>) => client.applyTaskAction(ticket, action),
     permission_request: (client: ApiClient, ticket: ReturnType<typeof actionTicket>) => client.requestPermission(ticket, permission),
-    permission_status: (client: ApiClient, ticket: ReturnType<typeof actionTicket>) => client.permissionStatus(ticket, "request-7")
+    permission_status: (client: ApiClient, ticket: ReturnType<typeof actionTicket>) => client.permissionStatus(ticket, "request-7"),
+    goal_status: (client: ApiClient, ticket: ReturnType<typeof actionTicket>) => client.setGoalStatus(ticket, "**Now:** testing")
   };
-  const actionEndpoints = ["task_action", "permission_request", "permission_status"] as const;
+  const actionEndpoints = ["task_action", "permission_request", "permission_status", "goal_status"] as const;
+
+  it("posts the Goal Status with the ticket envelope and returns the saved time", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ success: true, goal_status_at: "2026-12-23T10:00:00.000Z" }))
+      .mockResolvedValueOnce(Response.json({ success: true, goal_status_at: null }));
+    const client = actionClient(fetch);
+    expect(ticketSchema.parse(makeTicket()).endpoints).not.toHaveProperty("goal_status");
+
+    expect(await client.setGoalStatus(actionTicket(), "**Done:** API token=fictional-secret"))
+      .toEqual({ success: true, goal_status_at: "2026-12-23T10:00:00.000Z" });
+    expect(await client.setGoalStatus(actionTicket(), "")).toEqual({ success: true, goal_status_at: null });
+    const request = [`${actionOrigin}/goal-status`, "POST", { ...envelope, goal_status: { markdown: "**Done:** API token=[redacted]" } }];
+    expect(sent(fetch)).toEqual([request, request, [`${actionOrigin}/goal-status`, "POST", { ...envelope, goal_status: { markdown: "" } }]]);
+  });
+
+  it("does not retry a rate-limited Goal Status", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response(null, { status: 429 }));
+    await expect(actionClient(fetch).setGoalStatus(actionTicket(), "**Now:** testing")).rejects.toMatchObject({ details: { status: 429 } });
+    expect(fetch).toHaveBeenCalledOnce();
+  });
 
   it.each(actionEndpoints)("rejects an unsafe %s binding before making a request", async name => {
     const fetch = vi.fn<typeof globalThis.fetch>();
@@ -219,7 +242,9 @@ describe("ApiClient", () => {
     ["permission_request", { status: "pending" }],
     ["permission_request", { request_id: "request-7", status: "expired" }],
     ["permission_status", { status: "unknown" }],
-    ["permission_status", "approved"]
+    ["permission_status", "approved"],
+    ["goal_status", { success: false, goal_status_at: null }],
+    ["goal_status", { success: true }]
   ] as const)("rejects an unexpected %s response %j", async (name, response) => {
     const client = actionClient(vi.fn<typeof globalThis.fetch>().mockResolvedValue(Response.json(response)));
     await expect(actionCalls[name](client, actionTicket())).rejects.toMatchObject({

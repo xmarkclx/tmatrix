@@ -48,6 +48,12 @@ The tool takes a `type` (`append_description`, `replace_description`, `add_comme
 
 The tool returns Tzu Do's answer unchanged: `applied` with the task ID, label, and edit count; `permission_required` with reason `ai_run`; or `blocked`. A request that fails returns `failed` with a message. Edits have no per-run limit and need no permission; Tzu Do enforces the permission rules for starting and stopping AI runs. An HTTP 409 closes the tool for the rest of the run, and later calls return `rejected` with reason `closed`, as do calls after teardown. Tickets without the binding have no prompt section and no tool.
 
+## Goal Status
+
+When a ticket includes the optional `endpoints.goal_status` binding and the ticket API supports it, TMatrix adds a "Goal Status" section to the prompt and exposes the local `set_goal_status` MCP tool (server `tmatrix-goal-status`) to Codex, Claude Code (headless and tmux), and Gemini. The binding must declare a credential-free HTTPS `POST` URL on the poll origin.
+
+The tool accepts `markdown` of up to 1,000 characters; an empty string clears the Goal Status. Each call replaces the task's current Goal Status, and TMatrix sends calls in order so the latest one wins. Tzu Do coalesces rapid history entries, so TMatrix does not throttle the tool. The tool returns `saved` with `goal_status_at`, or `failed` with a message. A rate-limited request is not retried. An HTTP 409 closes the tool for the rest of the run, and later calls return `rejected` with reason `closed`. Tickets from older servers without the binding have no prompt section and no tool; if the tool is ever called without the binding, it returns `unavailable` with "Goal Status is not available on this Tzu Do server."
+
 ## Asking permission
 
 When a ticket includes both the `endpoints.permission_request` and `endpoints.permission_status` bindings and the ticket API supports them, TMatrix adds an "Asking permission" section to the prompt and exposes the local `request_permission` MCP tool (server `tmatrix-permission`) to the same runtimes. Both bindings must be credential-free HTTPS `POST` URLs on the poll origin.

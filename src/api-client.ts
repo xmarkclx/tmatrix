@@ -11,11 +11,13 @@ import { redactPayload } from "./helpers/redact-secrets.js";
 import type { UploadImagePayload } from "./helpers/read-upload-image.js";
 import type { Metrics } from "./metrics.js";
 import {
+  goalStatusResponseSchema,
   permissionRequestResponseSchema,
   permissionStatusResponseSchema,
   pollResponseSchema,
   taskActionResponseSchema,
   type CancellationRequest,
+  type GoalStatusResponse,
   type PermissionRequest,
   type PermissionRequestResponse,
   type PermissionStatus,
@@ -38,6 +40,7 @@ type EndpointName =
   | "status_update"
   | "image_upload"
   | "task_action"
+  | "goal_status"
   | "permission_request"
   | "permission_status"
   | "history"
@@ -45,7 +48,7 @@ type EndpointName =
   | "cancellation_ack";
 type TicketEndpointName = Exclude<EndpointName, "cancellation_ack">;
 const postOnlyEndpoints: ReadonlySet<TicketEndpointName> = new Set([
-  "status_update", "image_upload", "task_action", "permission_request", "permission_status"
+  "status_update", "image_upload", "task_action", "goal_status", "permission_request", "permission_status"
 ]);
 
 interface BoundEndpoint {
@@ -121,6 +124,7 @@ export interface TicketApi {
   reportResult(ticket: Ticket, result: TicketResult, signal?: AbortSignal): Promise<unknown>;
   uploadImage?(ticket: Ticket, image: UploadImagePayload, signal?: AbortSignal): Promise<string>;
   applyTaskAction?(ticket: Ticket, action: TaskAction, signal?: AbortSignal): Promise<TaskActionResponse>;
+  setGoalStatus?(ticket: Ticket, markdown: string, signal?: AbortSignal): Promise<GoalStatusResponse>;
   requestPermission?(ticket: Ticket, request: PermissionRequest, signal?: AbortSignal): Promise<PermissionRequestResponse>;
   permissionStatus?(ticket: Ticket, requestId: string, signal?: AbortSignal): Promise<PermissionStatus>;
 }
@@ -338,6 +342,11 @@ export class ApiClient implements TicketApi {
     return this.postJson(ticket, "task_action", { action }, taskActionResponseSchema, signal);
   }
 
+  /** Replaces the task's Goal Status; the latest value wins, so a retry is harmless. An empty string clears it. */
+  async setGoalStatus(ticket: Ticket, markdown: string, signal?: AbortSignal): Promise<GoalStatusResponse> {
+    return this.postJson(ticket, "goal_status", { goal_status: { markdown } }, goalStatusResponseSchema, signal);
+  }
+
   /** Asks the person for one batch permission. Poll `permissionStatus` for the decision. */
   async requestPermission(ticket: Ticket, request: PermissionRequest, signal?: AbortSignal): Promise<PermissionRequestResponse> {
     return this.postJson(ticket, "permission_request", { request }, permissionRequestResponseSchema, signal);
@@ -351,7 +360,7 @@ export class ApiClient implements TicketApi {
 
   private async postJson<Response>(
     ticket: Ticket,
-    name: "task_action" | "permission_request" | "permission_status",
+    name: "task_action" | "goal_status" | "permission_request" | "permission_status",
     body: Record<string, unknown>,
     schema: z.ZodType<Response>,
     signal?: AbortSignal
@@ -493,7 +502,8 @@ export class ApiClient implements TicketApi {
     // The upload endpoint can save an image before a request times out.
     const maxAttempts = options.optional || formData ? 1 : this.config.max_request_attempts;
     const isPoll = options.operation === "poll";
-    const isStatusUpdate = options.operation === "status_update";
+    // Agent progress notes skip a rate-limit retry: a later note supersedes this one.
+    const isStatusUpdate = options.operation === "status_update" || options.operation === "goal_status";
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(isPoll ? new WorkerError({
@@ -681,7 +691,7 @@ export class ApiClient implements TicketApi {
 }
 
 /** Requests that carry agent-written text. */
-const REDACTED_OPERATIONS = new Set(["result", "progress", "status_update", "task_action", "permission_request", "security_alert"]);
+const REDACTED_OPERATIONS = new Set(["result", "progress", "status_update", "task_action", "goal_status", "permission_request", "security_alert"]);
 
 function isSourceMcpUrl(value: string, origin: string): boolean {
   const url = new URL(value);

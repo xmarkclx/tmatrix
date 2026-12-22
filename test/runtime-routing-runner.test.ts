@@ -405,6 +405,28 @@ describe("Gemini model selection through the ticket runner", () => {
     expect(typeof threadOptions[0]?.requestPermission).toBe(ask ? "function" : "undefined");
   });
 
+  it.each([
+    { name: "a binding and API method", binding: true, method: true, offered: true },
+    { name: "no binding (older Tzu Do server)", binding: false, method: true, offered: false },
+    { name: "an API without the method", binding: true, method: false, offered: false }
+  ])("offers set_goal_status only with $name", async ({ binding, method, offered }) => {
+    const { ticket, api, inputs, route, run, threadOptions } = await fixture();
+    if (binding) ticket.endpoints.goal_status = "POST https://tasks.example.test/api/v1/ai/tickets/T-1001/goal-status";
+    const setGoalStatus = vi.fn<NonNullable<TicketApi["setGoalStatus"]>>(async () => ({ success: true, goal_status_at: "2026-12-23T10:00:00.000Z" }));
+    if (method) api.setGoalStatus = setGoalStatus;
+    const receipts: unknown[] = [];
+    const { result } = run([route("claude", { useTools: async (options) => {
+      receipts.push(await options.setGoalStatus?.("**Now:** testing"));
+    } })]);
+
+    await expect(result).resolves.toMatchObject({ status: "completed" });
+    expect(inputs[0]?.includes("## Goal Status")).toBe(offered);
+    expect(inputs[0]?.includes("set_goal_status")).toBe(offered);
+    expect(typeof threadOptions[0]?.setGoalStatus).toBe(offered ? "function" : "undefined");
+    expect(receipts).toEqual([offered ? { status: "saved", goal_status_at: "2026-12-23T10:00:00.000Z" } : undefined]);
+    expect(setGoalStatus.mock.calls).toEqual(offered ? [[{ ...ticket, input_revision: 3 }, "**Now:** testing", expect.any(AbortSignal)]] : []);
+  });
+
   it.each([false, true])("offers task edits and permission requests on the initial turn and local follow-up (resumed: %s)", async (resumed) => {
     const { gemini, ticket, api, inputs, route, run, threadOptions } = await fixture();
     ticket.model = "gemini-4-neon-high";
