@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  codexPlatform, installCodexRelease, isStableCodexVersion, latestStableCodexRelease, type CodexRelease
+  codexPlatform, installCodexRelease, isStableCodexVersion, latestCodexRelease, type CodexRelease
 } from "../src/adapters/codex/release.js";
 import { registrySignatures } from "./fixtures/npm-registry.js";
 
@@ -81,8 +81,8 @@ afterEach(async () => {
   await Promise.all(temporary.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
 });
 
-describe("stable Codex release resolution", () => {
-  it("resolves only the exact platform package associated with the stable latest tag", async () => {
+describe("latest Codex release resolution", () => {
+  it("resolves only the exact platform package associated with the latest tag", async () => {
     const archive = gzipSync(tar(validEntries()));
     const expected = release(archive);
     const fetchMock = vi.fn()
@@ -95,7 +95,7 @@ describe("stable Codex release resolution", () => {
         signatures: registrySignatures("@openai/codex", packageVersion, expected.integrity)
       } }));
     vi.stubGlobal("fetch", fetchMock);
-    await expect(latestStableCodexRelease()).resolves.toEqual(expected);
+    await expect(latestCodexRelease()).resolves.toEqual(expected);
     expect(fetchMock.mock.calls.map((call) => String(call[0]))).toEqual([
       "https://registry.npmjs.org/@openai/codex/latest", `https://registry.npmjs.org/@openai/codex/${packageVersion}`
     ]);
@@ -114,13 +114,13 @@ describe("stable Codex release resolution", () => {
       .mockResolvedValueOnce(Response.json({ ...packageManifest, dist: {
         tarball: tarballUrl, integrity: `sha512-${Buffer.alloc(64, 1).toString("base64")}`, signatures
       } })));
-    await expect(latestStableCodexRelease()).rejects.toThrow("no valid npm registry signature");
+    await expect(latestCodexRelease()).rejects.toThrow("no valid npm registry signature");
   });
 
   it.each(["1.2.3-beta.1", "1.2.3-alpha", "1.2.3+local", "v1.2.3", "01.2.3", "latest"])("rejects non-stable tag %s", async (invalid) => {
     const fetchMock = vi.fn(async () => Response.json({ name: "@openai/codex", version: invalid }));
     vi.stubGlobal("fetch", fetchMock);
-    await expect(latestStableCodexRelease()).rejects.toThrow("stable release");
+    await expect(latestCodexRelease()).rejects.toThrow("stable release");
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
@@ -128,7 +128,7 @@ describe("stable Codex release resolution", () => {
     vi.stubGlobal("fetch", vi.fn(async () => Response.json({
       name: "@openai/codex", version, optionalDependencies: { [target.packageName]: "npm:foreign-package@1.2.3" }
     })));
-    await expect(latestStableCodexRelease()).rejects.toThrow("exact package");
+    await expect(latestCodexRelease()).rejects.toThrow("exact package");
   });
 
   it.each([
@@ -140,7 +140,7 @@ describe("stable Codex release resolution", () => {
         name: "@openai/codex", version, optionalDependencies: { [target.packageName]: `npm:@openai/codex@${packageVersion}` }
       }))
       .mockResolvedValueOnce(Response.json({ ...packageManifest, dist })));
-    await expect(latestStableCodexRelease()).rejects.toThrow();
+    await expect(latestCodexRelease()).rejects.toThrow();
   });
 
   it("bounds metadata response size and cancels the body", async () => {
@@ -148,7 +148,7 @@ describe("stable Codex release resolution", () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(new ReadableStream({ cancel }), {
       headers: { "content-length": String(2 * 1024 * 1024) }
     })));
-    await expect(latestStableCodexRelease()).rejects.toThrow("size limit");
+    await expect(latestCodexRelease()).rejects.toThrow("size limit");
     expect(cancel).toHaveBeenCalledOnce();
   });
 
