@@ -52,7 +52,7 @@ export class GoalStatusWriter {
     if (signal.aborted) return { status: "rejected", reason: "closed" };
     if (ticket.endpoints.goal_status === undefined || !api.setGoalStatus) return { status: "unavailable", message: GOAL_STATUS_UNAVAILABLE };
     try {
-      const { goal_status_at } = await api.setGoalStatus({ ...ticket, input_revision: this.inputRevision }, markdown.trim(), signal);
+      const { goal_status_at } = await api.setGoalStatus({ ...ticket, input_revision: this.inputRevision }, markdown, signal);
       logger.info({ event: "goal_status.saved", ticket_id: ticket.ticket_id }, "Goal Status saved");
       return { status: "saved", goal_status_at };
     } catch (cause) {

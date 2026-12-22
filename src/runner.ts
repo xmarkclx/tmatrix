@@ -1115,7 +1115,7 @@ const IMAGE_UPLOAD_PROMPT = [
 
 const GOAL_STATUS_PROMPT = [
   "## Goal Status",
-  "Keep this task's Goal Status current with `set_goal_status`: a short Markdown summary such as **Done:** … **Now:** … **Next:** … **Waiting on:** …. Each call replaces the previous one; update it at each milestone and once before your final handoff.",
+  "When the `set_goal_status` tool is available, keep this task's Goal Status current with it: a short Markdown summary such as **Done:** … **Now:** … **Next:** … **Waiting on:** …. Each call replaces the previous one; update it at each milestone and once before your final handoff.",
   ""
 ];
 
