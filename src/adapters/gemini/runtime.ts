@@ -20,6 +20,12 @@ import { createGeminiActivity } from "./activity.js";
 
 const runtimeName = "Antigravity CLI";
 const INIT_TIMEOUT_MS = 60_000;
+/**
+ * agy holds its final result until its async subagents (invoke_subagent) and
+ * background commands report back, so this deadline only stops an agy that
+ * lingers with nothing left to do. Process inspection cannot replace it: agy's
+ * stdio MCP servers stay open as children and always look busy.
+ */
 export const AFTER_RESULT_EXIT_MS = 15_000;
 const conversationId = z.uuid();
 const eventHeader = z.looseObject({ event: z.string() });

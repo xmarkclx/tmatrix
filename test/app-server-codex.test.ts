@@ -654,6 +654,7 @@ describe("AppServerCodex", () => {
       ephemeral: false,
       config: {
         model_reasoning_effort: "medium",
+        features: { multi_agent: true },
         sandbox_workspace_write: { network_access: true }
       }
     });

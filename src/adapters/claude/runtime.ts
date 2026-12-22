@@ -42,6 +42,14 @@ const resultSchema = z.object({
   }).optional()
 });
 type ClaudeResult = z.infer<typeof resultSchema>;
+/**
+ * Claude Code reports each background task it starts and finishes. Background
+ * subagents run inside the Claude Code process, so process inspection cannot see them.
+ */
+const taskStartedSchema = z.object({
+  task_id: z.string(), task_type: z.string().optional(), is_backgrounded: z.boolean().optional()
+});
+const taskFinishedSchema = z.object({ task_id: z.string() });
 type TurnOptions = NonNullable<Parameters<ThreadLike["runStreamed"]>[1]>;
 type TurnUsage = Extract<WorkerThreadEvent, { type: "turn.completed" }>["usage"];
 /** The last reply of a finished process, with usage summed across all of its replies. */
@@ -171,6 +179,8 @@ export function createClaudeRuntime(context: AdapterContext, executable: string,
       /** True between a reply and the next sign of a new turn (init, assistant or tool result). */
       let replied = false;
       let reaper: { cancel(): void } | undefined;
+      /** Background subagents that started and have not reported finishing. */
+      const subagents = new Set<string>();
       const usage = { input_tokens: 0, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0 };
       try {
         ensureOpen(turn.signal);
@@ -180,7 +190,15 @@ export function createClaudeRuntime(context: AdapterContext, executable: string,
           const event = decode(line);
           if (!event) continue;
 
-          if (event.type === "system" && event.subtype === "init") {
+          if (event.type === "system" && event.subtype === "task_started") {
+            const task = taskStartedSchema.safeParse(event);
+            if (task.success && task.data.is_backgrounded === true && task.data.task_type?.endsWith("_agent")) {
+              subagents.add(task.data.task_id);
+            }
+          } else if (event.type === "system" && event.subtype === "task_notification") {
+            const task = taskFinishedSchema.safeParse(event);
+            if (task.success) subagents.delete(task.data.task_id);
+          } else if (event.type === "system" && event.subtype === "init") {
             const init = initSchema.safeParse(event);
             if (!init.success || init.data.session_id !== sessionId) {
               throw turnFailure("Claude Code connected to an unexpected conversation");
@@ -219,9 +237,10 @@ export function createClaudeRuntime(context: AdapterContext, executable: string,
             // already received, it is never treated as idle.
             reaper ??= watchBackground({
               intervalMs: afterReplyCheckMs,
-              state: async () => !replied || pid === undefined ? "unknown" : backgroundState(pid),
+              state: async () => !replied || pid === undefined ? "unknown"
+                : subagents.size > 0 ? "working" : backgroundState(pid),
               onWaiting: () => context.logger.warn({ event: "claude.waiting_on_background" },
-                "Claude Code replied and is waiting for its background processes to finish"),
+                "Claude Code replied and is waiting for its background processes or subagents to finish"),
               onIdle: (reason) => {
                 reaped = true;
                 context.logger.warn({ event: "claude.stopped_after_result", reason },
