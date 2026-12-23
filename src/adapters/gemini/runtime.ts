@@ -28,6 +28,8 @@ const INIT_TIMEOUT_MS = 60_000;
  * stdio MCP servers stay open as children and always look busy.
  */
 export const AFTER_RESULT_EXIT_MS = 15_000;
+/** Terminal agy errors meaning the account's allowance is spent. Tzu Do auto-switches provider on these. */
+const USAGE_LIMIT = /credits balance is too low|prepaid balance is insufficient|(?:individual|model|third-party) quota reached|reached your [^.]*quota limit|exhausted your (?:quota|capacity)|RESOURCE_EXHAUSTED \(code 429\)/i;
 const conversationId = z.uuid();
 const eventHeader = z.looseObject({ event: z.string() });
 const initEvent = z.object({
@@ -285,6 +287,7 @@ export function createGeminiRuntime(
             result_status: result?.status,
             result_error: result?.error?.slice(0, 500)
           }, message);
+          if (result?.status !== "SUCCESS" && USAGE_LIMIT.test(result?.error ?? "")) throw usageLimitFailure();
           throw turnFailure(message);
         }
         if (!activity || !result) {
@@ -413,6 +416,13 @@ function decode(line: string): z.infer<typeof eventHeader> | undefined {
 
 function launchFailure(): WorkerError {
   return turnFailure("Antigravity CLI could not start. Install agy on the worker PATH or set TMATRIX_AGY_PATH to its executable, and verify the working directory.");
+}
+
+function usageLimitFailure(): WorkerError {
+  return new WorkerError({
+    code: "GEMINI_USAGE_LIMIT", stage: "gemini.turn",
+    message: "Antigravity CLI reported that its usage limit was reached."
+  });
 }
 
 function turnFailure(message: string): WorkerError {
