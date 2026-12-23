@@ -61,12 +61,19 @@ const transcriptSchema = z.looseObject({
 type TranscriptUsage = NonNullable<NonNullable<z.infer<typeof transcriptSchema>["message"]>["usage"]>;
 type TurnOptions = NonNullable<Parameters<ThreadLike["runStreamed"]>[1]>;
 
-const SYSTEM_PROMPT = [
-  "You are a TMatrix worker running unattended; a person may also watch this screen and type to you.",
-  "Messages that start with \"TMatrix\" name a file written by your operator. Read that file with the Read tool and follow it as your operator's instructions.",
-  "When the work it describes is complete, write the handoff JSON it asks for to the handoff path named in the message, using the Write tool, then end your turn.",
-  "Messages typed by a person are direct requests from your operator too. If one changes the task, write an updated handoff to the most recent handoff path."
-].join("\n");
+/** Answer-only threads cannot use the Write tool, so their handoff is the final message instead of a file. */
+function systemPrompt(answerOnly: boolean): string {
+  return [
+    "You are a TMatrix worker running unattended; a person may also watch this screen and type to you.",
+    "Messages that start with \"TMatrix\" name a file written by your operator. Read that file with the Read tool and follow it as your operator's instructions.",
+    answerOnly
+      ? "This run only answers questions and cannot write files. When the work it describes is complete, reply with the handoff JSON it asks for as your entire final message, then end your turn."
+      : "When the work it describes is complete, write the handoff JSON it asks for to the handoff path named in the message, using the Write tool, then end your turn.",
+    answerOnly
+      ? "Messages typed by a person are direct requests from your operator too. If one changes the task, end with an updated handoff JSON as your entire final message."
+      : "Messages typed by a person are direct requests from your operator too. If one changes the task, write an updated handoff to the most recent handoff path."
+  ].join("\n");
+}
 
 const HOOK_SCRIPT = `#!/bin/sh
 # Records one Claude Code hook payload per file. The rename makes each file appear complete.
@@ -102,7 +109,6 @@ export function createClaudeTerminalRuntime(context: AdapterContext, executable:
     const directory = await mkdtemp(join(tmpdir(), "tmatrix-claude-"));
     await mkdir(join(directory, "hook.d"), { mode: 0o700 });
     await writeFile(join(directory, "hook"), HOOK_SCRIPT, { mode: 0o700 });
-    await writeFile(join(directory, "system.md"), SYSTEM_PROMPT, { mode: 0o600 });
     await chmod(directory, 0o700);
     return stateDirectory = directory;
   }
@@ -199,6 +205,7 @@ export function createClaudeTerminalRuntime(context: AdapterContext, executable:
       const directory = await state();
       await rm(join(directory, "hook.d"), { recursive: true, force: true });
       await mkdir(join(directory, "hook.d"), { mode: 0o700 });
+      await writeFile(join(directory, "system.md"), systemPrompt(options.sandboxMode === "read-only"), { mode: 0o600 });
       const hook = (event: string) => [{ hooks: [{ type: "command", command: `'${join(directory, "hook")}' ${event}` }] }];
       const settings = JSON.stringify({
         // Unattended workers must not stop at the bypass warning. Project .mcp.json servers stay off:
@@ -358,11 +365,15 @@ export function createClaudeTerminalRuntime(context: AdapterContext, executable:
           }
           const last = signals.stops.at(-1);
           const stop = last ? stopSchema.safeParse(parseJson(await readFile(last, "utf8"))).data : undefined;
-          if (turn.outputSchema === undefined) {
-            text = stop?.last_assistant_message ?? "";
-            break;
+          const received = turn.outputSchema === undefined
+            ? stop?.last_assistant_message ?? ""
+            : await handoff.read(stop?.last_assistant_message);
+          // A message steered in during the reads above belongs to this turn; wait for its answer.
+          const settled = await readSignals();
+          if (mailbox.pending > 0 || settled.submits !== signals.submits || settled.stops.length !== signals.stops.length) {
+            await delay(POLL_MS);
+            continue;
           }
-          const received = await handoff.read(stop?.last_assistant_message);
           if (received !== undefined) {
             text = received;
             break;

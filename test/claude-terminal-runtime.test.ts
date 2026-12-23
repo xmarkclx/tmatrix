@@ -37,6 +37,7 @@ async function callTool(server, name, args) {
   });
   return { type: server.type, url: server.url, response: await response.json() };
 }
+appendFileSync("system-prompt", JSON.stringify(flag("--append-system-prompt-file")) + "\n");
 appendFileSync("calls", JSON.stringify({ session, resume, model: flag("--model"), mode: flag("--permission-mode"),
   settingSources: args.find(arg => arg.startsWith("--setting-sources")) ?? null,
   nested: process.env.CLAUDECODE ?? null, queueKey: process.env.API_KEY ?? null,
@@ -289,6 +290,10 @@ describe.skipIf(process.platform === "win32" || !hasTmux())("Claude Code termina
       const [prompt] = z.array(z.string()).parse(await lines("prompts"));
       expect(prompt).toContain("reply with the handoff as one JSON object and nothing else as your final message");
       expect(prompt).not.toMatch(/handoff-\d+\.json/);
+      const [systemPath] = z.array(z.string()).parse(await lines("system-prompt"));
+      const system = await readFile(systemPath!, "utf8");
+      expect(system).toContain("cannot write files");
+      expect(system).not.toContain("Write tool");
       expect(await lines("calls")).toMatchObject([{ mode: "dontAsk", settingSources: "--setting-sources=" }]);
     } finally {
       await runtime.close();
