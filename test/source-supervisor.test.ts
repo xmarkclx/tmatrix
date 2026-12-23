@@ -204,6 +204,27 @@ describe("named sources", () => {
     } finally { await h.close(); }
   });
 
+  it("replays a lost XO claim after pause, when no regular slot was reserved", async () => {
+    const officer = makeTicket({ ticket_id: "xo-1", worker_id: "w-xo-1", subject_kind: "officer" });
+    const busy = makeTicket();
+    const h = harness(1, async (source, request, calls) => {
+      if (source === 0) return calls === 1 ? response() : calls === 2
+        ? response({ new_tickets: [busy] }) : response({ owned_in_progress: [busy] });
+      if (calls === 1) return response();
+      if (calls === 2) throw new Error("Response lost after commit");
+      return response({ new_tickets: [officer] });
+    });
+    try {
+      await h.supervisor.runOnce();
+      h.supervisor.updateLocalSettings({ intake_paused: true });
+      h.runs[0]?.pending.resolve({ status: "completed" });
+      await vi.waitFor(() => expect(h.supervisor.runningCount).toBe(0));
+      await h.supervisor.runOnce();
+      expect(h.requests[1]?.[2]).toEqual(h.requests[1]?.[1]);
+      expect(h.runs.map(run => run.source)).toEqual([0, 1]);
+    } finally { await h.close(); }
+  });
+
   it("global recovery and new intake share capacity", async () => {
     const h = harness(1, async (source, _request, calls) => {
       if (source === 1) return response({ owned_in_progress: [makeTicket()] });
