@@ -33,6 +33,13 @@ if (scenario === "auth" || scenario === "invalid-model") {
     conversation_id: "", status: "ERROR", response: "", error: reason + ": synthetic private diagnostic"
   } });
   process.exitCode = 1;
+} else if (scenario === "error-text") {
+  emit({ event: "init", conversation_id: id, init: { model: flag("--model") } });
+  for await (const line of createInterface({ input: process.stdin })) {
+    record({ input: JSON.parse(line) });
+    emit({ event: "result", result: { conversation_id: id, status: "ERROR", response: "", error: process.env.FIXTURE_ERROR } });
+    process.exitCode = 1;
+  }
 } else if (scenario === "unusable-executable" || scenario === "missing-wrapped-executable") {
   process.exitCode = scenario === "unusable-executable" ? 126 : 127;
 } else if (scenario === "stalled-startup") {
@@ -271,7 +278,7 @@ describe.skipIf(process.platform === "win32")("Gemini Antigravity runtime", () =
     for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
   });
 
-  async function fixture(scenario = "normal", userInstall = false, afterResultExitMs?: number) {
+  async function fixture(scenario = "normal", userInstall = false, afterResultExitMs?: number, fixtureError = "") {
     const dir = await mkdtemp(join(tmpdir(), "tmatrix-gemini-test-"));
     cleanups.push(() => rm(dir, { recursive: true, force: true }));
     const executable = join(dir, "fake-agy.mjs");
@@ -293,6 +300,7 @@ describe.skipIf(process.platform === "win32")("Gemini Antigravity runtime", () =
         ...(userInstall ? {} : { TMATRIX_AGY_PATH: executable }),
         API_KEY: "synthetic queue credential",
         FIXTURE_SCENARIO: scenario,
+        FIXTURE_ERROR: fixtureError,
         ORIGINAL_ID: scenario === "lost" ? newId : originalId,
         NEW_ID: newId,
         HANDOFF: JSON.stringify(handoff)
@@ -364,6 +372,37 @@ describe.skipIf(process.platform === "win32")("Gemini Antigravity runtime", () =
     const { runtime, options, warn } = await fixture(`${scenario}:linger`, false, 30);
     await expect(collect(runtime.startThread(options))).rejects.toHaveProperty("message", message);
     expect(warn).toHaveBeenCalledWith({ event: "gemini.stopped_after_result" }, expect.any(String));
+  });
+
+  async function failWith(error: string) {
+    const { runtime, options } = await fixture("error-text", false, undefined, error);
+    return collect(runtime.startThread(options));
+  }
+
+  it.each([
+    "Your AI credits balance is too low to continue.",
+    "You've reached your weekly quota limit. Resets in 3h12m.",
+    "You have exhausted your quota on this model.",
+    "Individual quota reached",
+    "third-party quota reached",
+    "Your organization's prepaid balance is insufficient. Contact your administrator to add funds.",
+    "RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota)."
+  ])("reports %s as a Gemini usage limit", async error => {
+    await expect(failWith(error)).rejects.toMatchObject({
+      code: "GEMINI_USAGE_LIMIT", stage: "gemini.turn",
+      message: "Antigravity CLI reported that its usage limit was reached."
+    });
+  });
+
+  it.each([
+    "There was a network issue connecting to the server.",
+    "NOT_FOUND (code 404): Requested entity was not found.",
+    "UNAVAILABLE (code 503): No capacity available for model.",
+    "write failed: Disk quota exceeded"
+  ])("keeps %s a generic turn failure", async error => {
+    await expect(failWith(error)).rejects.toMatchObject({
+      code: "GEMINI_TURN_FAILED", message: "Antigravity CLI ended the turn with an error"
+    });
   });
 
   it("logs a clipped diagnostic for a failed turn without changing its error message", async () => {
