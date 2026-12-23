@@ -61,6 +61,8 @@ export interface PollCycleResult {
 const MAX_CANCELLATION_TOMBSTONES = 10_000;
 // Tzu Do caps each poll at 32 new claims, independently of worker capacity.
 const MAX_POLL_SLOTS = 32;
+/** Upper bound the poll API accepts. Extra IDs only cost an unused prompt. */
+const MAX_KNOWN_WORKER_IDS = 1_000;
 
 export interface SharedCapacity {
   freeSlots(): number;
@@ -70,7 +72,10 @@ export interface SharedCapacity {
 
 export class Supervisor {
   private readonly sharedCapacity: SharedCapacity | undefined;
-  private advertisedSlots = 0;
+  /** Slots set aside for the current poll, shared by waiting recoveries and new claims. */
+  private grantedSlots = 0;
+  /** Owned task claims from the last response that still wait for a free slot. */
+  private waitingRecoveries = 0;
   private readonly config: WorkerConfig;
   private readonly poller: Poller;
   private readonly runner: Pick<TicketRunner, "run">;
@@ -145,9 +150,9 @@ export class Supervisor {
 
   get hasPendingPoll(): boolean { return this.pendingPoll !== undefined; }
 
-  get pendingClaimSlots(): number { return this.pendingPoll?.available_slots ?? 0; }
+  get pendingClaimSlots(): number { return this.pendingPoll ? this.grantedSlots : 0; }
 
-  get lastPollSlots(): number { return this.advertisedSlots; }
+  get lastPollSlots(): number { return this.grantedSlots; }
 
   async reconcileOnce(): Promise<PollCycleResult> {
     try { return await this.pollOnce(0, true); } finally { this.startupReconciled = true; }
@@ -283,15 +288,18 @@ export class Supervisor {
     startupReconciliation: boolean
   ): Promise<PollCycleResult> {
     if (!this.pendingPoll) this.reportedDuringPoll.clear();
-    const request = this.pendingPoll ?? {
+    if (!this.pendingPoll) this.grantedSlots = availableSlots;
+    const request: PollRequest = this.pendingPoll ?? {
       poll_id: randomUUID(),
       instance_id: this.config.instance_id,
       ...(this.config.swarm_id ? { swarm_id: this.config.swarm_id } : {}),
-      available_slots: availableSlots,
-      officer_slots: startupReconciliation ? 0 : this.officerSlots()
+      // Claims already waiting here take free slots first; claiming more would only grow the backlog.
+      available_slots: Math.max(0, availableSlots - this.waitingRecoveries),
+      officer_slots: startupReconciliation ? 0 : this.officerSlots(),
+      known_worker_ids: this.knownWorkerIds(),
+      recovery_slots: this.recoverySlots()
     };
     this.pendingPoll = request;
-    this.advertisedSlots = request.available_slots;
     const pollId = request.poll_id;
     availableSlots = request.available_slots;
     const startedAt = Date.now();
@@ -395,6 +403,9 @@ export class Supervisor {
         continue;
       }
 
+      // Still ours, but waiting for a slot: a later poll with room returns its prompt.
+      if (owned.payload_omitted) continue;
+
       if (!isRecoverableOwnedTicket(owned)) {
         const key = `${owned.ticket_id}:${owned.worker_id}`;
         const firstObservation = !this.missingRecoveryPayloads.has(key);
@@ -440,6 +451,14 @@ export class Supervisor {
       if (this.start(owned, true, pollId)) recoveredWorkers += 1;
     }
 
+    this.waitingRecoveries = response.owned_in_progress.filter((owned) =>
+      owned.subject_kind !== "officer" &&
+      !this.running.has(owned.worker_id) &&
+      !this.reportedDuringPoll.has(owned.worker_id) &&
+      !this.cancelledWorkers.has(owned.worker_id) &&
+      !this.localStops.has(`${owned.ticket_id}:${owned.worker_id}`) &&
+      !this.missingRecoveryPayloads.has(`${owned.ticket_id}:${owned.worker_id}`)).length;
+
     let remainingNewTicketBudget = availableSlots;
     for (const ticket of response.new_tickets) {
       const officer = isOfficerTicket(ticket);
@@ -483,6 +502,7 @@ export class Supervisor {
       owned_in_progress: response.owned_in_progress.length,
       new_workers_started: newWorkers,
       recovered_workers_started: recoveredWorkers,
+      waiting_recoveries: this.waitingRecoveries,
       steering_events_routed: steeringEvents,
       cancellation_requests_routed: cancellationRequests,
       running_workers: this.running.size
@@ -512,6 +532,20 @@ export class Supervisor {
 
   private officerSlots(): number {
     return this.intakePaused || this.pollAuthorizationRevoked ? 0 : MAX_POLL_SLOTS;
+  }
+
+  /** Owned task claims this poll could start right now. */
+  private recoverySlots(): number {
+    if (this.intakePaused || this.stopped) return 0;
+    return Math.min(
+      Math.max(0, this.maxWorkers - this.regularCount),
+      this.sharedCapacity?.freeSlots() ?? this.maxWorkers
+    );
+  }
+
+  private knownWorkerIds(): string[] {
+    const stopped = [...this.localStops].map((key) => key.slice(key.indexOf(":") + 1));
+    return [...new Set([...this.running.keys(), ...this.cancelledWorkers.keys(), ...stopped])].slice(0, MAX_KNOWN_WORKER_IDS);
   }
 
   async drain(): Promise<void> {

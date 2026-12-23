@@ -113,6 +113,8 @@ export const ownedTicketSchema = z.object({
   worker_id: z.string().min(1),
   instructions: z.string().min(1).optional(),
   endpoints: ticketEndpointsSchema.optional(),
+  /** The server left out the prompt because this poll could not start the ticket. */
+  payload_omitted: z.boolean().optional(),
   mcp_servers: mcpServersSchema,
   ...optionalExecutionProfileShape,
   ...ticketContextShape
@@ -178,6 +180,10 @@ export interface PollRequest {
   available_slots: number;
   /** New Executive Officer turns this poll accepts, separate from available_slots. */
   officer_slots?: number;
+  /** Owned claims this daemon already runs or has stopped. Their prompts are not needed. */
+  known_worker_ids?: string[];
+  /** Other owned claims this poll can start. The server may omit prompts beyond this. */
+  recovery_slots?: number;
 }
 
 export interface ProgressEvent {

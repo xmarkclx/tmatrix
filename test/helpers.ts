@@ -13,6 +13,7 @@ export function makeConfig(overrides: Partial<WorkerConfig> = {}): WorkerConfig 
     poll_interval_ms: 5_000,
     idle_backoff_max_ms: 60_000,
     request_timeout_ms: 5_000,
+    poll_timeout_ms: 5_000,
     max_request_attempts: 3,
     control_ping_interval_ms: 25_000,
     control_reconnect_max_ms: 30_000,
