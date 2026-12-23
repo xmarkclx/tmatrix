@@ -709,6 +709,23 @@ describe("AppServerCodex", () => {
     ]);
   });
 
+  it("starts answer-only threads read-only and restates the read-only policy, without network, on every turn", async () => {
+    const server = standardServer();
+    const codex = new AppServerCodex({ environment: {}, spawnProcess: () => server.asProcess(), closeTimeoutMs: 20 });
+    const thread = codex.startThread({ ...threadOptions, sandboxMode: "read-only" });
+    await collect((await thread.runStreamed("What does this module do?")).events);
+    await collect((await thread.runStreamed("And the tests?")).events);
+    await codex.close();
+
+    expect(server.requests.find(entry => entry.method === "thread/start")?.params).toMatchObject({
+      approvalPolicy: "never", sandbox: "read-only"
+    });
+    expect(server.requests.filter(entry => entry.method === "turn/start").map(entry => entry.params.sandboxPolicy)).toEqual([
+      { type: "readOnly", networkAccess: false },
+      { type: "readOnly", networkAccess: false }
+    ]);
+  });
+
   it("keeps follow-up turns on the same named thread", async () => {
     const server = standardServer();
     const codex = new AppServerCodex({

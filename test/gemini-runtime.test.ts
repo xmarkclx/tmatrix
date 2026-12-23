@@ -402,6 +402,19 @@ describe.skipIf(process.platform === "win32")("Gemini Antigravity runtime", () =
     expect((await calls())[2].args).toContain(originalId);
   });
 
+  it("denies agy file writes and mutating commands only in answer-only runs", async () => {
+    const { runtime, options, calls } = await fixture();
+    await collect(runtime.startThread({ ...options, sandboxMode: "read-only" }));
+    const [launch] = await calls();
+    const args: string[] = launch.args;
+    expect(args).toContain("--dangerously-skip-permissions");
+    const settings = JSON.parse(args[args.indexOf("--settings") + 1]!);
+    expect(settings.permissions.deny).toEqual(expect.arrayContaining([
+      "write_file(*)", "command(git commit)", "command(git push)", "command(gh pr create)", "command(gh pr merge)", "command(rm)"
+    ]));
+    expect(settings.permissions.deny).not.toContain("command(git log)");
+  });
+
   it("lets agy select the configured orchestrator model without overriding its effort", async () => {
     const { runtime, options, calls } = await fixture();
     const orchestrator = "gemini-pro-orchestrator-neon";

@@ -37,7 +37,9 @@ async function callTool(server, name, args) {
   });
   return { type: server.type, url: server.url, response: await response.json() };
 }
+appendFileSync("system-prompt", JSON.stringify(flag("--append-system-prompt-file")) + "\n");
 appendFileSync("calls", JSON.stringify({ session, resume, model: flag("--model"), mode: flag("--permission-mode"),
+  settingSources: args.find(arg => arg.startsWith("--setting-sources")) ?? null,
   nested: process.env.CLAUDECODE ?? null, queueKey: process.env.API_KEY ?? null,
   strictMcp: args.includes("--strict-mcp-config"), projectMcp: settings.enableAllProjectMcpServers }) + "\n");
 const hook = (event, payload) => {
@@ -60,8 +62,11 @@ hook("SessionStart", {});
 const reply = (id, text) => appendFileSync(transcript, JSON.stringify({ type: "assistant", message: { id,
   content: [{ type: "text", text }, { type: "tool_use", name: "Write", input: { file_path: "notes.txt", content: "ALPHA" } }],
   usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 20, cache_creation_input_tokens: 30 } } }) + "\n");
+// Answer-only prompts name no handoff file; the handoff is then the final message.
 const finish = (handoff, message) => {
-  writeFileSync(handoff, JSON.stringify({ outcome: "AI_DONE", context_summary: "durable state", user_message: message }));
+  const value = JSON.stringify({ outcome: "AI_DONE", context_summary: "durable state", user_message: message });
+  if (!handoff) return hook("Stop", { last_assistant_message: "\u0060\u0060\u0060json\n" + value + "\n\u0060\u0060\u0060" });
+  writeFileSync(handoff, value);
   hook("Stop", { last_assistant_message: message });
 };
 let waiting;
@@ -189,7 +194,7 @@ describe.skipIf(process.platform === "win32" || !hasTmux())("Claude Code termina
         text: '{"outcome":"AI_DONE","context_summary":"durable state","user_message":"Done: Also the header."}' } });
       // Follow-up turns reuse the running terminal instead of relaunching Claude.
       expect(await lines("calls")).toEqual([{ session: (started as { thread_id: string }).thread_id, resume: false,
-        model: "sonnet", mode: "bypassPermissions", nested: null, queueKey: null,
+        model: "sonnet", mode: "bypassPermissions", settingSources: null, nested: null, queueKey: null,
         // No ~/.claude.json or repository .mcp.json servers start with the worker.
         strictMcp: true, projectMcp: false }]);
     } finally {
@@ -273,6 +278,26 @@ describe.skipIf(process.platform === "win32" || !hasTmux())("Claude Code termina
     }
     await expect(fetch(urls.statusMcp.url)).rejects.toThrow();
     await expect(fetch(urls.uploadMcp.url)).rejects.toThrow();
+  });
+
+  it("takes an answer-only turn's handoff from its final message, without settings files", { timeout: 30_000 }, async () => {
+    const { runtime, options, lines } = await fixture();
+    try {
+      const thread = runtime.startThread({ ...options, sandboxMode: "read-only" });
+      const events = await collect((await thread.runStreamed("What blocks the footer?", { outputSchema })).events);
+      expect(events.find(event => event.type === "item.completed")).toMatchObject({ item: {
+        text: JSON.stringify({ outcome: "AI_DONE", context_summary: "durable state", user_message: "Done: What blocks the footer?" }) } });
+      const [prompt] = z.array(z.string()).parse(await lines("prompts"));
+      expect(prompt).toContain("reply with the handoff as one JSON object and nothing else as your final message");
+      expect(prompt).not.toMatch(/handoff-\d+\.json/);
+      const [systemPath] = z.array(z.string()).parse(await lines("system-prompt"));
+      const system = await readFile(systemPath!, "utf8");
+      expect(system).toContain("cannot write files");
+      expect(system).not.toContain("Write tool");
+      expect(await lines("calls")).toMatchObject([{ mode: "dontAsk", settingSources: "--setting-sources=" }]);
+    } finally {
+      await runtime.close();
+    }
   });
 
   it("reminds Claude once when a turn ends without the handoff file", { timeout: 30_000 }, async () => {

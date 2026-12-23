@@ -313,6 +313,27 @@ export function createGeminiRuntime(
   };
 }
 
+/**
+ * Deny rules for answer-only runs. agy honors deny rules even with --dangerously-skip-permissions,
+ * including inside compound commands. `write_file(*)` blocks its file write and edit tools.
+ * agy has no read-only shell mode and no file search tool without the shell, so commands are
+ * denied by prefix: a shell redirect (`echo x > file`) or an unlisted program can still write.
+ */
+const ANSWER_ONLY_DENY = [
+  "write_file(*)",
+  ...["rm", "rmdir", "mv", "cp", "touch", "mkdir", "ln", "chmod", "chown", "truncate", "tee", "dd", "install", "sed -i",
+    "bash", "sh", "zsh", "env", "xargs", "python", "python3", "node", "npx", "npm", "pnpm", "yarn", "tsx", "perl", "ruby", "make",
+    "curl", "wget", "ssh", "scp", "rsync", "docker", "systemctl", "wrangler",
+    "git -C", "git -c", "git --git-dir", "git --work-tree",
+    "git add", "git am", "git apply", "git branch -d", "git branch -D", "git checkout", "git cherry-pick", "git clean", "git commit",
+    "git config", "git fetch", "git gc", "git merge", "git mv", "git pull", "git push", "git rebase", "git reset", "git restore",
+    "git revert", "git rm", "git stash", "git switch", "git tag", "git update-ref", "git worktree",
+    "gh api", "gh pr create", "gh pr merge", "gh pr close", "gh pr comment", "gh pr edit", "gh pr review", "gh pr ready",
+    "gh issue create", "gh issue close", "gh issue comment", "gh issue edit", "gh release", "gh repo create", "gh repo delete",
+    "gh repo edit", "gh workflow run", "gh run rerun", "gh run cancel", "gh secret", "gh variable", "gh label"
+  ].map(command => `command(${command})`)
+];
+
 function argumentsFor(
   options: RuntimeThreadOptions, id: string | undefined, turn: TurnOptions, directory?: string
 ): string[] {
@@ -321,6 +342,7 @@ function argumentsFor(
     "--disable-slash-commands",
     // Unattended turns cannot answer approval prompts; agy would deny the tool and cancel the turn.
     "--dangerously-skip-permissions",
+    ...(options.sandboxMode === "read-only" ? ["--settings", JSON.stringify({ permissions: { deny: ANSWER_ONLY_DENY } })] : []),
     "--model", options.model,
     ...(id ? ["--conversation", id] : []),
     ...(directory ? ["--add-dir", directory] : []),

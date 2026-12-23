@@ -72,6 +72,14 @@ describe("ticket execution profile", () => {
     expect(isRecoverableOwnedTicket(completeOwned)).toBe(true);
   });
 
+  it("parses answer_only on new and recovered tickets and leaves it unset on normal ones", () => {
+    expect(ticketSchema.parse(makeTicket({ answer_only: true })).answer_only).toBe(true);
+    expect(ownedTicketSchema.parse(makeTicket({ answer_only: true })).answer_only).toBe(true);
+    expect(ticketSchema.parse(makeTicket({ answer_only: false })).answer_only).toBe(false);
+    expect(ticketSchema.parse(makeTicket()).answer_only).toBeUndefined();
+    expect(ticketSchema.safeParse({ ...makeTicket(), answer_only: "yes" }).success).toBe(false);
+  });
+
   it("parses the exact AI comment anchor for new and recovered tickets", () => {
     const newTicket = ticketSchema.parse(makeTicket({
       trigger_comment_id: 413,

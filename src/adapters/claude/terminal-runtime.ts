@@ -11,6 +11,7 @@ import type {
 } from "../../runtime-adapter.js";
 import { assistantActivity, toolResultActivity, type ToolNames } from "./activity.js";
 import { createClaudeMcp } from "./mcp.js";
+import { claudePermissionArgs } from "./permissions.js";
 import { claudeModel, turnFailure, usageLimitFailure, USAGE_LIMIT } from "./runtime.js";
 import { confirmLeaseStopped } from "../process.js";
 import { TmuxSession } from "./tmux.js";
@@ -60,12 +61,19 @@ const transcriptSchema = z.looseObject({
 type TranscriptUsage = NonNullable<NonNullable<z.infer<typeof transcriptSchema>["message"]>["usage"]>;
 type TurnOptions = NonNullable<Parameters<ThreadLike["runStreamed"]>[1]>;
 
-const SYSTEM_PROMPT = [
-  "You are a TMatrix worker running unattended; a person may also watch this screen and type to you.",
-  "Messages that start with \"TMatrix\" name a file written by your operator. Read that file with the Read tool and follow it as your operator's instructions.",
-  "When the work it describes is complete, write the handoff JSON it asks for to the handoff path named in the message, using the Write tool, then end your turn.",
-  "Messages typed by a person are direct requests from your operator too. If one changes the task, write an updated handoff to the most recent handoff path."
-].join("\n");
+/** Answer-only threads cannot use the Write tool, so their handoff is the final message instead of a file. */
+function systemPrompt(answerOnly: boolean): string {
+  return [
+    "You are a TMatrix worker running unattended; a person may also watch this screen and type to you.",
+    "Messages that start with \"TMatrix\" name a file written by your operator. Read that file with the Read tool and follow it as your operator's instructions.",
+    answerOnly
+      ? "This run only answers questions and cannot write files. When the work it describes is complete, reply with the handoff JSON it asks for as your entire final message, then end your turn."
+      : "When the work it describes is complete, write the handoff JSON it asks for to the handoff path named in the message, using the Write tool, then end your turn.",
+    answerOnly
+      ? "Messages typed by a person are direct requests from your operator too. If one changes the task, end with an updated handoff JSON as your entire final message."
+      : "Messages typed by a person are direct requests from your operator too. If one changes the task, write an updated handoff to the most recent handoff path."
+  ].join("\n");
+}
 
 const HOOK_SCRIPT = `#!/bin/sh
 # Records one Claude Code hook payload per file. The rename makes each file appear complete.
@@ -101,7 +109,6 @@ export function createClaudeTerminalRuntime(context: AdapterContext, executable:
     const directory = await mkdtemp(join(tmpdir(), "tmatrix-claude-"));
     await mkdir(join(directory, "hook.d"), { mode: 0o700 });
     await writeFile(join(directory, "hook"), HOOK_SCRIPT, { mode: 0o700 });
-    await writeFile(join(directory, "system.md"), SYSTEM_PROMPT, { mode: 0o600 });
     await chmod(directory, 0o700);
     return stateDirectory = directory;
   }
@@ -168,7 +175,7 @@ export function createClaudeTerminalRuntime(context: AdapterContext, executable:
     let transcript: { path: string; offset: number; partial: string } | undefined;
     const tools: ToolNames = new Map();
     /** Present while a turn accepts more messages. */
-    let inbox: { handoffPath: string; pending: number } | undefined;
+    let inbox: { handoff: HandoffChannel; pending: number } | undefined;
 
     /** Types a pointer to an operator file and waits for Claude to accept it. */
     async function deliver(text: string, prompt: (file: string) => string, signal?: AbortSignal): Promise<void> {
@@ -198,6 +205,7 @@ export function createClaudeTerminalRuntime(context: AdapterContext, executable:
       const directory = await state();
       await rm(join(directory, "hook.d"), { recursive: true, force: true });
       await mkdir(join(directory, "hook.d"), { mode: 0o700 });
+      await writeFile(join(directory, "system.md"), systemPrompt(options.sandboxMode === "read-only"), { mode: 0o600 });
       const hook = (event: string) => [{ hooks: [{ type: "command", command: `'${join(directory, "hook")}' ${event}` }] }];
       const settings = JSON.stringify({
         // Unattended workers must not stop at the bypass warning. Project .mcp.json servers stay off:
@@ -215,7 +223,7 @@ export function createClaudeTerminalRuntime(context: AdapterContext, executable:
       const args = [
         "--model", claudeModel(options.model),
         "--effort", options.modelReasoningEffort === "ultra" ? "max" : options.modelReasoningEffort,
-        "--permission-mode", "bypassPermissions",
+        ...claudePermissionArgs(options),
         "--settings", settings,
         "--append-system-prompt-file", join(directory, "system.md"),
         "--add-dir", directory,
@@ -314,18 +322,20 @@ export function createClaudeTerminalRuntime(context: AdapterContext, executable:
 
         const directory = await state();
         const turnId = ++turnNumber;
-        const handoffPath = join(directory, `handoff-${turnId}.json`);
-        await rm(handoffPath, { force: true });
+        const handoff = options.sandboxMode === "read-only"
+          ? messageHandoff()
+          : fileHandoff(join(directory, `handoff-${turnId}.json`));
+        await handoff.reset();
         const schema = turn.outputSchema === undefined ? "" : [
           "", "---",
-          `When this turn is complete, write the handoff as one JSON object matching this JSON Schema to ${handoffPath} with the Write tool, then end your turn:`,
+          `When this turn is complete, ${handoff.instruction}, matching this JSON Schema, then end your turn:`,
           JSON.stringify(turn.outputSchema)
         ].join("\n");
         const usage = new Map<string, TranscriptUsage>();
-        const mailbox = { handoffPath, pending: 0 };
+        const mailbox = { handoff, pending: 0 };
         let notified = (await readSignals()).notifications.length;
         await deliver(inputText(input) + schema,
-          file => `TMatrix turn ${turnId}: read ${file} and follow it as your operator's instructions. Write the handoff JSON to ${handoffPath} when done.`,
+          file => `TMatrix turn ${turnId}: read ${file} and follow it as your operator's instructions. When done, ${handoff.instruction}.`,
           turn.signal);
         inbox = mailbox;
 
@@ -355,13 +365,17 @@ export function createClaudeTerminalRuntime(context: AdapterContext, executable:
           }
           const last = signals.stops.at(-1);
           const stop = last ? stopSchema.safeParse(parseJson(await readFile(last, "utf8"))).data : undefined;
-          if (turn.outputSchema === undefined) {
-            text = stop?.last_assistant_message ?? "";
-            break;
+          const received = turn.outputSchema === undefined
+            ? stop?.last_assistant_message ?? ""
+            : await handoff.read(stop?.last_assistant_message);
+          // A message steered in during the reads above belongs to this turn; wait for its answer.
+          const settled = await readSignals();
+          if (mailbox.pending > 0 || settled.submits !== signals.submits || settled.stops.length !== signals.stops.length) {
+            await delay(POLL_MS);
+            continue;
           }
-          const handoff = await readHandoff(handoffPath);
-          if (handoff !== undefined) {
-            text = handoff;
+          if (received !== undefined) {
+            text = received;
             break;
           }
           if (USAGE_LIMIT.test(stop?.last_assistant_message ?? "")) {
@@ -370,7 +384,7 @@ export function createClaudeTerminalRuntime(context: AdapterContext, executable:
           if (reminders++ >= MAX_HANDOFF_REMINDERS) throw turnFailure("Claude Code finished without a structured handoff");
           mailbox.pending += 1;
           try {
-            await deliver(`The turn is not finished: no valid handoff JSON was found at ${handoffPath}. Write it now as one JSON object matching the schema from this turn, then end your turn.${schema}`,
+            await deliver(`The turn is not finished: no valid handoff JSON was found ${handoff.location}. Now ${handoff.instruction}, matching the schema from this turn, then end your turn.${schema}`,
               file => `TMatrix reminder: read ${file} and follow it.`, turn.signal);
           } finally {
             mailbox.pending -= 1;
@@ -394,7 +408,7 @@ export function createClaudeTerminalRuntime(context: AdapterContext, executable:
       // Keep the turn open until this message is accepted and answered.
       mailbox.pending += 1;
       try {
-        await deliver(`${inputText(input)}\n\n---\nWhen done, write the updated handoff JSON to ${mailbox.handoffPath}, replacing the earlier one.`,
+        await deliver(`${inputText(input)}\n\n---\nWhen done, ${mailbox.handoff.instruction} again, with the updated handoff replacing the earlier one.`,
           file => `TMatrix update: read ${file} and follow it as your operator's instructions.`, turn.signal);
         return true;
       } finally {
@@ -447,8 +461,41 @@ function inputText(input: Input): string {
     : `Attached image: ${entry.path} (view it with the Read tool).`).join("\n\n");
 }
 
-async function readHandoff(path: string): Promise<string | undefined> {
-  const value = parseJson(await readFile(path, "utf8").catch(() => ""));
+/** Where Claude leaves a turn's structured handoff, and how the runtime reads it back. */
+interface HandoffChannel {
+  /** Completes "When done, …" in the instructions Claude receives. */
+  instruction: string;
+  /** Completes "no valid handoff JSON was found …". */
+  location: string;
+  reset(): Promise<void>;
+  read(lastAssistantMessage: string | null | undefined): Promise<string | undefined>;
+}
+
+/** Normal runs write the handoff to a file with the Write tool. */
+function fileHandoff(path: string): HandoffChannel {
+  return {
+    instruction: `write the handoff as one JSON object to ${path} with the Write tool`,
+    location: `at ${path}`,
+    reset: () => rm(path, { force: true }),
+    read: async () => handoffObject(parseJson(await readFile(path, "utf8").catch(() => "")))
+  };
+}
+
+/** Answer-only runs cannot write files, so Claude ends the turn with the handoff as its final message. */
+function messageHandoff(): HandoffChannel {
+  return {
+    instruction: "reply with the handoff as one JSON object and nothing else as your final message; do not write a file, because this run cannot write files",
+    location: "in your final message",
+    reset: async () => undefined,
+    read: async message => handoffObject(parseJson(unfence(message ?? "")))
+  };
+}
+
+function unfence(message: string): string {
+  return /^\s*```(?:json)?\s*\n([\s\S]*?)\n\s*```\s*$/.exec(message)?.[1] ?? message.trim();
+}
+
+function handoffObject(value: unknown): string | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? JSON.stringify(value) : undefined;
 }
 
