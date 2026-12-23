@@ -54,7 +54,18 @@ When a ticket includes the optional `endpoints.goal_status` binding and the tick
 
 The tool accepts `markdown` of up to 1,000 characters; an empty string clears the Goal Status. Each call replaces the task's current Goal Status, and TMatrix sends calls in order so the latest one wins. Tzu Do coalesces rapid history entries, so TMatrix does not throttle the tool. The tool returns `saved` with `goal_status_at`, or `failed` with a message. A rate-limited request is not retried. An HTTP 409 closes the tool for the rest of the run, and later calls return `rejected` with reason `closed`. Tickets from older servers without the binding have no prompt section and no tool; if the tool is ever called without the binding, it returns `unavailable` with "Goal Status is not available on this Tzu Do server."
 
-## Asking permission
+## Answer-only runs
+
+When a ticket has `answer_only: true`, such as a question an Executive Officer asks a task's AI, TMatrix adds an "Answer-only run" section to the prompt and withholds `edit_task`, `set_goal_status`, and `request_permission`, even when the ticket carries their bindings. `post_status_update`, `upload_image`, and the ticket's MCP servers stay available. Steering messages do not change the mode.
+
+The runtime is also launched read-only (`sandboxMode: "read-only"`):
+
+| Runtime | Enforcement |
+| --- | --- |
+| Codex | `sandbox: "read-only"` on the thread and `sandboxPolicy: { type: "readOnly", networkAccess: false }` on every turn. The OS sandbox refuses all file writes; shell commands have no network, so `gh` and `git push` fail. |
+| Claude Code (headless and tmux) | `--permission-mode dontAsk`, `--disallowedTools "Edit Write NotebookEdit MultiEdit"`, and `--allowedTools` for WebFetch, WebSearch, read-only `gh` subcommands, and the configured MCP servers. Claude Code denies every other tool call that is not read-only, including Bash commands that write. |
+| Antigravity (`agy`) | `--settings` with `permissions.deny` for `write_file(*)` and a list of mutating command prefixes. agy has no read-only shell mode, so a shell redirect or an unlisted program can still write; the prompt covers those. |
+
 
 When a ticket includes both the `endpoints.permission_request` and `endpoints.permission_status` bindings and the ticket API supports them, TMatrix adds an "Asking permission" section to the prompt and exposes the local `request_permission` MCP tool (server `tmatrix-permission`) to the same runtimes. Both bindings must be credential-free HTTPS `POST` URLs on the poll origin.
 

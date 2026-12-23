@@ -360,6 +360,9 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
         statusMcp: z.object({ url: z.string() }) })).parse(await calls());
       configFile = call!.argv[call!.argv.indexOf("--mcp-config") + 1]!;
       expect(call!.argv).toContain("--strict-mcp-config");
+      expect(call!.argv.slice(call!.argv.indexOf("--permission-mode"), call!.argv.indexOf("--permission-mode") + 2))
+        .toEqual(["--permission-mode", "bypassPermissions"]);
+      expect(call!.argv).not.toContain("--allowedTools");
       expect(call!.argv.join(" ")).not.toContain("ticket-secret-token");
       expect(configFile.startsWith(process.env.TMATRIX_RUNTIME_SECRETS_DIR + "/claude-mcp-")).toBe(true);
       expect((await stat(configFile)).mode & 0o777).toBe(0o600);
@@ -370,6 +373,31 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
       await runtime.close();
     }
     await expect(stat(configFile)).rejects.toThrow();
+  });
+
+  it("launches answer-only threads in dontAsk mode with file writes denied and only MCP and read-only gh allowed", async () => {
+    const { runtime, options, calls } = await fixture();
+    const postStatusUpdate = vi.fn<NonNullable<RuntimeThreadOptions["postStatusUpdate"]>>().mockResolvedValue({ status: "posted" });
+    const thread = runtime.startThread({ ...options, sandboxMode: "read-only", postStatusUpdate, mcpServers: [
+      { name: "tzudo-docs", url: "https://tasks.example.test/mcp", headers: {} }
+    ] });
+    try {
+      await run(thread, "Status.");
+      const [call] = z.array(z.object({ argv: z.array(z.string()) })).parse(await calls());
+      const flag = (name: string) => call!.argv[call!.argv.indexOf(name) + 1];
+      expect(flag("--permission-mode")).toBe("dontAsk");
+      expect(call!.argv).not.toContain("bypassPermissions");
+      expect(flag("--disallowedTools")).toBe("Edit Write NotebookEdit MultiEdit");
+      // One argument: the option is variadic, and Claude Code splits rules on the spaces between them.
+      expect(flag("--allowedTools")).toBe([
+        "WebFetch", "WebSearch", "Bash(gh pr view:*)", "Bash(gh pr list:*)", "Bash(gh pr diff:*)", "Bash(gh pr checks:*)",
+        "Bash(gh pr status:*)", "Bash(gh issue view:*)", "Bash(gh issue list:*)", "Bash(gh run view:*)", "Bash(gh run list:*)",
+        "Bash(gh repo view:*)", "mcp__tmatrix-status", "mcp__tmatrix-upload", "mcp__tzudo-docs"
+      ].join(" "));
+      expect(postStatusUpdate).toHaveBeenCalledWith("Status.");
+    } finally {
+      await runtime.close();
+    }
   });
 
   it("passes working status and upload tools to Claude and reuses both servers across turns", async () => {

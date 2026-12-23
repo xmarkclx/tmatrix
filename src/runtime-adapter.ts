@@ -61,7 +61,8 @@ export interface RuntimeThreadOptions {
   modelReasoningEffort: ReasoningEffort;
   serviceTier: ServiceTier;
   workingDirectory: string;
-  sandboxMode: "danger-full-access";
+  /** "read-only" for answer-only runs: the runtime must refuse file writes, commits and other side effects. */
+  sandboxMode: "danger-full-access" | "read-only";
   approvalPolicy: "never";
   networkAccessEnabled: true;
   threadName: string;

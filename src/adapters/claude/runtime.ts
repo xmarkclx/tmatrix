@@ -10,6 +10,7 @@ import type {
 } from "../../runtime-adapter.js";
 import { assistantActivity, toolResultActivity, type ToolNames } from "./activity.js";
 import { createClaudeMcp } from "./mcp.js";
+import { claudePermissionArgs } from "./permissions.js";
 import { RuntimeProcess, confirmLeaseStopped } from "../process.js";
 import { backgroundState, watchBackground } from "../background-activity.js";
 import { modelProvider } from "../../runtime-routing.js";
@@ -316,7 +317,7 @@ function argumentsFor(options: RuntimeThreadOptions, id: string, resume: boolean
   return [
     "--print", "--verbose",
     "--input-format", "stream-json", "--output-format", "stream-json",
-    "--permission-mode", "bypassPermissions",
+    ...claudePermissionArgs(options),
     "--model", claudeModel(options.model),
     "--effort", options.modelReasoningEffort === "ultra" ? "max" : options.modelReasoningEffort,
     ...(resume ? ["--resume", id] : ["--session-id", id, `--name=${options.threadName}`]),

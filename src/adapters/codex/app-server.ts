@@ -414,7 +414,11 @@ class AppServerThread implements ThreadLike {
         input: appServerInput(input),
         cwd: this.options.workingDirectory,
         approvalPolicy: this.options.approvalPolicy,
-        sandboxPolicy: { type: "dangerFullAccess" },
+        // Every turn restates the policy, so a later normal run on the same conversation gets full access back.
+        // Answer-only turns are read-only with no network: gh or git push could otherwise change remote state.
+        sandboxPolicy: this.options.sandboxMode === "read-only"
+          ? { type: "readOnly", networkAccess: false }
+          : { type: "dangerFullAccess" },
         model: this.options.model,
         serviceTier: this.options.serviceTier,
         effort: this.options.modelReasoningEffort,

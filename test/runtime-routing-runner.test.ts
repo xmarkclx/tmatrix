@@ -405,6 +405,32 @@ describe("Gemini model selection through the ticket runner", () => {
     expect(typeof threadOptions[0]?.requestPermission).toBe(ask ? "function" : "undefined");
   });
 
+  it.each([false, true])("withholds task-changing tools and runs read-only when answer_only is %s", async (answerOnly) => {
+    const { ticket, api, inputs, route, run, threadOptions } = await fixture();
+    if (answerOnly) ticket.answer_only = true;
+    ticket.endpoints.status_update = statusUpdateBinding;
+    ticket.endpoints.task_action = taskActionBinding;
+    ticket.endpoints.goal_status = "POST https://tasks.example.test/api/v1/ai/tickets/T-1001/goal-status";
+    ticket.endpoints.permission_request = permissionRequestBinding;
+    ticket.endpoints.permission_status = permissionStatusBinding;
+    api.applyTaskAction = vi.fn();
+    api.setGoalStatus = vi.fn();
+    api.requestPermission = vi.fn();
+    api.permissionStatus = vi.fn();
+    const { result } = run([route("claude")]);
+
+    await expect(result).resolves.toMatchObject({ status: "completed" });
+    expect(threadOptions[0]?.sandboxMode).toBe(answerOnly ? "read-only" : "danger-full-access");
+    expect(inputs[0]?.includes("## Answer-only run")).toBe(answerOnly);
+    expect(inputs[0]?.includes("edit_task")).toBe(!answerOnly);
+    expect(inputs[0]?.includes("set_goal_status")).toBe(!answerOnly);
+    expect(inputs[0]?.includes("request_permission")).toBe(!answerOnly);
+    expect(typeof threadOptions[0]?.editTask).toBe(answerOnly ? "undefined" : "function");
+    expect(typeof threadOptions[0]?.setGoalStatus).toBe(answerOnly ? "undefined" : "function");
+    expect(typeof threadOptions[0]?.requestPermission).toBe(answerOnly ? "undefined" : "function");
+    expect(threadOptions[0]?.postStatusUpdate).toEqual(expect.any(Function));
+  });
+
   it.each([
     { name: "a binding and API method", binding: true, method: true, offered: true },
     { name: "no binding (older Tzu Do server)", binding: false, method: true, offered: false },

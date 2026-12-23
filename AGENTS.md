@@ -20,6 +20,9 @@ terminal/service code is in `cmd/` and `internal/`.
   (`options.mcpServers`) to the agent's MCP client unchanged. Tools a ticket's
   server provides, such as Tzu Do's Executive Officer tools, live on that
   server; do not proxy or reimplement them in TMatrix.
+- Every runtime integration must honor `options.sandboxMode === "read-only"`
+  (answer-only runs) with the runtime's own read-only or deny mechanism, not
+  only the prompt. See `docs/worker-prompts.md`.
 - `npm ci` installs this project's pinned engine dependencies. Run `npm run check`
   for TypeScript checks and tests; run `go test -race ./...` and `go vet ./...`
   for Go changes. Rebuild `bin/tmatrix` with `go build -o bin/tmatrix ./cmd/tmatrix`.

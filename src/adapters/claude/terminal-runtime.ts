@@ -11,6 +11,7 @@ import type {
 } from "../../runtime-adapter.js";
 import { assistantActivity, toolResultActivity, type ToolNames } from "./activity.js";
 import { createClaudeMcp } from "./mcp.js";
+import { claudePermissionArgs } from "./permissions.js";
 import { claudeModel, turnFailure, usageLimitFailure, USAGE_LIMIT } from "./runtime.js";
 import { confirmLeaseStopped } from "../process.js";
 import { TmuxSession } from "./tmux.js";
@@ -215,7 +216,7 @@ export function createClaudeTerminalRuntime(context: AdapterContext, executable:
       const args = [
         "--model", claudeModel(options.model),
         "--effort", options.modelReasoningEffort === "ultra" ? "max" : options.modelReasoningEffort,
-        "--permission-mode", "bypassPermissions",
+        ...claudePermissionArgs(options),
         "--settings", settings,
         "--append-system-prompt-file", join(directory, "system.md"),
         "--add-dir", directory,

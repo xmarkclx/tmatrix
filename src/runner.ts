@@ -299,6 +299,8 @@ export class TicketRunner {
     signal?: AbortSignal;
   }): Promise<RunOutcome> {
     const profile = executionProfile(ticket);
+    // Answer-only runs get no task-changing tools and a read-only runtime; the server rejects those calls too.
+    const answerOnly = ticket.answer_only === true;
     const supportsRecheck = ticket.supports_recheck === true;
     const startedAtMs = Date.now();
     const startedAt = new Date(startedAtMs).toISOString();
@@ -312,7 +314,8 @@ export class TicketRunner {
       execution_mode: profile.execution_mode,
       model: profile.model,
       reasoning_effort: profile.reasoning_effort,
-      service_tier: profile.service_tier
+      service_tier: profile.service_tier,
+      ...(answerOnly ? { answer_only: true } : {})
     });
     const mcpServers = mergeMcpServers(await this.readLocalMcpServers(log), ticket.mcp_servers);
     const warning = this.alertSecurityWarning ? createSecurityWarningReporter({
@@ -334,17 +337,18 @@ export class TicketRunner {
     const imageUploads = ticket.endpoints.image_upload !== undefined && typeof this.api.uploadImage === "function"
       ? new ImageUploader({ api: this.api, ticket, logger: log, roots: uploadRoots, ...(options.signal ? { signal: options.signal } : {}) })
       : undefined;
-    const taskEdits = ticket.endpoints.task_action !== undefined && typeof this.api.applyTaskAction === "function"
+    const taskEdits = !answerOnly && ticket.endpoints.task_action !== undefined && typeof this.api.applyTaskAction === "function"
       ? new TaskEditor(reporterOptions)
       : undefined;
-    const goalStatus = ticket.endpoints.goal_status !== undefined && typeof this.api.setGoalStatus === "function"
+    const goalStatus = !answerOnly && ticket.endpoints.goal_status !== undefined && typeof this.api.setGoalStatus === "function"
       ? new GoalStatusWriter(reporterOptions)
       : undefined;
-    const permissions = ticket.endpoints.permission_request !== undefined && ticket.endpoints.permission_status !== undefined &&
+    const permissions = !answerOnly && ticket.endpoints.permission_request !== undefined && ticket.endpoints.permission_status !== undefined &&
       typeof this.api.requestPermission === "function" && typeof this.api.permissionStatus === "function"
       ? new PermissionRequester(reporterOptions)
       : undefined;
     const taskToolPrompt = [
+      ...(answerOnly ? ANSWER_ONLY_PROMPT : []),
       ...(taskEdits ? TASK_EDIT_PROMPT : []),
       ...(goalStatus ? GOAL_STATUS_PROMPT : []),
       ...(permissions ? PERMISSION_PROMPT : [])
@@ -548,7 +552,7 @@ export class TicketRunner {
               ...(selected ? { runtime_adapter: selected.id } : {})
             }, resumeId ? "Resuming runtime conversation" : "Starting runtime conversation");
 
-            const threadOptions = runtimeThreadOptions(runtimeProfile, workingDirectory, workerTitle(ticket));
+            const threadOptions = runtimeThreadOptions(runtimeProfile, workingDirectory, workerTitle(ticket), answerOnly);
             if (warning) threadOptions.reportSecurityWarning = warning.report;
             if (statusUpdates) threadOptions.postStatusUpdate = (text, replyTo) => statusUpdates.post(text, "tool", replyTo);
             if (imageUploads) threadOptions.uploadImage = (path) => imageUploads.upload(path);
@@ -1078,14 +1082,15 @@ function hasReplyAncestry(ticket: Ticket, history: unknown): boolean {
 function runtimeThreadOptions(
   profile: ExecutionProfile,
   workingDirectory: string,
-  threadName: string
+  threadName: string,
+  answerOnly: boolean
 ): RuntimeThreadOptions {
   return {
     model: profile.model,
     modelReasoningEffort: profile.reasoning_effort,
     serviceTier: profile.service_tier,
     workingDirectory,
-    sandboxMode: "danger-full-access",
+    sandboxMode: answerOnly ? "read-only" : "danger-full-access",
     approvalPolicy: "never",
     networkAccessEnabled: true,
     threadName
@@ -1110,6 +1115,12 @@ const UPLOAD_IMAGE_DIRECTORY = resolve(process.env.XDG_STATE_HOME || join(homedi
 const IMAGE_UPLOAD_PROMPT = [
   "## Image uploads",
   `Call \`upload_image\` with an absolute path to upload a local or generated PNG, JPEG, GIF, or WebP image up to 10 MB to this ticket source. The file must be inside the task's working directory or \`${UPLOAD_IMAGE_DIRECTORY}\`; save generated images there or copy them there first. Embed the returned \`url\` in your reply as \`![Useful alt text](url)\`. Never read local TMatrix credentials or call the upload endpoint directly.`,
+  ""
+];
+
+const ANSWER_ONLY_PROMPT = [
+  "## Answer-only run",
+  "This is an answer-only run: answer the question from what you can read. Do not edit files, commit, push, open pull requests, or change tasks. The runtime is read-only, so write commands will fail.",
   ""
 ];
 

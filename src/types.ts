@@ -54,7 +54,9 @@ const ticketContextShape = {
   input_revision: z.number().int().nonnegative().optional(),
   project_path: z.string().optional(),
   trigger_comment_id: externalIdSchema.nullable().optional(),
-  thread_anchor_comment_id: externalIdSchema.nullable().optional()
+  thread_anchor_comment_id: externalIdSchema.nullable().optional(),
+  /** The run may only answer: no file edits, commits, pull requests or task changes. Steering never changes it. */
+  answer_only: z.boolean().optional()
 };
 
 export const ticketEndpointsSchema = z.object({
