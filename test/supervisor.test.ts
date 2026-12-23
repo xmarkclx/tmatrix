@@ -976,3 +976,76 @@ function pollAuthError(status: 401 | 403): WorkerError {
     details: { operation: "poll", status }
   });
 }
+
+describe("Supervisor Executive Officer lane", () => {
+  const officer = (id: string) => makeTicket({ ticket_id: id, worker_id: `w-${id}`, subject_kind: "officer" });
+  const regular = (id: string) => makeTicket({ ticket_id: id, worker_id: `w-${id}` });
+  const response = (body: Partial<PollResponse>): PollResponse =>
+    ({ new_tickets: [], owned_in_progress: [], steering_events: [], cancellation_requests: [], ...body });
+
+  function setup(...responses: Partial<PollResponse>[]) {
+    const pending = deferred<RunOutcome>();
+    const started: string[] = [];
+    const run = vi.fn((ticket: Ticket) => { started.push(ticket.ticket_id); return pending.promise; });
+    const poller = { poll: vi.fn(async (_request: PollRequest) => response(responses.shift() ?? {})) };
+    const supervisor = new Supervisor({
+      config: makeConfig({ max_workers: 1 }), poller, runner: { run } as unknown as TicketRunner,
+      logger: nullLogger(), metrics: new Metrics()
+    });
+    const slots = () => poller.poll.mock.calls.map(([request]) => [request.available_slots, request.officer_slots]);
+    const finish = async () => { pending.resolve({ status: "completed" }); await supervisor.drain(); };
+    return { supervisor, started, slots, finish };
+  }
+
+  it("starts XO turns while every regular slot is busy, without raising the regular cap", async () => {
+    const busy = regular("task-1");
+    const { supervisor, started, slots, finish } = setup(
+      {},
+      { new_tickets: [busy] },
+      { owned_in_progress: [busy], new_tickets: [officer("xo-1"), officer("xo-2"), regular("task-2")] }
+    );
+    await supervisor.runOnce();
+    await supervisor.runOnce();
+
+    expect(started).toEqual(["task-1", "xo-1", "xo-2"]);
+    expect(slots()).toEqual([[0, 0], [1, 32], [0, 32]]);
+    expect(supervisor.localSnapshot()).toMatchObject({ running_workers: 3, officer_workers: 2 });
+    await finish();
+  });
+
+  it("keeps the regular slot free while an XO turn runs", async () => {
+    const xo = officer("xo-1");
+    const { supervisor, started, slots, finish } = setup(
+      {},
+      { new_tickets: [xo] },
+      { owned_in_progress: [xo], new_tickets: [regular("task-1")] }
+    );
+    await supervisor.runOnce();
+    await supervisor.runOnce();
+
+    expect(started).toEqual(["xo-1", "task-1"]);
+    expect(slots()).toEqual([[0, 0], [1, 32], [1, 32]]);
+    await finish();
+  });
+
+  it("recovers an owned XO turn past the cap, but defers a regular ticket", async () => {
+    const { supervisor, started, finish } = setup(
+      { owned_in_progress: [regular("task-1"), regular("task-2"), officer("xo-1")] }
+    );
+    await supervisor.reconcileOnce();
+
+    expect(started).toEqual(["task-1", "xo-1"]);
+    await finish();
+  });
+
+  it("accepts no XO turns while intake is paused", async () => {
+    const busy = regular("task-1");
+    const { supervisor, slots, finish } = setup({}, { new_tickets: [busy] }, { owned_in_progress: [busy] });
+    await supervisor.runOnce();
+    supervisor.updateLocalSettings({ intake_paused: true });
+    await supervisor.runOnce();
+
+    expect(slots().at(-1)).toEqual([0, 0]);
+    await finish();
+  });
+});

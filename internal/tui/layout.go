@@ -72,7 +72,10 @@ func (m Model) renderLayout() (string, []hitTarget) {
 		}
 		return paintCanvas(strings.Join(lines, "\n")), nil
 	}
-	capacity := fmt.Sprintf("Workers %d/%d", m.snapshot.RunningWorkers, m.snapshot.MaxWorkers)
+	capacity := fmt.Sprintf("Workers %d/%d", m.snapshot.RunningWorkers-m.snapshot.OfficerWorkers, m.snapshot.MaxWorkers)
+	if m.snapshot.OfficerWorkers > 0 {
+		capacity += fmt.Sprintf(" + %d XO", m.snapshot.OfficerWorkers)
+	}
 	if !m.loaded {
 		capacity = "Connecting…"
 	}

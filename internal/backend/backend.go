@@ -59,10 +59,12 @@ type Snapshot struct {
 	InstanceID     string          `json:"instance_id"`
 	MaxWorkers     int             `json:"max_workers"`
 	RunningWorkers int             `json:"running_workers"`
-	PollIntervalMS int             `json:"poll_interval_ms"`
-	IntakePaused   bool            `json:"intake_paused"`
-	Pollers        []Poller        `json:"pollers"`
-	Workers        []Worker        `json:"workers"`
+	// OfficerWorkers are part of RunningWorkers but do not count against MaxWorkers.
+	OfficerWorkers int      `json:"officer_workers,omitempty"`
+	PollIntervalMS int      `json:"poll_interval_ms"`
+	IntakePaused   bool     `json:"intake_paused"`
+	Pollers        []Poller `json:"pollers"`
+	Workers        []Worker `json:"workers"`
 }
 
 type Poller struct {

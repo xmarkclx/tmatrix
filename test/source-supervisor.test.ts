@@ -187,6 +187,23 @@ describe("named sources", () => {
     } finally { slow.resolve(response()); await h.close(); }
   });
 
+  it("starts one source's XO turn while another source fills the shared cap", async () => {
+    const busy = makeTicket();
+    const officer = makeTicket({ ticket_id: "xo-1", worker_id: "w-xo-1", subject_kind: "officer" });
+    const h = harness(1, async (source, request, calls) => {
+      if (source === 0) return calls === 1 ? response() : calls === 2
+        ? response({ new_tickets: [busy] }) : response({ owned_in_progress: [busy] });
+      if (calls === 1) return response();
+      return calls === 2 ? response({ new_tickets: [officer] }) : response({ owned_in_progress: [officer] });
+    });
+    try {
+      await h.supervisor.runOnce();
+      expect(h.runs.map(run => run.source)).toEqual([0, 1]);
+      expect(h.requests[1]?.at(-1)).toMatchObject({ available_slots: 0, officer_slots: 32 });
+      expect(h.supervisor.localSnapshot()).toMatchObject({ running_workers: 2, officer_workers: 1, max_workers: 1 });
+    } finally { await h.close(); }
+  });
+
   it("global recovery and new intake share capacity", async () => {
     const h = harness(1, async (source, _request, calls) => {
       if (source === 1) return response({ owned_in_progress: [makeTicket()] });

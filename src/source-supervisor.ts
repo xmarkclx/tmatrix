@@ -93,12 +93,16 @@ export class SourceSupervisor {
     return this.sessions.reduce((count, session) => count + session.supervisor.runningCount, 0);
   }
 
+  private get officerCount(): number {
+    return this.sessions.reduce((count, session) => count + session.supervisor.officerCount, 0);
+  }
+
   get reservedSlots(): number {
     return this.sessions.reduce((count, session) => count + session.supervisor.pendingClaimSlots, 0);
   }
 
   private freeSlots(): number {
-    return Math.max(0, this.maxWorkers - this.runningCount - this.reservedSlots);
+    return Math.max(0, this.maxWorkers - this.sessions.reduce((count, session) => count + session.supervisor.regularCount, 0) - this.reservedSlots);
   }
 
   private pollSlots(sourceId: string): number {
@@ -148,7 +152,7 @@ export class SourceSupervisor {
     })));
     return { version: 2, runtime_adapter: this.config.runtime_adapter, instance_id: this.config.instance_id,
       max_workers: this.maxWorkers, intake_paused: this.intakePaused, poll_interval_ms: this.pollIntervalMs,
-      running_workers: this.runningCount, pollers, workers };
+      running_workers: this.runningCount, officer_workers: this.officerCount, pollers, workers };
   }
 
   updateLocalSettings(settings: Settings): void {
