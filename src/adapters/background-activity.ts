@@ -1,4 +1,4 @@
-import { readdir, readFile } from "node:fs/promises";
+import { readdir, readFile, readlink } from "node:fs/promises";
 
 /**
  * What a runtime's background processes are doing after it has replied.
@@ -16,7 +16,10 @@ const READ_CALLS: Partial<Record<NodeJS.Architecture, ReadonlySet<number>>> = {
   arm64: new Set([63, 65, 67]) // read, readv, pread64
 };
 
-/** Inspects the descendants of `leader`: its process tree and the rest of its process group. */
+/**
+ * Inspects the descendants of `leader`: its process tree and the rest of its process group,
+ * apart from the runtime's own stdio servers (MCP), which run for as long as it does.
+ */
 export async function backgroundState(leader: number): Promise<BackgroundState> {
   const readCalls = READ_CALLS[process.arch];
   if (process.platform !== "linux" || !readCalls) return "unknown";
@@ -40,6 +43,23 @@ export async function backgroundState(leader: number): Promise<BackgroundState> 
       }
     }
   }
+  const servers = new Set<number>();
+  for (const pid of descendants) {
+    const { parent, group } = processes.get(pid)!;
+    if (parent === leader && group === leader && await pipedStdio(pid)) servers.add(pid);
+  }
+  // A server's own children (`npm exec` -> `sh` -> `node`) go with it.
+  const dropped = new Set(servers);
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const pid of descendants) {
+      if (!dropped.has(pid) && dropped.has(processes.get(pid)!.parent)) {
+        dropped.add(pid);
+        grew = true;
+      }
+    }
+  }
+  for (const pid of dropped) descendants.delete(pid);
   if (descendants.size === 0) return "none";
 
   const parents = new Set([...descendants].map(pid => processes.get(pid)!.parent));
@@ -48,6 +68,19 @@ export async function backgroundState(leader: number): Promise<BackgroundState> 
     if (!await readingStdin(pid, readCalls)) return "working";
   }
   return "stuck";
+}
+
+/**
+ * True when both standard input and output are pipes or sockets, which is how a stdio
+ * server talks to its runtime. Claude Code and agy start tool commands in their own
+ * process group, so those are never mistaken for servers even when they are piped.
+ */
+async function pipedStdio(pid: number): Promise<boolean> {
+  for (const descriptor of [0, 1]) {
+    const target = await readlink(`/proc/${pid}/fd/${descriptor}`).catch(() => "");
+    if (!target.startsWith("pipe:") && !target.startsWith("socket:")) return false;
+  }
+  return true;
 }
 
 /** True when one of the process's threads is blocked in a read of file descriptor 0. */
