@@ -93,12 +93,21 @@ export class SourceSupervisor {
     return this.sessions.reduce((count, session) => count + session.supervisor.runningCount, 0);
   }
 
+  private get officerCount(): number {
+    return this.sessions.reduce((count, session) => count + session.supervisor.officerCount, 0);
+  }
+
   get reservedSlots(): number {
     return this.sessions.reduce((count, session) => count + session.supervisor.pendingClaimSlots, 0);
   }
 
+  /** A lost response may hold claims, even with no regular slot reserved, so it must be replayed. */
+  private get hasPendingPoll(): boolean {
+    return this.sessions.some(session => session.supervisor.hasPendingPoll);
+  }
+
   private freeSlots(): number {
-    return Math.max(0, this.maxWorkers - this.runningCount - this.reservedSlots);
+    return Math.max(0, this.maxWorkers - this.sessions.reduce((count, session) => count + session.supervisor.regularCount, 0) - this.reservedSlots);
   }
 
   private pollSlots(sourceId: string): number {
@@ -148,7 +157,7 @@ export class SourceSupervisor {
     })));
     return { version: 2, runtime_adapter: this.config.runtime_adapter, instance_id: this.config.instance_id,
       max_workers: this.maxWorkers, intake_paused: this.intakePaused, poll_interval_ms: this.pollIntervalMs,
-      running_workers: this.runningCount, pollers, workers };
+      running_workers: this.runningCount, officer_workers: this.officerCount, pollers, workers };
   }
 
   updateLocalSettings(settings: Settings): void {
@@ -229,7 +238,7 @@ export class SourceSupervisor {
   }
 
   async runOnce(): Promise<PollCycleResult> {
-    if (this.stopped || this.intakePaused && this.runningCount === 0 && this.reservedSlots === 0) return emptyCycle();
+    if (this.stopped || this.intakePaused && this.runningCount === 0 && !this.hasPendingPoll) return emptyCycle();
     await this.reconcile();
     const results = await Promise.all(this.order.map(id => this.sessions.find(session => session.source.metadata.id === id)!)
       .map(session => session.inFlight ?? this.launch(session)));
@@ -243,12 +252,12 @@ export class SourceSupervisor {
       await this.reconcile();
       if (this.stopped) break;
       const now = Date.now();
-      if (!this.intakePaused || this.runningCount > 0 || this.reservedSlots > 0) {
+      if (!this.intakePaused || this.runningCount > 0 || this.hasPendingPoll) {
         const due = [...this.order].flatMap(id => this.sessions.filter(session => session.source.metadata.id === id && !session.inFlight && session.nextPollAt <= now));
         for (const session of due) void this.launch(session);
       }
       const times = this.sessions.filter(session => !session.inFlight).map(session => session.nextPollAt);
-      const delay = this.intakePaused && this.runningCount === 0 && this.reservedSlots === 0 ? 60_000
+      const delay = this.intakePaused && this.runningCount === 0 && !this.hasPendingPoll ? 60_000
         : Math.max(1, Math.min(60_000, ...times.map(time => Math.max(1, time - Date.now()))));
       this.wakeController = new AbortController();
       const controller = this.wakeController;

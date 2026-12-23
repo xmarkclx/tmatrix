@@ -166,11 +166,18 @@ export function isRecoverableOwnedTicket(ticket: OwnedTicket): ticket is Ticket 
     ticket.service_tier !== undefined;
 }
 
+/** Executive Officer turns run in their own lane, outside `max_workers`. */
+export function isOfficerTicket(ticket: Ticket): boolean {
+  return ticket.subject_kind === "officer";
+}
+
 export interface PollRequest {
   poll_id: string;
   instance_id: string;
   swarm_id?: string;
   available_slots: number;
+  /** New Executive Officer turns this poll accepts, separate from available_slots. */
+  officer_slots?: number;
 }
 
 export interface ProgressEvent {

@@ -13,6 +13,7 @@ import {
 import type { Metrics } from "./metrics.js";
 import { SteeringMailbox, type TicketRunner } from "./runner.js";
 import {
+  isOfficerTicket,
   isRecoverableOwnedTicket,
   type CancellationRequest,
   type PollRequest,
@@ -35,6 +36,7 @@ interface RunningWorker {
   runId: string;
   ticketId: string;
   workerId: string;
+  officer: boolean;
   controller: AbortController;
   promise: Promise<void>;
   startedAt: number;
@@ -134,6 +136,11 @@ export class Supervisor {
     this.sleep = options.sleep ?? abortableDelay;
   }
 
+  /** Running tickets that count against max_workers. */
+  get regularCount(): number { return this.running.size - this.officerCount; }
+
+  get officerCount(): number { return [...this.running.values()].filter(worker => worker.officer).length; }
+
   get admissionAllowed(): boolean { return !this.stopped && !this.intakePaused && !this.pollAuthorizationRevoked; }
 
   get hasPendingPoll(): boolean { return this.pendingPoll !== undefined; }
@@ -159,6 +166,7 @@ export class Supervisor {
       intake_paused: this.intakePaused,
       poll_interval_ms: this.pollIntervalMs,
       running_workers: this.running.size,
+      officer_workers: this.officerCount,
       poller: {
         type: "tzudo",
         status: this.stopped ? "stopped" : this.intakePaused && this.running.size === 0 ? "paused" : this.pollStatus,
@@ -279,7 +287,8 @@ export class Supervisor {
       poll_id: randomUUID(),
       instance_id: this.config.instance_id,
       ...(this.config.swarm_id ? { swarm_id: this.config.swarm_id } : {}),
-      available_slots: availableSlots
+      available_slots: availableSlots,
+      officer_slots: startupReconciliation ? 0 : this.officerSlots()
     };
     this.pendingPoll = request;
     this.advertisedSlots = request.available_slots;
@@ -417,7 +426,7 @@ export class Supervisor {
         continue;
       }
 
-      if (this.running.size >= this.maxWorkers) {
+      if (!isOfficerTicket(owned) && this.regularCount >= this.maxWorkers) {
         this.logger.info({
           event: "recovery.deferred_capacity",
           poll_id: pollId,
@@ -433,7 +442,8 @@ export class Supervisor {
 
     let remainingNewTicketBudget = availableSlots;
     for (const ticket of response.new_tickets) {
-      if (remainingNewTicketBudget <= 0 || this.running.size >= this.maxWorkers) {
+      const officer = isOfficerTicket(ticket);
+      if (!officer && (remainingNewTicketBudget <= 0 || this.regularCount >= this.maxWorkers)) {
         this.logger.error({
           event: "poll.capacity_violation",
           poll_id: pollId,
@@ -449,7 +459,7 @@ export class Supervisor {
       }
       if (this.start(ticket, false, pollId)) {
         newWorkers += 1;
-        remainingNewTicketBudget -= 1;
+        if (!officer) remainingNewTicketBudget -= 1;
       }
     }
 
@@ -493,11 +503,15 @@ export class Supervisor {
     if (this.pendingPoll) return this.pendingPoll.available_slots;
     if (this.intakePaused || this.pollAuthorizationRevoked) return 0;
     return Math.min(
-      Math.max(0, this.maxWorkers - this.running.size),
+      Math.max(0, this.maxWorkers - this.regularCount),
       this.config.max_tickets_per_poll ?? this.maxWorkers,
       MAX_POLL_SLOTS,
       this.sharedCapacity?.pollSlots() ?? this.maxWorkers
     );
+  }
+
+  private officerSlots(): number {
+    return this.intakePaused || this.pollAuthorizationRevoked ? 0 : MAX_POLL_SLOTS;
   }
 
   async drain(): Promise<void> {
@@ -576,7 +590,8 @@ export class Supervisor {
   private start(ticket: Ticket, recovered: boolean, pollId: string): boolean {
     // An abort-aware poll should reject during shutdown, but this guard also
     // protects against implementations that resolve after their signal fires.
-    if (this.stopped || this.pollAuthorizationRevoked || this.localStops.has(`${ticket.ticket_id}:${ticket.worker_id}`) || (this.sharedCapacity && this.sharedCapacity.freeSlots() <= 0)) return false;
+    const officer = isOfficerTicket(ticket);
+    if (this.stopped || this.pollAuthorizationRevoked || this.localStops.has(`${ticket.ticket_id}:${ticket.worker_id}`) || (!officer && this.sharedCapacity && this.sharedCapacity.freeSlots() <= 0)) return false;
     if (this.running.has(ticket.worker_id)) {
       this.logger.warn({
         event: "worker.duplicate_worker_id",
@@ -605,6 +620,7 @@ export class Supervisor {
       runId,
       ticketId: ticket.ticket_id,
       workerId: ticket.worker_id,
+      officer,
       controller,
       promise: Promise.resolve(),
       startedAt: Date.now(),
