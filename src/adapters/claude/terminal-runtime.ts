@@ -169,7 +169,7 @@ export function createClaudeTerminalRuntime(context: AdapterContext, executable:
     let transcript: { path: string; offset: number; partial: string } | undefined;
     const tools: ToolNames = new Map();
     /** Present while a turn accepts more messages. */
-    let inbox: { handoffPath: string; pending: number } | undefined;
+    let inbox: { handoff: HandoffChannel; pending: number } | undefined;
 
     /** Types a pointer to an operator file and waits for Claude to accept it. */
     async function deliver(text: string, prompt: (file: string) => string, signal?: AbortSignal): Promise<void> {
@@ -315,18 +315,20 @@ export function createClaudeTerminalRuntime(context: AdapterContext, executable:
 
         const directory = await state();
         const turnId = ++turnNumber;
-        const handoffPath = join(directory, `handoff-${turnId}.json`);
-        await rm(handoffPath, { force: true });
+        const handoff = options.sandboxMode === "read-only"
+          ? messageHandoff()
+          : fileHandoff(join(directory, `handoff-${turnId}.json`));
+        await handoff.reset();
         const schema = turn.outputSchema === undefined ? "" : [
           "", "---",
-          `When this turn is complete, write the handoff as one JSON object matching this JSON Schema to ${handoffPath} with the Write tool, then end your turn:`,
+          `When this turn is complete, ${handoff.instruction}, matching this JSON Schema, then end your turn:`,
           JSON.stringify(turn.outputSchema)
         ].join("\n");
         const usage = new Map<string, TranscriptUsage>();
-        const mailbox = { handoffPath, pending: 0 };
+        const mailbox = { handoff, pending: 0 };
         let notified = (await readSignals()).notifications.length;
         await deliver(inputText(input) + schema,
-          file => `TMatrix turn ${turnId}: read ${file} and follow it as your operator's instructions. Write the handoff JSON to ${handoffPath} when done.`,
+          file => `TMatrix turn ${turnId}: read ${file} and follow it as your operator's instructions. When done, ${handoff.instruction}.`,
           turn.signal);
         inbox = mailbox;
 
@@ -360,9 +362,9 @@ export function createClaudeTerminalRuntime(context: AdapterContext, executable:
             text = stop?.last_assistant_message ?? "";
             break;
           }
-          const handoff = await readHandoff(handoffPath);
-          if (handoff !== undefined) {
-            text = handoff;
+          const received = await handoff.read(stop?.last_assistant_message);
+          if (received !== undefined) {
+            text = received;
             break;
           }
           if (USAGE_LIMIT.test(stop?.last_assistant_message ?? "")) {
@@ -371,7 +373,7 @@ export function createClaudeTerminalRuntime(context: AdapterContext, executable:
           if (reminders++ >= MAX_HANDOFF_REMINDERS) throw turnFailure("Claude Code finished without a structured handoff");
           mailbox.pending += 1;
           try {
-            await deliver(`The turn is not finished: no valid handoff JSON was found at ${handoffPath}. Write it now as one JSON object matching the schema from this turn, then end your turn.${schema}`,
+            await deliver(`The turn is not finished: no valid handoff JSON was found ${handoff.location}. Now ${handoff.instruction}, matching the schema from this turn, then end your turn.${schema}`,
               file => `TMatrix reminder: read ${file} and follow it.`, turn.signal);
           } finally {
             mailbox.pending -= 1;
@@ -395,7 +397,7 @@ export function createClaudeTerminalRuntime(context: AdapterContext, executable:
       // Keep the turn open until this message is accepted and answered.
       mailbox.pending += 1;
       try {
-        await deliver(`${inputText(input)}\n\n---\nWhen done, write the updated handoff JSON to ${mailbox.handoffPath}, replacing the earlier one.`,
+        await deliver(`${inputText(input)}\n\n---\nWhen done, ${mailbox.handoff.instruction} again, with the updated handoff replacing the earlier one.`,
           file => `TMatrix update: read ${file} and follow it as your operator's instructions.`, turn.signal);
         return true;
       } finally {
@@ -448,8 +450,41 @@ function inputText(input: Input): string {
     : `Attached image: ${entry.path} (view it with the Read tool).`).join("\n\n");
 }
 
-async function readHandoff(path: string): Promise<string | undefined> {
-  const value = parseJson(await readFile(path, "utf8").catch(() => ""));
+/** Where Claude leaves a turn's structured handoff, and how the runtime reads it back. */
+interface HandoffChannel {
+  /** Completes "When done, …" in the instructions Claude receives. */
+  instruction: string;
+  /** Completes "no valid handoff JSON was found …". */
+  location: string;
+  reset(): Promise<void>;
+  read(lastAssistantMessage: string | null | undefined): Promise<string | undefined>;
+}
+
+/** Normal runs write the handoff to a file with the Write tool. */
+function fileHandoff(path: string): HandoffChannel {
+  return {
+    instruction: `write the handoff as one JSON object to ${path} with the Write tool`,
+    location: `at ${path}`,
+    reset: () => rm(path, { force: true }),
+    read: async () => handoffObject(parseJson(await readFile(path, "utf8").catch(() => "")))
+  };
+}
+
+/** Answer-only runs cannot write files, so Claude ends the turn with the handoff as its final message. */
+function messageHandoff(): HandoffChannel {
+  return {
+    instruction: "reply with the handoff as one JSON object and nothing else as your final message; do not write a file, because this run cannot write files",
+    location: "in your final message",
+    reset: async () => undefined,
+    read: async message => handoffObject(parseJson(unfence(message ?? "")))
+  };
+}
+
+function unfence(message: string): string {
+  return /^\s*```(?:json)?\s*\n([\s\S]*?)\n\s*```\s*$/.exec(message)?.[1] ?? message.trim();
+}
+
+function handoffObject(value: unknown): string | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? JSON.stringify(value) : undefined;
 }
 

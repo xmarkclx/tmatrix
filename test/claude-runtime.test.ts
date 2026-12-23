@@ -388,6 +388,8 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
       expect(flag("--permission-mode")).toBe("dontAsk");
       expect(call!.argv).not.toContain("bypassPermissions");
       expect(flag("--disallowedTools")).toBe("Edit Write NotebookEdit MultiEdit");
+      // No settings files: their allow rules would still permit writes in dontAsk mode.
+      expect(call!.argv).toContain("--setting-sources=");
       // One argument: the option is variadic, and Claude Code splits rules on the spaces between them.
       expect(flag("--allowedTools")).toBe([
         "WebFetch", "WebSearch", "Bash(gh pr view:*)", "Bash(gh pr list:*)", "Bash(gh pr diff:*)", "Bash(gh pr checks:*)",

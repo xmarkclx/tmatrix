@@ -11,6 +11,8 @@ const READ_ONLY_GH_COMMANDS = [
  * Answer-only runs use dontAsk mode: Claude Code denies, without prompting, every tool
  * call that is neither read-only (Read, Grep, Glob, and Bash commands Claude Code
  * classifies as read-only, such as git log/show/diff) nor allowed below.
+ * Settings files are not loaded, because their permissions.allow rules would still apply
+ * in dontAsk mode and could allow a write (for example Bash(git commit:*)).
  * Both tool options are variadic, so callers must follow these flags with another option.
  */
 export function claudePermissionArgs({ sandboxMode, mcpServers = [] }: RuntimeThreadOptions): string[] {
@@ -23,6 +25,7 @@ export function claudePermissionArgs({ sandboxMode, mcpServers = [] }: RuntimeTh
     ...mcpServers.filter(server => !server.name.startsWith("tmatrix")).map(server => `mcp__${server.name}`)
   ];
   return [
+    "--setting-sources=",
     "--permission-mode", "dontAsk",
     "--disallowedTools", "Edit Write NotebookEdit MultiEdit",
     "--allowedTools", allowed.join(" ")
