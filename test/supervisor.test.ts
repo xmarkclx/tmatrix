@@ -993,8 +993,9 @@ describe("Supervisor Executive Officer lane", () => {
       logger: nullLogger(), metrics: new Metrics()
     });
     const slots = () => poller.poll.mock.calls.map(([request]) => [request.available_slots, request.officer_slots]);
+    const requests = () => poller.poll.mock.calls.map(([request]) => request);
     const finish = async () => { pending.resolve({ status: "completed" }); await supervisor.drain(); };
-    return { supervisor, started, slots, finish };
+    return { supervisor, started, slots, requests, finish };
   }
 
   it("starts XO turns while every regular slot is busy, without raising the regular cap", async () => {
@@ -1036,6 +1037,38 @@ describe("Supervisor Executive Officer lane", () => {
 
     expect(started).toEqual(["task-1", "xo-1"]);
     await finish();
+  });
+
+  it("asks for prompts it can use, and lets waiting claims take free slots before new ones", async () => {
+    const stub = (id: string) => ({ ticket_id: id, worker_id: `w-${id}`, payload_omitted: true });
+    const first = regular("task-1");
+    const { supervisor, started, requests, finish } = setup(
+      { owned_in_progress: [first, stub("task-2"), stub("task-3")] },
+      { owned_in_progress: [stub("task-1"), stub("task-2"), stub("task-3")] },
+      { owned_in_progress: [regular("task-2"), stub("task-3")] }
+    );
+    await supervisor.reconcileOnce();
+    expect(started).toEqual(["task-1"]);
+    await supervisor.runOnce();
+    await finish();
+    await supervisor.runOnce();
+
+    expect(started).toEqual(["task-1", "task-2"]);
+    expect(requests()).toMatchObject([
+      { available_slots: 0, recovery_slots: 1, known_worker_ids: [] },
+      { available_slots: 0, recovery_slots: 0, known_worker_ids: ["w-task-1"] },
+      // One slot is free, but two claims wait for it, so nothing new is requested.
+      { available_slots: 0, recovery_slots: 1, known_worker_ids: [] }
+    ]);
+    await supervisor.drain();
+  });
+
+  it("requests new work again once the waiting claims are gone", async () => {
+    const { supervisor, requests } = setup({ owned_in_progress: [{ ticket_id: "t", worker_id: "w", payload_omitted: true }] }, {}, {});
+    await supervisor.reconcileOnce();
+    await supervisor.runOnce();
+    await supervisor.runOnce();
+    expect(requests().map((request) => request.available_slots)).toEqual([0, 0, 1]);
   });
 
   it("accepts no XO turns while intake is paused", async () => {

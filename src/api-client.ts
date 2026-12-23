@@ -502,16 +502,17 @@ export class ApiClient implements TicketApi {
     // The upload endpoint can save an image before a request times out.
     const maxAttempts = options.optional || formData ? 1 : this.config.max_request_attempts;
     const isPoll = options.operation === "poll";
+    const timeoutMs = isPoll ? this.config.poll_timeout_ms : this.config.request_timeout_ms;
     // Agent progress notes skip a rate-limit retry: a later note supersedes this one.
     const isStatusUpdate = options.operation === "status_update" || options.operation === "goal_status";
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(isPoll ? new WorkerError({
-        message: `Poll request timed out after ${this.config.request_timeout_ms} ms`,
+        message: `Poll request timed out after ${timeoutMs} ms`,
         code: "HTTP_REQUEST_TIMEOUT",
         stage: "http.poll",
         retryable: true
-      }) : new Error("Request timed out")), this.config.request_timeout_ms);
+      }) : new Error("Request timed out")), timeoutMs);
       const abortFromCaller = () => controller.abort(options.signal?.reason);
       if (options.signal?.aborted) abortFromCaller();
       else options.signal?.addEventListener("abort", abortFromCaller, { once: true });

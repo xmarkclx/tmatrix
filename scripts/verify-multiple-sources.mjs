@@ -105,7 +105,7 @@ async function scenario(maxWorkers, totalTickets, inspect) {
   }));
   const config = {
     runtime_adapter: "fixture", adapter_module: join(directory, "adapter.mjs"), instance_id: randomUUID(), update_origin: origin,
-    sources, max_workers: maxWorkers, poll_interval_ms: 250, idle_backoff_max_ms: 250, request_timeout_ms: 1_000,
+    sources, max_workers: maxWorkers, poll_interval_ms: 250, idle_backoff_max_ms: 250, request_timeout_ms: 1_000, poll_timeout_ms: 1_000,
     max_request_attempts: 1, shutdown_grace_ms: 1_000, log_dir: join(root, "logs"), log_level: "silent",
     conversation_state_dir: join(root, "conversations")
   };
