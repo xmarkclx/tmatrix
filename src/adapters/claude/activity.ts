@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { isSecretTool, TOOL_PAYLOAD_REDACTED } from "../../helpers/secret-tool.js";
+import { secretToolName, TOOL_PAYLOAD_REDACTED } from "../../helpers/is-secret-tool-call.js";
 import type { WorkerThreadEvent } from "../../runtime-adapter.js";
 
 /*
@@ -42,10 +42,11 @@ export function* assistantActivity(blocks: unknown[], tools: ToolNames = new Map
     const tool = toolBlock.safeParse(block);
     if (!tool.success) continue;
     const { id, name, input = {} } = tool.data;
-    if (id) tools.set(id, name);
+    const secret = secretToolName(name, input);
+    if (id) tools.set(id, secret ?? name);
     if (name === HANDOFF_TOOL) continue;
-    if (isSecretTool(name)) {
-      yield { type: "local.activity", kind: "claude.tool", text: `${name} ${TOOL_PAYLOAD_REDACTED}` };
+    if (secret) {
+      yield { type: "local.activity", kind: "claude.tool", text: `${secret} ${TOOL_PAYLOAD_REDACTED}` };
       continue;
     }
     const todos = name === "TodoWrite" ? todoSchema.safeParse(input.todos).data : undefined;
@@ -66,7 +67,7 @@ export function* toolResultActivity(blocks: unknown[], tools: ToolNames): Iterab
     if (name === HANDOFF_TOOL || name === "TodoWrite") continue;
     const failed = result.data.is_error === true;
     const label = `${name ?? "Tool"} ${failed ? "failed" : "result"}`;
-    const redacted = name === undefined || isSecretTool(name);
+    const redacted = name === undefined || secretToolName(name) !== undefined;
     const output = redacted ? "" : resultText(result.data.content).trim();
     yield {
       type: "local.activity",

@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { handoffShaped } from "../../helpers/handoff-shaped.js";
-import { isSecretTool, TOOL_PAYLOAD_REDACTED } from "../../helpers/secret-tool.js";
+import { secretToolName, TOOL_PAYLOAD_REDACTED } from "../../helpers/is-secret-tool-call.js";
 import type { WorkerThreadEvent } from "../../runtime-adapter.js";
 
 const MAX_ASSISTANT_CHARS = 16_000;
@@ -65,7 +65,8 @@ export function createGeminiActivity(expectedConversationId?: string) {
 
     const previous = tools.get(step.step_index);
     if (previous?.finished) return;
-    const secretName = [previous?.name, step.tool_name, step.tool_info?.name].find(isSecretTool);
+    const secretName = secretToolName(previous?.name) ?? secretToolName(step.tool_name) ??
+      secretToolName(step.tool_info?.name, step.tool_info?.parameters);
     const name = secretName ?? step.tool_name ?? step.tool_info?.name ?? previous?.name;
     if (!name) return;
     const finished = step.state !== "ACTIVE";

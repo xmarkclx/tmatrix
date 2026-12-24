@@ -9,7 +9,7 @@ import { CGROUP_ENV, stopLeaseCgroup, validLeaseCgroup } from "../../conversatio
 import { LEASE_ENV } from "../../conversation-recovery.js";
 import type { Input } from "../../runtime-adapter.js";
 import type { TicketHistoryReader } from "../../helpers/ticket-history.js";
-import { isSecretTool, TOOL_PAYLOAD_REDACTED } from "../../helpers/secret-tool.js";
+import { secretToolName, TOOL_PAYLOAD_REDACTED } from "../../helpers/is-secret-tool-call.js";
 import { startGoalStatusMcp } from "../../goal-status-mcp.js";
 import { startImageUploadMcp } from "../../image-upload-mcp.js";
 import type { LocalMcpServer } from "../../local-mcp.js";
@@ -1055,16 +1055,16 @@ function mapCompletedItem(
       };
     case "mcpToolCall": {
       const tool = optionalString(item.tool) ?? "unknown";
-      const sensitive = isSecretTool(tool);
+      const secret = secretToolName(tool, asRecord(item.arguments));
       const error = asRecord(item.error);
       const message = optionalString(error.message);
       return {
         id,
         type: "mcp_tool_call",
         server: optionalString(item.server) ?? "unknown",
-        tool,
-        arguments: sensitive ? TOOL_PAYLOAD_REDACTED : item.arguments,
-        ...(message ? { error: { message: sensitive ? TOOL_PAYLOAD_REDACTED : message } } : {}),
+        tool: secret ?? tool,
+        arguments: secret ? TOOL_PAYLOAD_REDACTED : item.arguments,
+        ...(message ? { error: { message: secret ? TOOL_PAYLOAD_REDACTED : message } } : {}),
         status: terminalStatus(item.status)
       };
     }

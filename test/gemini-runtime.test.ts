@@ -104,7 +104,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     status: scenario === "vendor-error" ? "ERROR" : scenario === "waiting" ? "WAITING" : "SUCCESS",
     response: "private raw response",
     ...(scenario === "unstructured" || scenario === "denied" ? {} : { structured_output: JSON.parse(process.env.HANDOFF) }),
-    ...(scenario === "denied" ? { denied_actions: [{ action: "command", display_name: "Bash" }, { action: "command", display_name: "Bash" }] } : {}),
+    ...(scenario === "denied" ? { denied_actions: [{ action: "command", display_name: "Synthetic private tool detail" }] } : {}),
     ...(scenario === "vendor-error" ? { error: "synthetic private diagnostic ".repeat(20) } : {}),
     usage: { input_tokens: 15, cache_read_tokens: 7, output_tokens: 20, thinking_tokens: 4 }
   } });
@@ -162,6 +162,18 @@ describe("Gemini step activity", () => {
     expect(text(4, "DONE", '","context_summary":"private"}')).toEqual([]);
     expect(text(5, "DONE", "x".repeat(16_000))).toEqual([
       { type: "local.activity", kind: "gemini.assistant", text: "x".repeat(16_000) }
+    ]);
+  });
+
+  it("identifies a secret tool inside a generic tool call", () => {
+    const step = steps();
+    const tool = { step_type: "tool", step_index: 1, tool_name: "call_mcp_tool" };
+    const parameters = { ToolName: "send_secret", Arguments: { value: "fixture-secret-value" } };
+    expect(step({ ...tool, state: "ACTIVE", tool_info: { parameters } })).toEqual([
+      { type: "local.activity", kind: "gemini.tool", text: "send_secret [redacted]" }
+    ]);
+    expect(step({ ...tool, state: "ERROR", tool_info: { output: "rejected fixture-secret-value" } })).toEqual([
+      { type: "local.activity", kind: "gemini.output.failed", text: "send_secret failed [redacted]" }
     ]);
   });
 
@@ -387,7 +399,7 @@ describe.skipIf(process.platform === "win32")("Gemini Antigravity runtime", () =
     ["auth", "Antigravity CLI authentication failed. Check the worker account's agy sign-in or API credentials."],
     ["invalid-model", "Antigravity CLI rejected the configured model. Run agy models as the worker account and select a listed model ID."],
     ["waiting", "Antigravity CLI is waiting for input. Check the worker account's native agy permissions and provide any required context before retrying."],
-    ["denied", "Antigravity CLI denied Bash because the tool needed approval that an unattended run cannot give. Check the worker account's agy permissions before retrying."],
+    ["denied", "Antigravity CLI denied a tool call that needed approval. Check the worker account's agy permissions before retrying."],
     ["vendor-error", "Antigravity CLI ended the turn with an error"]
   ])("preserves the exact %s error after stopping a lingering child", async (scenario, message) => {
     const { runtime, options, warn } = await fixture(`${scenario}:linger`, false, 30);
@@ -433,8 +445,7 @@ describe.skipIf(process.platform === "win32")("Gemini Antigravity runtime", () =
     );
     expect(warn).toHaveBeenCalledExactlyOnceWith({
       event: "gemini.turn_error",
-      exit_code: 1,
-      result_status: "ERROR"
+      exit_code: 1
     }, "Antigravity CLI ended the turn with an error");
   });
 
@@ -539,7 +550,7 @@ describe.skipIf(process.platform === "win32")("Gemini Antigravity runtime", () =
     ["unusable-executable", /TMATRIX_AGY_PATH/],
     ["missing-wrapped-executable", /TMATRIX_AGY_PATH/],
     ["waiting", /waiting for input/],
-    ["denied", /^Antigravity CLI denied Bash because the tool needed approval/]
+    ["denied", /^Antigravity CLI denied a tool call that needed approval/]
   ] as const)("provides actionable diagnostics for %s", async (scenario, hint) => {
     const { runtime, options } = await fixture(scenario);
     const run = collect(runtime.startThread(options));
