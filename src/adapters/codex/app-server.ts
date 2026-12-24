@@ -9,6 +9,7 @@ import { CGROUP_ENV, stopLeaseCgroup, validLeaseCgroup } from "../../conversatio
 import { LEASE_ENV } from "../../conversation-recovery.js";
 import type { Input } from "../../runtime-adapter.js";
 import type { TicketHistoryReader } from "../../helpers/ticket-history.js";
+import { isSecretTool, TOOL_PAYLOAD_REDACTED } from "../../helpers/secret-tool.js";
 import { startGoalStatusMcp } from "../../goal-status-mcp.js";
 import { startImageUploadMcp } from "../../image-upload-mcp.js";
 import type { LocalMcpServer } from "../../local-mcp.js";
@@ -69,7 +70,7 @@ export interface AppServerCodexOptions {
   spawnProcess?: AppServerSpawner;
   closeTimeoutMs?: number;
   requestTimeoutMs?: number;
-  /** Records raw protocol failures and repaired fragments for local diagnosis. */
+  /** Records protocol failure and repair metadata for local diagnosis. */
   logger?: ProtocolLogger;
 }
 
@@ -468,9 +469,7 @@ class AppServerThread implements ThreadLike {
 
         if (notification.method === "error") {
           if (params.willRetry === true) continue;
-          const message = optionalString(asRecord(params.error).message) ??
-            "Codex App Server reported an unrecoverable stream error";
-          yield { type: "error", message };
+          yield { type: "error", message: "Codex App Server reported an unrecoverable stream error" };
           return;
         }
 
@@ -481,10 +480,7 @@ class AppServerThread implements ThreadLike {
         if (status === "completed") {
           yield { type: "turn.completed", usage };
         } else {
-          const message = optionalString(asRecord(turn.error).message) ??
-            (status === "interrupted"
-              ? "Codex turn was interrupted"
-              : "Codex turn failed");
+          const message = status === "interrupted" ? "Codex turn was interrupted" : "Codex turn failed";
           yield { type: "turn.failed", error: { message } };
         }
         return;
@@ -756,12 +752,8 @@ class AppServerTransport {
       this.logger?.error({
         event: "codex.protocol_invalid_json",
         ...(protocolFragments.length === 1
-          ? {
-              protocol_line: line,
-              protocol_line_length: line.length
-            }
+          ? { protocol_line_length: line.length }
           : {
-              protocol_fragments: protocolFragments,
               protocol_fragment_lengths: protocolFragments.map(
                 (fragment) => fragment.length
               ),
@@ -775,14 +767,10 @@ class AppServerTransport {
     if (this.protocolFragments.length > 0) {
       this.logger?.warn({
         event: "codex.protocol_json_repaired",
-        protocol_fragments: protocolFragments,
         protocol_fragment_lengths: protocolFragments.map(
           (fragment) => fragment.length
         ),
         protocol_record_length: serializedRecord.length,
-        ...(typeof message.method === "string"
-          ? { protocol_method: message.method }
-          : {}),
         ...(typeof message.id === "number" ? { protocol_id: message.id } : {})
       }, "Repaired Codex App Server JSON split by literal string newlines");
     }
@@ -1066,15 +1054,17 @@ function mapCompletedItem(
         status: item.status === "completed" ? "completed" : "failed"
       };
     case "mcpToolCall": {
+      const tool = optionalString(item.tool) ?? "unknown";
+      const sensitive = isSecretTool(tool);
       const error = asRecord(item.error);
       const message = optionalString(error.message);
       return {
         id,
         type: "mcp_tool_call",
         server: optionalString(item.server) ?? "unknown",
-        tool: optionalString(item.tool) ?? "unknown",
-        arguments: item.arguments,
-        ...(message ? { error: { message } } : {}),
+        tool,
+        arguments: sensitive ? TOOL_PAYLOAD_REDACTED : item.arguments,
+        ...(message ? { error: { message: sensitive ? TOOL_PAYLOAD_REDACTED : message } } : {}),
         status: terminalStatus(item.status)
       };
     }

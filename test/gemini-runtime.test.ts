@@ -203,6 +203,27 @@ describe("Gemini step activity", () => {
     );
   });
 
+  it("keeps secret tool steps redacted when later updates omit or change their name", () => {
+    const step = steps();
+    const tool = { step_type: "tool", state: "ACTIVE" };
+    const fixture = "synthetic value with spaces";
+    const name = "mcp_tzudo_send_secret";
+    expect(step({ ...tool, step_index: 1, tool_name: name, tool_info: { parameters: { anyField: fixture } } }))
+      .toEqual([{ type: "local.activity", kind: "gemini.tool", text: `${name} [redacted]` }]);
+    expect(step({ ...tool, step_index: 2, tool_info: { name: "send_secret", parameters: { anyField: fixture } } }))
+      .toEqual([{ type: "local.activity", kind: "gemini.tool", text: "send_secret [redacted]" }]);
+    expect(step({ ...tool, step_index: 1, state: "DONE", tool_info: { output: fixture } }))
+      .toEqual([{ type: "local.activity", kind: "gemini.output", text: `${name} result [redacted]` }]);
+    expect(step({ ...tool, step_index: 2, state: "FAILED", tool_name: "mcp_call", error: fixture }))
+      .toEqual([{ type: "local.activity", kind: "gemini.output.failed", text: "send_secret failed [redacted]" }]);
+    expect(step({ ...tool, step_index: 3, state: "DONE", tool_name: "mcp_call", tool_info: {
+      name: "mcp__tzudo__send_secret", parameters: { anyField: fixture }, error: fixture
+    } })).toEqual([
+      { type: "local.activity", kind: "gemini.tool", text: "mcp__tzudo__send_secret [redacted]" },
+      { type: "local.activity", kind: "gemini.output.failed", text: "mcp__tzudo__send_secret failed [redacted]" }
+    ]);
+  });
+
   it("renders todo markers and suppresses todo output", () => {
     const step = steps();
     const todos = {
@@ -405,7 +426,7 @@ describe.skipIf(process.platform === "win32")("Gemini Antigravity runtime", () =
     });
   });
 
-  it("logs a clipped diagnostic for a failed turn without changing its error message", async () => {
+  it("logs only metadata for a failed turn without changing its error message", async () => {
     const { runtime, options, warn } = await fixture("vendor-error");
     await expect(collect(runtime.startThread(options))).rejects.toHaveProperty(
       "message", "Antigravity CLI ended the turn with an error"
@@ -413,8 +434,7 @@ describe.skipIf(process.platform === "win32")("Gemini Antigravity runtime", () =
     expect(warn).toHaveBeenCalledExactlyOnceWith({
       event: "gemini.turn_error",
       exit_code: 1,
-      result_status: "ERROR",
-      result_error: `${"synthetic private diagnostic ".repeat(17)}synthet`
+      result_status: "ERROR"
     }, "Antigravity CLI ended the turn with an error");
   });
 

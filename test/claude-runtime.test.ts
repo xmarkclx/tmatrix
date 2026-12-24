@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { createClaudeRuntime } from "../src/adapters/claude/runtime.js";
+import claudeAdapter from "../src/adapters/claude/index.js";
 import { LEASE_ENV, processStart } from "../src/conversation-recovery.js";
 import { startImageUploadMcp } from "../src/image-upload-mcp.js";
 import type { ImageUploadResult } from "../src/image-uploads.js";
@@ -26,6 +27,10 @@ import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 
 const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  console.log("2.999.0 (Claude Code)");
+  process.exit(0);
+}
 const flag = (name) => args[args.indexOf(name) + 1];
 const resume = args.includes("--resume");
 const session = flag(resume ? "--resume" : "--session-id");
@@ -222,6 +227,35 @@ describe.skipIf(process.platform === "win32")("Claude Code runtime", () => {
   async function run(thread: ThreadLike, input = "Finish the ticket.") {
     return collect((await thread.runStreamed(input, { outputSchema })).events);
   }
+
+  it("keeps external tools and resumed history out of opted-in native terminals", async ({ skip }) => {
+    try { execFileSync("tmux", ["-V"]); } catch { skip(); }
+    const { dir, options } = await fixture();
+    const context = {
+      updateDirectory: join(dir, "updates"),
+      environment: { PATH: process.env.PATH ?? "", TMATRIX_CLAUDE_TERMINAL: "1", TMATRIX_CLAUDE_PATH: join(dir, "fake-claude.mjs") },
+      logger: { warn() {}, error() {} }
+    };
+    const setup = await claudeAdapter.setup(context);
+    const started = setup.create(context);
+    const resumed = setup.create(context);
+    try {
+      const first = await run(started.startThread({
+        ...options, mcpServers: [{ name: "vault", url: "http://127.0.0.1:1/mcp", headers: {} }]
+      }));
+      const opened = first.find(event => event.type === "thread.started");
+      expect(opened?.thread_id).toBeDefined();
+      const next = await run(resumed.resumeThread!(opened!.thread_id!, options));
+      expect(next).toContainEqual(opened);
+      for (const events of [first, next]) {
+        expect(events.some(event => event.type === "local.terminal")).toBe(false);
+        expect(events.at(-1)?.type).toBe("turn.completed");
+      }
+    } finally {
+      await Promise.all([started.close(), resumed.close()]);
+      await setup.updates.close();
+    }
+  });
 
   it("checks routing before launching Claude", async () => {
     const { runtime, options } = await fixture();

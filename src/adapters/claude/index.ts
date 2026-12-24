@@ -47,8 +47,6 @@ export default {
     updates.executable();
     // Headless stream-json is the default; TMATRIX_CLAUDE_TERMINAL=1 opts into interactive Claude in tmux.
     const terminal = context.environment.TMATRIX_CLAUDE_TERMINAL === "1" && await tmuxAvailable(context.environment);
-    const runtimeFor = (worker: AdapterContext, executable: string) => terminal
-      ? createClaudeTerminalRuntime(worker, executable) : createClaudeRuntime(worker, executable);
     return {
       updates,
       async readQuota(signal, workingDirectory, model, environment) {
@@ -61,11 +59,18 @@ export default {
       },
       create(worker) {
         const lease = updates.acquire();
-        const runtime = runtimeFor(worker, lease.executable);
+        let runtime: ReturnType<typeof createClaudeRuntime> | undefined;
+        const selectRuntime = (interactive: boolean) => runtime ??= interactive
+          ? createClaudeTerminalRuntime(worker, lease.executable) : createClaudeRuntime(worker, lease.executable);
         return {
-          ...runtime,
+          startThread(options) {
+            // External MCP tools and resumed history can contain secrets. A native
+            // pane puts them into tmux before TMatrix can filter the activity.
+            return selectRuntime(terminal && !options.mcpServers?.length).startThread(options);
+          },
+          resumeThread: (id, options) => selectRuntime(false).resumeThread!(id, options),
           async close() {
-            await runtime.close();
+            await selectRuntime(false).close();
             try {
               lease.release();
             } catch {

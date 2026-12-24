@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { handoffShaped } from "../../helpers/handoff-shaped.js";
+import { isSecretTool, TOOL_PAYLOAD_REDACTED } from "../../helpers/secret-tool.js";
 import type { WorkerThreadEvent } from "../../runtime-adapter.js";
 
 const MAX_ASSISTANT_CHARS = 16_000;
@@ -64,13 +65,18 @@ export function createGeminiActivity(expectedConversationId?: string) {
 
     const previous = tools.get(step.step_index);
     if (previous?.finished) return;
-    const name = step.tool_name ?? step.tool_info?.name ?? previous?.name;
+    const secretName = [previous?.name, step.tool_name, step.tool_info?.name].find(isSecretTool);
+    const name = secretName ?? step.tool_name ?? step.tool_info?.name ?? previous?.name;
     if (!name) return;
     const finished = step.state !== "ACTIVE";
     tools.set(step.step_index, { name, finished });
     if (name === "finish") return;
 
-    if (!previous) {
+    if (secretName) {
+      if (secretName !== previous?.name) {
+        yield { type: "local.activity", kind: "gemini.tool", text: `${name} ${TOOL_PAYLOAD_REDACTED}` };
+      }
+    } else if (!previous) {
       const input = step.tool_info?.parameters ?? {};
       const todos = name === "update_steps" ? todoSchema.safeParse(input.steps).data : undefined;
       if (todos) {
@@ -83,12 +89,13 @@ export function createGeminiActivity(expectedConversationId?: string) {
 
     if (!finished || name === "update_steps") return;
     const error = step.error?.trim() || step.tool_info?.error?.trim();
-    const output = (step.tool_info?.output ?? "").replaceAll("\r\n", "\n").trim();
+    const output = secretName ? "" : (step.tool_info?.output ?? "").replaceAll("\r\n", "\n").trim();
     const failed = step.state !== "DONE" || step.tool_info?.is_error === true || Boolean(error) ||
       /^Command exited with code (?!0\b)\d+/m.test(output);
-    const body = output || error?.replaceAll("\r\n", "\n");
+    const label = `${name} ${failed ? "failed" : "result"}`;
+    const body = secretName ? undefined : output || error?.replaceAll("\r\n", "\n");
     yield { type: "local.activity", kind: failed ? "gemini.output.failed" : "gemini.output",
-      text: `${name} ${failed ? "failed" : "result"}${body ? `\n${preview(body)}` : " (no output)"}` };
+      text: secretName ? `${label} ${TOOL_PAYLOAD_REDACTED}` : `${label}${body ? `\n${preview(body)}` : " (no output)"}` };
   }
 
   return { handle };

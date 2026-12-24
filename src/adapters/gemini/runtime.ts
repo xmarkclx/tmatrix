@@ -284,8 +284,7 @@ export function createGeminiRuntime(
           context.logger.warn({
             event: "gemini.turn_error",
             exit_code: exit.code,
-            result_status: result?.status,
-            result_error: result?.error?.slice(0, 500)
+            result_status: result?.status
           }, message);
           if (result?.status !== "SUCCESS" && USAGE_LIMIT.test(result?.error ?? "")) throw usageLimitFailure();
           throw turnFailure(message);
