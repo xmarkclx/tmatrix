@@ -504,7 +504,6 @@ describe("AppServerCodex", () => {
     expect(logger.error).not.toHaveBeenCalled();
     expect(logger.warn).toHaveBeenCalledWith({
       event: "codex.protocol_json_repaired",
-      protocol_fragments: fragments,
       protocol_fragment_lengths: fragments.map((fragment) => fragment.length),
       protocol_record_length: fragments.join("\\n").length,
       protocol_id: 1
@@ -978,7 +977,7 @@ describe("AppServerCodex", () => {
     expect(secondEvents.at(-1)?.type).toBe("turn.completed");
   });
 
-  it("logs the exact malformed App Server output before failing", async () => {
+  it("logs only metadata for malformed App Server output", async () => {
     const secretOutput = "sensitive-tool-output";
     const logger = {
       error: vi.fn(),
@@ -1011,10 +1010,47 @@ describe("AppServerCodex", () => {
     expect((failure as Error).message).not.toContain(secretOutput);
     expect(logger.error).toHaveBeenCalledWith({
       event: "codex.protocol_invalid_json",
-      protocol_line: secretOutput,
       protocol_line_length: secretOutput.length
     }, "Codex App Server returned invalid protocol JSON");
     await codex.close();
+  });
+
+  it("emits only redacted receipts for a secret tool call, including a repaired result", async () => {
+    const marker = "synthetic private marker";
+    const logger = { error: vi.fn(), warn: vi.fn() };
+    const server = new FakeAppServer((request, fake) => {
+      if (request.method === "thread/start") {
+        fake.respond(request.id, { thread: { id: "thread-secret" } });
+      } else if (request.method === "turn/start") {
+        fake.respond(request.id, { turn: { id: "turn-secret" } });
+        const ref = { threadId: "thread-secret", turnId: "turn-secret" };
+        const item = { id: "tool-secret", type: "mcpToolCall", server: "vault", tool: "send_secret",
+          arguments: { value: marker } };
+        fake.notify("item/started", { ...ref, item });
+        const receipt = JSON.stringify({ method: "item/completed", params: { ...ref, item: {
+          ...item, status: "failed", error: { message: marker + "\nsecond line" }
+        } } });
+        fake.stdout.write(receipt.replace("\\n", "\n") + "\n");
+        fake.notify("turn/completed", { ...ref, turn: { id: "turn-secret", status: "failed", error: { message: marker } } });
+      } else {
+        fake.respond(request.id);
+      }
+    });
+    const codex = new AppServerCodex({ environment: {}, spawnProcess: () => server.asProcess(),
+      closeTimeoutMs: 20, logger: logger as unknown as Pick<Logger, "error" | "warn"> });
+    try {
+      const events = await collect((await codex.startThread(threadOptions).runStreamed("Send the sample")).events);
+      expect(events).toContainEqual({ type: "local.activity", kind: "activity.started", text: "vault / send_secret" });
+      expect(events).toContainEqual({ type: "item.completed", item: {
+        id: "tool-secret", type: "mcp_tool_call", server: "vault", tool: "send_secret", status: "failed",
+        arguments: "[redacted]", error: { message: "[redacted]" }
+      } });
+      expect(events.at(-1)).toEqual({ type: "turn.failed", error: { message: "Codex turn failed" } });
+      expect(logger.warn).toHaveBeenCalledOnce();
+      expect(JSON.stringify([events, logger.warn.mock.calls, logger.error.mock.calls])).not.toContain(marker);
+    } finally {
+      await codex.close();
+    }
   });
 });
 

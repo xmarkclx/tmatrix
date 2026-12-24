@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { isSecretToolCall } from "../../helpers/is-secret-tool-call.js";
+import { secretToolName, TOOL_PAYLOAD_REDACTED } from "../../helpers/is-secret-tool-call.js";
 import type { WorkerThreadEvent } from "../../runtime-adapter.js";
 
 /*
@@ -42,8 +42,13 @@ export function* assistantActivity(blocks: unknown[], tools: ToolNames = new Map
     const tool = toolBlock.safeParse(block);
     if (!tool.success) continue;
     const { id, name, input = {} } = tool.data;
-    if (id) tools.set(id, name);
+    const secret = secretToolName(name, input);
+    if (id) tools.set(id, secret ?? name);
     if (name === HANDOFF_TOOL) continue;
+    if (secret) {
+      yield { type: "local.activity", kind: "claude.tool", text: `${secret} ${TOOL_PAYLOAD_REDACTED}` };
+      continue;
+    }
     const todos = name === "TodoWrite" ? todoSchema.safeParse(input.todos).data : undefined;
     if (todos) {
       yield { type: "local.activity", kind: "claude.todo", text: todos.map(todo =>
@@ -60,20 +65,20 @@ export function* toolResultActivity(blocks: unknown[], tools: ToolNames): Iterab
     if (!result.success) continue;
     const name = result.data.tool_use_id ? tools.get(result.data.tool_use_id) : undefined;
     if (name === HANDOFF_TOOL || name === "TodoWrite") continue;
-    // A rejected secret call can quote its input back, so its output is never shown.
-    const output = name && isSecretToolCall(name) ? "" : resultText(result.data.content).trim();
     const failed = result.data.is_error === true;
+    const label = `${name ?? "Tool"} ${failed ? "failed" : "result"}`;
+    const redacted = name === undefined || secretToolName(name) !== undefined;
+    const output = redacted ? "" : resultText(result.data.content).trim();
     yield {
       type: "local.activity",
       kind: failed ? "claude.output.failed" : "claude.output",
-      text: `${name ?? "Tool"} ${failed ? "failed" : "result"}${output ? `\n${preview(output)}` : name && isSecretToolCall(name) ? " (output hidden)" : " (no output)"}`
+      text: redacted ? `${label} ${TOOL_PAYLOAD_REDACTED}` : `${label}${output ? `\n${preview(output)}` : " (no output)"}`
     };
   }
 }
 
 function describeTool(name: string, input: Record<string, unknown>): string {
   const field = (key: string) => typeof input[key] === "string" ? input[key] : undefined;
-  if (isSecretToolCall(name, input)) return `${name} (input hidden)`;
   switch (name) {
     case "Bash": return `$ ${field("command") ?? ""}${field("description") ? `\n# ${field("description")}` : ""}`;
     case "Read": return `Read ${field("file_path") ?? ""}`;

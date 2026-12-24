@@ -39,18 +39,26 @@ describe("Claude console activity", () => {
     expect(events).toHaveLength(2);
   });
 
-  it("never prints a secret sent through send_secret, even when the call is rejected", () => {
+  it.each(["send_secret", "mcp__tzudo__send_secret"])("shows %s without its input or result body", name => {
     const tools: ToolNames = new Map();
-    const input = { label: "Database password", value: "fixture-secret-value" };
-    const events = [
-      ...texts(assistantActivity([{ type: "tool_use", id: "s", name: "mcp__tzudo-docs__send_secret", input }], tools)),
-      ...texts(toolResultActivity([
-        { type: "tool_result", tool_use_id: "s", is_error: true, content: `Invalid input: ${JSON.stringify(input)}` }
-      ], tools))
-    ];
-    expect(events).toEqual([
-      ["claude.tool", "mcp__tzudo-docs__send_secret (input hidden)"],
-      ["claude.output.failed", "mcp__tzudo-docs__send_secret failed (output hidden)"]
+    const fixture = "synthetic value with spaces";
+    expect(texts(assistantActivity([
+      { type: "tool_use", id: "secret", name, input: { nested: { anyField: fixture } } },
+      { type: "tool_use", id: "normal", name: "mcp__tzudo__send_secret_status", input: { limit: 2 } }
+    ], tools))).toEqual([
+      ["claude.tool", `${name} [redacted]`],
+      ["claude.tool", 'mcp__tzudo__send_secret_status {"limit":2}']
+    ]);
+    expect(texts(toolResultActivity([
+      { type: "tool_result", tool_use_id: "secret", content: [{ type: "text", text: fixture }] },
+      { type: "tool_result", tool_use_id: "secret", is_error: true, content: `Rejected: ${fixture}` },
+      { type: "tool_result", tool_use_id: "normal", content: "No pending sends" },
+      { type: "tool_result", tool_use_id: "from-resumed-history", content: fixture }
+    ], tools))).toEqual([
+      ["claude.output", `${name} result [redacted]`],
+      ["claude.output.failed", `${name} failed [redacted]`],
+      ["claude.output", "mcp__tzudo__send_secret_status result\nNo pending sends"],
+      ["claude.output", "Tool result [redacted]"]
     ]);
   });
 });

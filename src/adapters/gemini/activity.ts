@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { handoffShaped } from "../../helpers/handoff-shaped.js";
-import { isSecretToolCall } from "../../helpers/is-secret-tool-call.js";
+import { secretToolName, TOOL_PAYLOAD_REDACTED } from "../../helpers/is-secret-tool-call.js";
 import type { WorkerThreadEvent } from "../../runtime-adapter.js";
 
 const MAX_ASSISTANT_CHARS = 16_000;
@@ -36,7 +36,7 @@ const todoMarkers = new Map([
 
 export function createGeminiActivity(expectedConversationId?: string) {
   const responses = new Map<number, string | null>();
-  const tools = new Map<number, { name: string; finished: boolean; secret: boolean }>();
+  const tools = new Map<number, { name: string; finished: boolean }>();
 
   function* handle(event: unknown): Iterable<WorkerThreadEvent> {
     const parsed = stepEvent.safeParse(event);
@@ -65,34 +65,38 @@ export function createGeminiActivity(expectedConversationId?: string) {
 
     const previous = tools.get(step.step_index);
     if (previous?.finished) return;
-    const name = step.tool_name ?? step.tool_info?.name ?? previous?.name;
+    const secretName = secretToolName(previous?.name) ?? secretToolName(step.tool_name) ??
+      secretToolName(step.tool_info?.name, step.tool_info?.parameters);
+    const name = secretName ?? step.tool_name ?? step.tool_info?.name ?? previous?.name;
     if (!name) return;
     const finished = step.state !== "ACTIVE";
-    const secret = previous?.secret || isSecretToolCall(name, step.tool_info?.parameters);
-    tools.set(step.step_index, { name, finished, secret });
+    tools.set(step.step_index, { name, finished });
     if (name === "finish") return;
 
-    if (!previous) {
+    if (secretName) {
+      if (secretName !== previous?.name) {
+        yield { type: "local.activity", kind: "gemini.tool", text: `${name} ${TOOL_PAYLOAD_REDACTED}` };
+      }
+    } else if (!previous) {
       const input = step.tool_info?.parameters ?? {};
       const todos = name === "update_steps" ? todoSchema.safeParse(input.steps).data : undefined;
       if (todos) {
         yield { type: "local.activity", kind: "gemini.todo",
           text: todos.map(todo => `${todoMarkers.get(todo.status) ?? "[ ]"} ${todo.title}`).join("\n") };
       } else {
-        yield { type: "local.activity", kind: "gemini.tool",
-          text: secret ? `${name} (input hidden)` : clip(describeTool(name, input), MAX_TOOL_CHARS) };
+        yield { type: "local.activity", kind: "gemini.tool", text: clip(describeTool(name, input), MAX_TOOL_CHARS) };
       }
     }
 
     if (!finished || name === "update_steps") return;
     const error = step.error?.trim() || step.tool_info?.error?.trim();
-    const output = (step.tool_info?.output ?? "").replaceAll("\r\n", "\n").trim();
+    const output = secretName ? "" : (step.tool_info?.output ?? "").replaceAll("\r\n", "\n").trim();
     const failed = step.state !== "DONE" || step.tool_info?.is_error === true || Boolean(error) ||
       /^Command exited with code (?!0\b)\d+/m.test(output);
-    const body = output || error?.replaceAll("\r\n", "\n");
+    const label = `${name} ${failed ? "failed" : "result"}`;
+    const body = secretName ? undefined : output || error?.replaceAll("\r\n", "\n");
     yield { type: "local.activity", kind: failed ? "gemini.output.failed" : "gemini.output",
-      // A rejected secret call can quote its input back, so its output is never shown.
-      text: `${name} ${failed ? "failed" : "result"}${secret ? " (output hidden)" : body ? `\n${preview(body)}` : " (no output)"}` };
+      text: secretName ? `${label} ${TOOL_PAYLOAD_REDACTED}` : `${label}${body ? `\n${preview(body)}` : " (no output)"}` };
   }
 
   return { handle };

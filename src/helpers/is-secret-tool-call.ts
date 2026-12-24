@@ -5,7 +5,11 @@
  */
 const SECRET_TOOL = /(?:^|__|\/|:|\.|_)send_secret$/;
 
-export function isSecretToolCall(name: string, input: Record<string, unknown> = {}): boolean {
-  return SECRET_TOOL.test(name) || Object.entries(input).some(([key, value]) =>
-    /tool/i.test(key) && typeof value === "string" && SECRET_TOOL.test(value));
+export const TOOL_PAYLOAD_REDACTED = "[redacted]";
+
+export function secretToolName(name: string | undefined, input: Record<string, unknown> = {}): string | undefined {
+  if (name !== undefined && SECRET_TOOL.test(name)) return name;
+  for (const [key, value] of Object.entries(input)) {
+    if (/tool/i.test(key) && typeof value === "string" && SECRET_TOOL.test(value)) return "send_secret";
+  }
 }

@@ -276,16 +276,13 @@ export function createGeminiRuntime(
           throw turnFailure("Antigravity CLI is waiting for input. Check the worker account's native agy permissions and provide any required context before retrying.");
         }
         if (result?.denied_actions?.length) {
-          const tools = [...new Set(result.denied_actions.map(denied => denied.display_name ?? denied.action))].join(", ");
-          throw turnFailure(`Antigravity CLI denied ${tools} because the tool needed approval that an unattended run cannot give. Check the worker account's agy permissions before retrying.`);
+          throw turnFailure("Antigravity CLI denied a tool call that needed approval. Check the worker account's agy permissions before retrying.");
         }
         if ((!reaped && exit.code !== 0) || child.inputFailed || (result && result.status !== "SUCCESS")) {
           const message = "Antigravity CLI ended the turn with an error";
           context.logger.warn({
             event: "gemini.turn_error",
-            exit_code: exit.code,
-            result_status: result?.status,
-            result_error: result?.error?.slice(0, 500)
+            exit_code: exit.code
           }, message);
           if (result?.status !== "SUCCESS" && USAGE_LIMIT.test(result?.error ?? "")) throw usageLimitFailure();
           throw turnFailure(message);

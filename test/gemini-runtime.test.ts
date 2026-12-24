@@ -104,7 +104,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     status: scenario === "vendor-error" ? "ERROR" : scenario === "waiting" ? "WAITING" : "SUCCESS",
     response: "private raw response",
     ...(scenario === "unstructured" || scenario === "denied" ? {} : { structured_output: JSON.parse(process.env.HANDOFF) }),
-    ...(scenario === "denied" ? { denied_actions: [{ action: "command", display_name: "Bash" }, { action: "command", display_name: "Bash" }] } : {}),
+    ...(scenario === "denied" ? { denied_actions: [{ action: "command", display_name: "Synthetic private tool detail" }] } : {}),
     ...(scenario === "vendor-error" ? { error: "synthetic private diagnostic ".repeat(20) } : {}),
     usage: { input_tokens: 15, cache_read_tokens: 7, output_tokens: 20, thinking_tokens: 4 }
   } });
@@ -165,17 +165,15 @@ describe("Gemini step activity", () => {
     ]);
   });
 
-  it.each([
-    ["mcp_tzudo-docs_send_secret", { label: "Database password", value: "fixture-secret-value" }],
-    ["call_mcp_tool", { ToolName: "send_secret", Arguments: { value: "fixture-secret-value" } }]
-  ])("never prints a secret sent through %s", (name, parameters) => {
+  it("identifies a secret tool inside a generic tool call", () => {
     const step = steps();
-    const tool = { step_type: "tool", step_index: 1, tool_name: name };
+    const tool = { step_type: "tool", step_index: 1, tool_name: "call_mcp_tool" };
+    const parameters = { ToolName: "send_secret", Arguments: { value: "fixture-secret-value" } };
     expect(step({ ...tool, state: "ACTIVE", tool_info: { parameters } })).toEqual([
-      { type: "local.activity", kind: "gemini.tool", text: `${name} (input hidden)` }
+      { type: "local.activity", kind: "gemini.tool", text: "send_secret [redacted]" }
     ]);
     expect(step({ ...tool, state: "ERROR", tool_info: { output: "rejected fixture-secret-value" } })).toEqual([
-      { type: "local.activity", kind: "gemini.output.failed", text: `${name} failed (output hidden)` }
+      { type: "local.activity", kind: "gemini.output.failed", text: "send_secret failed [redacted]" }
     ]);
   });
 
@@ -215,6 +213,27 @@ describe("Gemini step activity", () => {
     expect(step({ ...tool, step_index: 3, state: "CANCELLED", tool_name: "search_web" }).at(-1)).toEqual(
       { type: "local.activity", kind: "gemini.output.failed", text: "search_web failed (no output)" }
     );
+  });
+
+  it("keeps secret tool steps redacted when later updates omit or change their name", () => {
+    const step = steps();
+    const tool = { step_type: "tool", state: "ACTIVE" };
+    const fixture = "synthetic value with spaces";
+    const name = "mcp_tzudo_send_secret";
+    expect(step({ ...tool, step_index: 1, tool_name: name, tool_info: { parameters: { anyField: fixture } } }))
+      .toEqual([{ type: "local.activity", kind: "gemini.tool", text: `${name} [redacted]` }]);
+    expect(step({ ...tool, step_index: 2, tool_info: { name: "send_secret", parameters: { anyField: fixture } } }))
+      .toEqual([{ type: "local.activity", kind: "gemini.tool", text: "send_secret [redacted]" }]);
+    expect(step({ ...tool, step_index: 1, state: "DONE", tool_info: { output: fixture } }))
+      .toEqual([{ type: "local.activity", kind: "gemini.output", text: `${name} result [redacted]` }]);
+    expect(step({ ...tool, step_index: 2, state: "FAILED", tool_name: "mcp_call", error: fixture }))
+      .toEqual([{ type: "local.activity", kind: "gemini.output.failed", text: "send_secret failed [redacted]" }]);
+    expect(step({ ...tool, step_index: 3, state: "DONE", tool_name: "mcp_call", tool_info: {
+      name: "mcp__tzudo__send_secret", parameters: { anyField: fixture }, error: fixture
+    } })).toEqual([
+      { type: "local.activity", kind: "gemini.tool", text: "mcp__tzudo__send_secret [redacted]" },
+      { type: "local.activity", kind: "gemini.output.failed", text: "mcp__tzudo__send_secret failed [redacted]" }
+    ]);
   });
 
   it("renders todo markers and suppresses todo output", () => {
@@ -380,7 +399,7 @@ describe.skipIf(process.platform === "win32")("Gemini Antigravity runtime", () =
     ["auth", "Antigravity CLI authentication failed. Check the worker account's agy sign-in or API credentials."],
     ["invalid-model", "Antigravity CLI rejected the configured model. Run agy models as the worker account and select a listed model ID."],
     ["waiting", "Antigravity CLI is waiting for input. Check the worker account's native agy permissions and provide any required context before retrying."],
-    ["denied", "Antigravity CLI denied Bash because the tool needed approval that an unattended run cannot give. Check the worker account's agy permissions before retrying."],
+    ["denied", "Antigravity CLI denied a tool call that needed approval. Check the worker account's agy permissions before retrying."],
     ["vendor-error", "Antigravity CLI ended the turn with an error"]
   ])("preserves the exact %s error after stopping a lingering child", async (scenario, message) => {
     const { runtime, options, warn } = await fixture(`${scenario}:linger`, false, 30);
@@ -419,16 +438,14 @@ describe.skipIf(process.platform === "win32")("Gemini Antigravity runtime", () =
     });
   });
 
-  it("logs a clipped diagnostic for a failed turn without changing its error message", async () => {
+  it("logs only metadata for a failed turn without changing its error message", async () => {
     const { runtime, options, warn } = await fixture("vendor-error");
     await expect(collect(runtime.startThread(options))).rejects.toHaveProperty(
       "message", "Antigravity CLI ended the turn with an error"
     );
     expect(warn).toHaveBeenCalledExactlyOnceWith({
       event: "gemini.turn_error",
-      exit_code: 1,
-      result_status: "ERROR",
-      result_error: `${"synthetic private diagnostic ".repeat(17)}synthet`
+      exit_code: 1
     }, "Antigravity CLI ended the turn with an error");
   });
 
@@ -533,7 +550,7 @@ describe.skipIf(process.platform === "win32")("Gemini Antigravity runtime", () =
     ["unusable-executable", /TMATRIX_AGY_PATH/],
     ["missing-wrapped-executable", /TMATRIX_AGY_PATH/],
     ["waiting", /waiting for input/],
-    ["denied", /^Antigravity CLI denied Bash because the tool needed approval/]
+    ["denied", /^Antigravity CLI denied a tool call that needed approval/]
   ] as const)("provides actionable diagnostics for %s", async (scenario, hint) => {
     const { runtime, options } = await fixture(scenario);
     const run = collect(runtime.startThread(options));
