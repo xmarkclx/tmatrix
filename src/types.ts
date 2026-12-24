@@ -207,14 +207,18 @@ export const TASK_ACTION_TEXT_LIMIT = 20_000;
 export const TASK_ACTION_TITLE_LIMIT = 500;
 export const TASK_ACTION_PERSONALITY_LIMIT = 80;
 export const TASK_ACTION_TYPES = [
-  "append_description", "replace_description", "add_comment", "update_fields", "create_task", "queue_ai", "cancel_ai"
+  "append_description", "replace_description", "add_comment", "update_fields", "create_task", "move_task", "queue_ai", "cancel_ai"
 ] as const;
+/** Most tasks one `move_task` call may list. */
+export const TASK_ACTION_TARGETS_LIMIT = 100;
 const taskReference = z.string().min(1).max(200);
 
 /** What the agent may send to `edit_task`; TMatrix adds the idempotency `id`. */
 export const taskActionInputSchema = z.object({
   type: z.enum(TASK_ACTION_TYPES),
   target: taskReference.optional(),
+  targets: z.array(taskReference).min(1).max(TASK_ACTION_TARGETS_LIMIT).optional(),
+  top_level: z.boolean().optional(),
   text: z.string().max(TASK_ACTION_TEXT_LIMIT).optional(),
   title: z.string().min(1).max(TASK_ACTION_TITLE_LIMIT).optional(),
   project: taskReference.optional(),
@@ -226,12 +230,15 @@ export const taskActionInputSchema = z.object({
   instruction: z.string().trim().min(1).max(TASK_ACTION_TEXT_LIMIT).optional()
 }).strict();
 export type TaskActionInput = z.infer<typeof taskActionInputSchema>;
-export type TaskAction = TaskActionInput & { id: string };
+/** One change as Tzu Do receives it: a bulk move is sent as one action for each task, and `top_level` only when true. */
+export type TaskAction = Omit<TaskActionInput, "targets" | "top_level"> & { id: string; top_level?: true };
 
 export const taskActionResponseSchema = z.discriminatedUnion("status", [
   z.object({
     status: z.literal("applied"), task_id: z.string(), task_label: z.string().nullable(),
-    edits_used: z.number()
+    edits_used: z.number(),
+    /** `move_task` only: where the task was and where it is now. */
+    message: z.string().optional()
   }),
   z.object({ status: z.literal("permission_required"), reason: z.literal("ai_run"), message: z.string() }),
   z.object({ status: z.literal("blocked"), reason: z.string(), message: z.string() })

@@ -46,7 +46,7 @@ describe("task edit MCP tool", () => {
           type: "object",
           properties: {
             type: { type: "string", enum: [
-              "append_description", "replace_description", "add_comment", "update_fields", "create_task", "queue_ai", "cancel_ai"
+              "append_description", "replace_description", "add_comment", "update_fields", "create_task", "move_task", "queue_ai", "cancel_ai"
             ] },
             target: { type: "string", minLength: 1, maxLength: 200 },
             text: { type: "string", maxLength: 20000 },
