@@ -33,7 +33,7 @@ describe("StatusUpdateReporter", () => {
       status: "queued", send_after_seconds: 30, replaced_previous: false
     });
     await vi.advanceTimersByTimeAsync(10_000);
-    const prefix = "x".repeat(1_998);
+    const prefix = "x".repeat(19_998);
     expect(await reporter.post("  " + prefix + "😀more  ", "reply")).toEqual({
       status: "queued", send_after_seconds: 20, replaced_previous: true
     });
@@ -49,9 +49,18 @@ describe("StatusUpdateReporter", () => {
     await reporter.close();
   });
 
+  it("sends a long update whole instead of cutting it off", async () => {
+    const { reporter, reportStatusUpdate } = setup();
+    const text = "- A list item in a long progress report.\n".repeat(200).trim();
+
+    expect(await reporter.post(text, "commentary")).toEqual({ status: "posted" });
+    expect(reportStatusUpdate.mock.calls[0]?.[1]).toMatchObject({ text });
+    await reporter.close();
+  });
+
   it.each(["tool", "reply", "commentary"] as const)("redacts %s updates before truncation", async (source) => {
     const { reporter, reportStatusUpdate } = setup();
-    const prefix = "x".repeat(1_980);
+    const prefix = "x".repeat(19_980);
     const text = `${prefix} tzu_live_synthetic_credential_for_this_test`;
 
     expect(await reporter.post(text, source)).toEqual({ status: "posted" });

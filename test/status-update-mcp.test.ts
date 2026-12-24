@@ -33,9 +33,9 @@ describe("status update MCP tool", () => {
     try {
       expect(await request("tools/list")).toMatchObject({ result: { tools: [{
         name: "post_status_update",
-        inputSchema: { properties: { text: { type: "string", maxLength: 2000 } }, required: ["text"] }
+        inputSchema: { properties: { text: { type: "string", maxLength: 20000 } }, required: ["text"] }
       }] } });
-      for (const args of [{}, { text: "x".repeat(2001) }]) {
+      for (const args of [{}, { text: "x".repeat(20001) }]) {
         expect(await request("tools/call", { name: "post_status_update", arguments: args }))
           .toMatchObject({ error: { code: -32602 } });
       }
@@ -45,7 +45,10 @@ describe("status update MCP tool", () => {
         .toMatchObject({ result: { isError: false } });
       expect(await request("tools/call", { name: "post_status_update", arguments: { text: "Bad", reply_to_comment_id: "#123" } }))
         .toMatchObject({ error: { code: -32602 } });
-      expect(post.mock.calls).toEqual([["File downloaded"], ["Yes, use the mirror", "123"]]);
+      const long = "é".repeat(20000);
+      expect(await request("tools/call", { name: "post_status_update", arguments: { text: long } }))
+        .toMatchObject({ result: { isError: false } });
+      expect(post.mock.calls).toEqual([["File downloaded"], ["Yes, use the mirror", "123"], [long]]);
     } finally {
       await server.close();
     }
