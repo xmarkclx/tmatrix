@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isSecretToolCall } from "../../helpers/is-secret-tool-call.js";
 import type { WorkerThreadEvent } from "../../runtime-adapter.js";
 
 /*
@@ -59,18 +60,20 @@ export function* toolResultActivity(blocks: unknown[], tools: ToolNames): Iterab
     if (!result.success) continue;
     const name = result.data.tool_use_id ? tools.get(result.data.tool_use_id) : undefined;
     if (name === HANDOFF_TOOL || name === "TodoWrite") continue;
-    const output = resultText(result.data.content).trim();
+    // A rejected secret call can quote its input back, so its output is never shown.
+    const output = name && isSecretToolCall(name) ? "" : resultText(result.data.content).trim();
     const failed = result.data.is_error === true;
     yield {
       type: "local.activity",
       kind: failed ? "claude.output.failed" : "claude.output",
-      text: `${name ?? "Tool"} ${failed ? "failed" : "result"}${output ? `\n${preview(output)}` : " (no output)"}`
+      text: `${name ?? "Tool"} ${failed ? "failed" : "result"}${output ? `\n${preview(output)}` : name && isSecretToolCall(name) ? " (output hidden)" : " (no output)"}`
     };
   }
 }
 
 function describeTool(name: string, input: Record<string, unknown>): string {
   const field = (key: string) => typeof input[key] === "string" ? input[key] : undefined;
+  if (isSecretToolCall(name, input)) return `${name} (input hidden)`;
   switch (name) {
     case "Bash": return `$ ${field("command") ?? ""}${field("description") ? `\n# ${field("description")}` : ""}`;
     case "Read": return `Read ${field("file_path") ?? ""}`;
