@@ -38,4 +38,19 @@ describe("Claude console activity", () => {
     expect(events[1]?.[1]).toMatch(/^Read result\nline 0\n[\s\S]*line 29\n… 10 more lines$/);
     expect(events).toHaveLength(2);
   });
+
+  it("never prints a secret sent through send_secret, even when the call is rejected", () => {
+    const tools: ToolNames = new Map();
+    const input = { label: "Database password", value: "fixture-secret-value" };
+    const events = [
+      ...texts(assistantActivity([{ type: "tool_use", id: "s", name: "mcp__tzudo-docs__send_secret", input }], tools)),
+      ...texts(toolResultActivity([
+        { type: "tool_result", tool_use_id: "s", is_error: true, content: `Invalid input: ${JSON.stringify(input)}` }
+      ], tools))
+    ];
+    expect(events).toEqual([
+      ["claude.tool", "mcp__tzudo-docs__send_secret (input hidden)"],
+      ["claude.output.failed", "mcp__tzudo-docs__send_secret failed (output hidden)"]
+    ]);
+  });
 });

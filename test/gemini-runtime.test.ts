@@ -165,6 +165,20 @@ describe("Gemini step activity", () => {
     ]);
   });
 
+  it.each([
+    ["mcp_tzudo-docs_send_secret", { label: "Database password", value: "fixture-secret-value" }],
+    ["call_mcp_tool", { ToolName: "send_secret", Arguments: { value: "fixture-secret-value" } }]
+  ])("never prints a secret sent through %s", (name, parameters) => {
+    const step = steps();
+    const tool = { step_type: "tool", step_index: 1, tool_name: name };
+    expect(step({ ...tool, state: "ACTIVE", tool_info: { parameters } })).toEqual([
+      { type: "local.activity", kind: "gemini.tool", text: `${name} (input hidden)` }
+    ]);
+    expect(step({ ...tool, state: "ERROR", tool_info: { output: "rejected fixture-secret-value" } })).toEqual([
+      { type: "local.activity", kind: "gemini.output.failed", text: `${name} failed (output hidden)` }
+    ]);
+  });
+
   it("shows start and output once per tool, including tools first seen on completion", () => {
     const step = steps();
     const command = {

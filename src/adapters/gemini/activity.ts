@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { handoffShaped } from "../../helpers/handoff-shaped.js";
+import { isSecretToolCall } from "../../helpers/is-secret-tool-call.js";
 import type { WorkerThreadEvent } from "../../runtime-adapter.js";
 
 const MAX_ASSISTANT_CHARS = 16_000;
@@ -35,7 +36,7 @@ const todoMarkers = new Map([
 
 export function createGeminiActivity(expectedConversationId?: string) {
   const responses = new Map<number, string | null>();
-  const tools = new Map<number, { name: string; finished: boolean }>();
+  const tools = new Map<number, { name: string; finished: boolean; secret: boolean }>();
 
   function* handle(event: unknown): Iterable<WorkerThreadEvent> {
     const parsed = stepEvent.safeParse(event);
@@ -67,7 +68,8 @@ export function createGeminiActivity(expectedConversationId?: string) {
     const name = step.tool_name ?? step.tool_info?.name ?? previous?.name;
     if (!name) return;
     const finished = step.state !== "ACTIVE";
-    tools.set(step.step_index, { name, finished });
+    const secret = previous?.secret || isSecretToolCall(name, step.tool_info?.parameters);
+    tools.set(step.step_index, { name, finished, secret });
     if (name === "finish") return;
 
     if (!previous) {
@@ -77,7 +79,8 @@ export function createGeminiActivity(expectedConversationId?: string) {
         yield { type: "local.activity", kind: "gemini.todo",
           text: todos.map(todo => `${todoMarkers.get(todo.status) ?? "[ ]"} ${todo.title}`).join("\n") };
       } else {
-        yield { type: "local.activity", kind: "gemini.tool", text: clip(describeTool(name, input), MAX_TOOL_CHARS) };
+        yield { type: "local.activity", kind: "gemini.tool",
+          text: secret ? `${name} (input hidden)` : clip(describeTool(name, input), MAX_TOOL_CHARS) };
       }
     }
 
@@ -88,7 +91,8 @@ export function createGeminiActivity(expectedConversationId?: string) {
       /^Command exited with code (?!0\b)\d+/m.test(output);
     const body = output || error?.replaceAll("\r\n", "\n");
     yield { type: "local.activity", kind: failed ? "gemini.output.failed" : "gemini.output",
-      text: `${name} ${failed ? "failed" : "result"}${body ? `\n${preview(body)}` : " (no output)"}` };
+      // A rejected secret call can quote its input back, so its output is never shown.
+      text: `${name} ${failed ? "failed" : "result"}${secret ? " (output hidden)" : body ? `\n${preview(body)}` : " (no output)"}` };
   }
 
   return { handle };
