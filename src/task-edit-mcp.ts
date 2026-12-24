@@ -19,7 +19,7 @@ export function startTaskEditMcp(edit: NonNullable<RuntimeThreadOptions["editTas
         properties: {
           type: { type: "string", enum: [...TASK_ACTION_TYPES] },
           target: { ...reference, description: "Task ID or display label such as RENEW-39. Required for every type except create_task; move_task can use targets instead." },
-          targets: { type: "array", items: reference, minItems: 1, maxItems: TASK_ACTION_TARGETS_LIMIT, description: "move_task only: every task to move, as IDs or display labels, in the order they should appear." },
+          targets: { type: "array", items: reference, minItems: 1, maxItems: TASK_ACTION_TARGETS_LIMIT, description: "move_task only: every task to move, as IDs or display labels, in the order to add them to the destination." },
           top_level: { type: "boolean", description: "move_task only: true takes the tasks out from under their parent, to the top level of their project (or of `project`)." },
           text: { type: "string", maxLength: TASK_ACTION_TEXT_LIMIT, description: "Description text (append_description, replace_description, create_task) or comment text (add_comment)." },
           title: { type: "string", minLength: 1, maxLength: TASK_ACTION_TITLE_LIMIT, description: "Required for create_task; optional for update_fields." },
