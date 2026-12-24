@@ -89,4 +89,38 @@ describe("TaskEditor", () => {
     expect(await tasks.edit({ type: "add_comment", target: "RENEW-39", text: "Note" })).toEqual({ status: "rejected", reason: "closed" });
     expect(applyTaskAction).toHaveBeenCalledOnce();
   });
+
+  it("moves every listed task with one call and reports each one", async () => {
+    const applyTaskAction = vi.fn<Apply>()
+      .mockResolvedValueOnce({ ...applied, task_label: "CHLBIG-599", message: "Big › CHLBIG-575 → Big › CHLBIG-446" })
+      .mockResolvedValueOnce({ status: "blocked", reason: "cycle", message: "A task cannot be moved under itself." })
+      .mockRejectedValueOnce(new Error("socket hang up"));
+
+    expect(await editor(applyTaskAction).edit({ type: "move_task", targets: ["CHLBIG-599", "CHLBIG-446", "CHLBIG-600"], parent: "CHLBIG-446", top_level: false })).toEqual({
+      status: "moved",
+      results: [
+        { target: "CHLBIG-599", status: "applied", task_label: "CHLBIG-599", message: "Big › CHLBIG-575 → Big › CHLBIG-446" },
+        { target: "CHLBIG-446", status: "blocked", message: "A task cannot be moved under itself." },
+        { target: "CHLBIG-600", status: "failed", message: "socket hang up" }
+      ]
+    });
+    expect(applyTaskAction.mock.calls.map(([, { id: _id, ...action }]) => action)).toEqual(
+      ["CHLBIG-599", "CHLBIG-446", "CHLBIG-600"].map(target => ({ type: "move_task", target, parent: "CHLBIG-446" }))
+    );
+  });
+
+  it("stops sending moves once the run no longer owns the ticket", async () => {
+    const applyTaskAction = vi.fn<Apply>().mockRejectedValue(new WorkerError({
+      message: "API returned HTTP 409 for task_action", code: "HTTP_STATUS_ERROR", stage: "http.task_action", details: { status: 409 }
+    }));
+
+    expect(await editor(applyTaskAction).edit({ type: "move_task", targets: ["RENEW-1", "RENEW-2"], top_level: true })).toEqual({
+      status: "moved",
+      results: [
+        { target: "RENEW-1", status: "failed", message: "API returned HTTP 409 for task_action" },
+        { target: "RENEW-2", status: "failed", message: "This AI run has ended, so the task was not moved." }
+      ]
+    });
+    expect(applyTaskAction).toHaveBeenCalledOnce();
+  });
 });
