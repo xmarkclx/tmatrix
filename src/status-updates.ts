@@ -8,7 +8,7 @@ import type { StatusUpdate, Ticket } from "./types.js";
 
 export const STATUS_UPDATE_SPACING_MS = 30_000;
 export const MAX_STATUS_UPDATES_PER_RUN = 20;
-export const STATUS_UPDATE_TEXT_LIMIT = 2_000;
+export const STATUS_UPDATE_TEXT_LIMIT = 20_000;
 const FINAL_STATUS_WAIT_MS = 2_000;
 /** Answers to people wait in order instead of replacing each other; this bounds that queue. */
 export const MAX_QUEUED_ANSWERS = 5;
