@@ -190,7 +190,8 @@ export async function readGeminiQuota(
     executable,
     environment: {
       ...Object.fromEntries(Object.entries(environment).filter(([key]) => nativeEnvironment.has(key.toUpperCase()))),
-      LC_ALL: "C"
+      LC_ALL: "C",
+      AGY_CLI_DISABLE_AUTO_UPDATE: "1"
     },
     signal: signal ? AbortSignal.any([signal, signedOut.signal]) : signedOut.signal,
     timeoutMs: options.timeoutMs ?? 20_000,

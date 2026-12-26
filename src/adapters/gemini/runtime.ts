@@ -18,6 +18,7 @@ import { startStatusUpdateMcp } from "../../status-update-mcp.js";
 import { startTaskEditMcp } from "../../task-edit-mcp.js";
 import { confirmLeaseStopped, RuntimeProcess } from "../process.js";
 import { createGeminiActivity } from "./activity.js";
+import { agyCliEnvironment } from "./release.js";
 
 const runtimeName = "Antigravity CLI";
 const INIT_TIMEOUT_MS = 60_000;
@@ -60,7 +61,7 @@ type TurnOptions = NonNullable<Parameters<ThreadLike["runStreamed"]>[1]>;
 export function createGeminiRuntime(
   context: AdapterContext, executable: string, afterResultExitMs = AFTER_RESULT_EXIT_MS
 ): ReturnType<RuntimeCreator> {
-  const environment = { ...context.environment };
+  const environment = agyCliEnvironment(context.environment);
   delete environment.API_KEY;
   let claimed = false;
   let current: RuntimeProcess | undefined;
