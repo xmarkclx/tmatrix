@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, u
 import { access, cp, mkdir, mkdtemp, open, readFile, readdir, rename, rm } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { z } from "zod";
-import { latestStableCodexRelease, installCodexRelease, type CodexRelease } from "./release.js";
+import { latestCodexRelease, installCodexRelease, type CodexRelease } from "./release.js";
 import { CodexProbeCleanupError, verifyCodexInstallation } from "./probe.js";
 
 export const CODEX_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -108,7 +108,7 @@ export class CodexUpdateManager implements AdapterUpdates {
       this.state.status = "checking";
       delete this.state.error;
       this.state.last_checked_at = new Date().toISOString();
-      const release = await (this.options.latest ?? latestStableCodexRelease)(signal);
+      const release = await (this.options.latest ?? latestCodexRelease)(signal);
       if (!stableVersion.test(release.version)) throw new Error("Invalid stable release");
       this.state.latest_version = release.version;
       const current = this.manifest?.current.version ?? this.options.bundled.version;

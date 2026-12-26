@@ -99,8 +99,8 @@ function integrityDigest(integrity: string): Buffer {
   return digest;
 }
 
-/** Resolve the stable CLI tag, then the exact native package named by that release. */
-export async function latestStableCodexRelease(signal?: AbortSignal): Promise<CodexRelease> {
+/** Resolve the npm `latest` tag, which OpenAI keeps on stable releases, then its exact native package. */
+export async function latestCodexRelease(signal?: AbortSignal): Promise<CodexRelease> {
   const bounded = deadline(signal, 30_000);
   const target = codexPlatform();
   const latest = await metadata("@openai/codex/latest", bounded);

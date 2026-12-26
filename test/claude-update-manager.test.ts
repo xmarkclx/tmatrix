@@ -36,8 +36,11 @@ async function setup(candidateVersion?: string) {
   const store = join(root, "store");
   const original = join(bin, "claude");
   const commandLog = join(root, "npm-commands");
-  const stable = join(root, "stable");
-  await writeFile(stable, "2.1.221");
+  const latest = join(root, "latest-tag");
+  await writeFile(latest, "2.1.221");
+  // The `stable` dist-tag lags `latest`; the updater must never install it.
+  const staleStable = join(root, "stable-tag");
+  await writeFile(staleStable, "2.1.220");
   // The integrity npm records for the package it installed.
   const installedIntegrity = join(root, "installed-integrity");
   await writeFile(installedIntegrity, signedIntegrity);
@@ -50,13 +53,14 @@ const { appendFileSync, mkdirSync, readFileSync, writeFileSync } = require('node
 const { join } = require('node:path');
 const args = process.argv.slice(2);
 appendFileSync(${JSON.stringify(commandLog)}, args[0] + '\\n');
-const stable = readFileSync(${JSON.stringify(stable)}, 'utf8');
+const latest = readFileSync(${JSON.stringify(latest)}, 'utf8');
 if (args[0] === 'view') {
-  if (args[1] !== '@anthropic-ai/claude-code@stable') process.exit(1);
-  process.stdout.write(JSON.stringify(stable));
+  if (args[1] === '@anthropic-ai/claude-code@latest') process.stdout.write(JSON.stringify(latest));
+  else if (args[1] === '@anthropic-ai/claude-code@stable') process.stdout.write(JSON.stringify(readFileSync(${JSON.stringify(staleStable)}, 'utf8')));
+  else process.exit(1);
 } else {
   if (!args.includes('--ignore-scripts') || !args.includes('--@anthropic-ai:registry=https://registry.npmjs.org/')) process.exit(1);
-  const candidate = ${candidateVersion ? JSON.stringify(candidateVersion) : 'stable'};
+  const candidate = ${candidateVersion ? JSON.stringify(candidateVersion) : 'latest'};
   const [, platform, requested] = args.find(arg => arg.startsWith('@anthropic-ai/claude-code-')).split('@');
   const modules = join(args[args.indexOf('--prefix') + 1], 'node_modules');
   const target = join(modules, '@' + platform);
@@ -66,11 +70,11 @@ if (args[0] === 'view') {
   writeFileSync(join(target, 'claude'), "#!/bin/sh\\nprintf '"+ candidate +" (Claude Code)\\\\n'\\n", { mode: 0o700 });
 }
 `, { mode: 0o700 });
-  return { manager: new ClaudeUpdateManager(store, environment), original, store, environment, commandLog, stable, installedIntegrity };
+  return { manager: new ClaudeUpdateManager(store, environment), original, store, environment, commandLog, latest, staleStable, installedIntegrity };
 }
 
 describe.skipIf(process.platform === "win32" || !["arm64", "x64"].includes(process.arch))("Claude runtime updates", () => {
-  it("activates a verified stable release without replacing the CLI selected by a running worker", async () => {
+  it("activates a verified latest release without replacing the CLI selected by a running worker", async () => {
     const { manager, original, store, environment, commandLog } = await setup("2.1.221");
     await manager.initialize();
     const runningWorkerCLI = manager.executable();
@@ -129,19 +133,30 @@ describe.skipIf(process.platform === "win32" || !["arm64", "x64"].includes(proce
   });
 
   it("keeps a running worker's managed binary through subsequent updates", async () => {
-    const { manager, store, stable } = await setup();
+    const { manager, store, latest } = await setup();
     await manager.initialize();
     await manager.checkNow();
     const runningWorker = manager.acquire();
-    await writeFile(stable, "2.1.222");
+    await writeFile(latest, "2.1.222");
     await manager.checkNow();
-    await writeFile(stable, "2.1.223");
+    await writeFile(latest, "2.1.223");
     await manager.checkNow();
     expect(manager.snapshot()).toMatchObject({ status: "updated", current_version: "2.1.223" });
     await expect(readFile(join(store, "2.1.221", "claude"))).rejects.toMatchObject({ code: "ENOENT" });
     expect(await readFile(runningWorker.executable, "utf8")).toContain("2.1.221 (Claude Code)");
     runningWorker.release();
     await expect(readFile(runningWorker.executable)).rejects.toMatchObject({ code: "ENOENT" });
+    await manager.close();
+  });
+
+  it("installs the latest dist-tag when it is ahead of stable", async () => {
+    const { manager, store, latest, staleStable } = await setup();
+    await writeFile(staleStable, "2.1.221");
+    await writeFile(latest, "2.1.224");
+    await manager.initialize();
+    await manager.checkNow();
+    expect(manager.snapshot()).toMatchObject({ status: "updated", current_version: "2.1.224", latest_version: "2.1.224" });
+    expect(manager.executable()).toBe(join(store, "2.1.224", "claude"));
     await manager.close();
   });
 

@@ -9,6 +9,8 @@ import { NPM_REGISTRY_KEYS, signedNpmIntegrity } from "../npm-registry-signature
 
 const run = promisify(execFile);
 const packageName = "@anthropic-ai/claude-code";
+// `stable` lags `latest` by about a week and misses newly released models.
+const channel = "latest";
 const versionPattern = /^\d{1,5}\.\d{1,5}\.\d{1,5}$/;
 const minimumVersion = "2.1.220";
 export const CLAUDE_INSTALL_REQUIRED = `Install Claude Code ${minimumVersion} or newer and make it available on PATH or set TMATRIX_CLAUDE_PATH to its executable.`;
@@ -165,10 +167,10 @@ export class ClaudeUpdateManager implements AdapterUpdates {
         this.state.error = npm ? "Automatic updates are unavailable on this platform." : "Install npm to enable Claude Code updates.";
         return;
       }
-      const version = await this.runNpm(npm, ["view", `${packageName}@stable`, "version", "--json"], 30_000);
+      const version = await this.runNpm(npm, ["view", `${packageName}@${channel}`, "version", "--json"], 30_000);
       const latest: unknown = JSON.parse(version);
       if (typeof latest !== "string" || !versionPattern.test(latest) || compareVersions(latest, minimumVersion) < 0) {
-        throw new Error("Invalid Claude Code stable version");
+        throw new Error(`Invalid Claude Code ${channel} version`);
       }
       this.state.latest_version = latest;
       if (this.installation && compareVersions(latest, this.installation.version) <= 0) {
